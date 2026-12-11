@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use mirui_live::host::{DynamicLink, HostClient, HostEvent, OwnedWireVal, TransportEndpoint};
+use mirui_live::host::{BoxedLink, HostClient, HostEvent, OwnedWireVal, TransportRegistry};
 use mirui_live::wire::{
     MAX_XRAY_BOXES, PointerEventKind, WireVal, XRAY_FLAG_ALL_BOXES, XRAY_FLAG_ENABLED,
     XRAY_FLAG_SHOW_PADDING, XrayBox, XrayRect, XrayState, crc32,
@@ -21,6 +21,7 @@ use tungstenite::{Message, WebSocket};
 enum ClientCmd {
     Ping,
     RescanPort,
+    ReleasePort,
     UploadMirx {
         mirx_b64: String,
         #[serde(default)]
@@ -267,24 +268,24 @@ fn forward_host_event(clients: &BroadcastList, event: HostEvent) {
         }
         HostEvent::DevicePointer { kind, x, y } => json!({
             "type": "device_pointer",
-            "kind": match kind {
-                PointerEventKind::Down => "down",
-                PointerEventKind::Move => "move",
-                PointerEventKind::Up => "up",
-            },
+            "kind": kind.as_str(),
             "x": x,
             "y": y,
+        }),
+        HostEvent::Custom { msg_id, seq, body } => json!({
+            "type": "custom",
+            "msg_id": msg_id,
+            "seq": seq,
+            "body_b64": base64::engine::general_purpose::STANDARD.encode(body),
         }),
     };
     broadcast(clients, payload.to_string());
 }
 
-fn transport_worker(
-    cmd_rx: Receiver<ClientCmd>,
-    clients: BroadcastList,
-    endpoint: TransportEndpoint,
-) {
-    let mut client: Option<(HostClient<DynamicLink>, String)> = None;
+fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transport_uri: String) {
+    let registry = TransportRegistry::with_defaults();
+    let mut client: Option<(HostClient<BoxedLink>, String)> = None;
+    let mut paused_scan = transport_uri.eq_ignore_ascii_case("none");
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     let mut ping_ts: u32 = 0;
     let mut loaded_sig: Option<(u32, usize, u8, bool, String, String)> = None;
@@ -303,10 +304,10 @@ fn transport_worker(
     };
 
     loop {
-        // 1. Auto-connect transport every 1.5s when disconnected
-        if client.is_none() && last_scan.elapsed() >= Duration::from_millis(1500) {
+        // 1. Auto-connect transport every 1.5s when disconnected (unless released for WebSerial/WebHID/BLE)
+        if !paused_scan && client.is_none() && last_scan.elapsed() >= Duration::from_millis(1500) {
             last_scan = Instant::now();
-            match endpoint.open() {
+            match registry.open(&transport_uri) {
                 Ok((link, label)) => {
                     eprintln!("[bridge] connected to {label}");
                     let mut hc = HostClient::new(link);
@@ -382,7 +383,16 @@ fn transport_worker(
             if matches!(cmd, ClientCmd::UploadMirx { .. }) && Some(i) != last_upload_idx {
                 continue;
             }
+            if matches!(cmd, ClientCmd::ReleasePort) {
+                paused_scan = true;
+                client = None;
+                loaded_sig = None;
+                eprintln!("[bridge] released transport for direct browser mode");
+                emit_status(false, None, None);
+                continue;
+            }
             if matches!(cmd, ClientCmd::RescanPort) {
+                paused_scan = false;
                 client = None;
                 loaded_sig = None;
                 last_scan = Instant::now() - Duration::from_secs(10);
@@ -405,7 +415,7 @@ fn transport_worker(
                     }
                     hc.ping(ping_ts).map(|_| ()).map_err(|e| e.to_string())
                 }
-                ClientCmd::RescanPort => Ok(()),
+                ClientCmd::RescanPort | ClientCmd::ReleasePort => Ok(()),
                 ClientCmd::UploadMirx {
                     mirx_b64,
                     preview_idx,
@@ -713,16 +723,11 @@ fn handle_http(mut stream: TcpStream, web_root: &Path) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let transport_arg = args
+    let transport_uri = args
         .windows(2)
         .find(|w| w[0] == "--transport" || w[0] == "--port")
-        .map(|w| w[1].as_str())
-        .unwrap_or("auto");
-
-    let endpoint = TransportEndpoint::parse(transport_arg).unwrap_or_else(|e| {
-        eprintln!("Invalid --transport `{transport_arg}`: {e}");
-        std::process::exit(2);
-    });
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| String::from("auto"));
 
     let explicit_web = args
         .windows(2)
@@ -752,8 +757,8 @@ fn main() {
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>();
 
     let worker_clients = Arc::clone(&clients);
-    let worker_endpoint = endpoint.clone();
-    thread::spawn(move || transport_worker(cmd_rx, worker_clients, worker_endpoint));
+    let worker_uri = transport_uri.clone();
+    thread::spawn(move || transport_worker(cmd_rx, worker_clients, worker_uri));
 
     let ws_listener = TcpListener::bind("127.0.0.1:4174").expect("bind WS 127.0.0.1:4174");
     let ws_clients = Arc::clone(&clients);
@@ -770,7 +775,7 @@ fn main() {
     eprintln!("  mirui-live Studio Bridge (v0.2 · mirui-live extension)");
     eprintln!("  Web UI    : http://127.0.0.1:4173");
     eprintln!("  WS API    : ws://127.0.0.1:4174");
-    eprintln!("  Transport : {endpoint:?}");
+    eprintln!("  Transport : {transport_uri}");
     eprintln!("  Static    : {}", web_root.display());
     eprintln!("========================================================");
 
