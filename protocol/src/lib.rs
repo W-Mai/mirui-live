@@ -20,6 +20,8 @@ pub const MSG_SET_XRAY: u8 = 0x07;
 pub const MSG_POINTER: u8 = 0x08;
 pub const MSG_SET_MODEL_FIELD: u8 = 0x09;
 pub const MSG_SET_PLAYBACK: u8 = 0x0A;
+pub const MSG_SET_COLOR_TOKEN: u8 = 0x0B;
+pub const MSG_RESET_COLOR_TOKENS: u8 = 0x0C;
 
 // Device -> Host message types
 pub const MSG_PONG: u8 = 0x81;
@@ -298,6 +300,32 @@ pub fn decode_xray_payload(payload: &[u8]) -> Option<XrayState> {
     Some(state)
 }
 
+/// Encode a `MSG_SET_COLOR_TOKEN` payload: `[r, g, b, a, name_len, name_utf8...]`.
+pub fn encode_color_token_payload(name: &str, rgba: [u8; 4], out: &mut [u8]) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 || out.len() < 5 + bytes.len() {
+        return None;
+    }
+    out[0..4].copy_from_slice(&rgba);
+    out[4] = bytes.len() as u8;
+    out[5..5 + bytes.len()].copy_from_slice(bytes);
+    Some(5 + bytes.len())
+}
+
+/// Decode a `MSG_SET_COLOR_TOKEN` payload into `(token_name, [r, g, b, a])`.
+pub fn decode_color_token_payload(payload: &[u8]) -> Option<(&str, [u8; 4])> {
+    if payload.len() < 6 {
+        return None;
+    }
+    let rgba = [payload[0], payload[1], payload[2], payload[3]];
+    let len = usize::from(payload[4]);
+    if len == 0 || payload.len() < 5 + len {
+        return None;
+    }
+    let name = core::str::from_utf8(&payload[5..5 + len]).ok()?;
+    Some((name, rgba))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +376,15 @@ mod tests {
         let len = encode_xray_payload(&state, &mut buf).expect("encode xray");
         let parsed = decode_xray_payload(&buf[..len]).expect("decode xray");
         assert_eq!(parsed, state);
+    }
+
+    #[test]
+    fn color_token_payload_roundtrip() {
+        let mut buf = [0u8; MAX_DECODED_FRAME];
+        let len =
+            encode_color_token_payload("Success", [0x22, 0x98, 0xFF, 0xFF], &mut buf).expect("enc");
+        let (name, rgba) = decode_color_token_payload(&buf[..len]).expect("dec");
+        assert_eq!(name, "Success");
+        assert_eq!(rgba, [0x22, 0x98, 0xFF, 0xFF]);
     }
 }

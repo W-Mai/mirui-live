@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.svg" alt="mirui-live logo" width="112" />
+
 # mirui-live
 
 **Zero-reflash live UI studio & hot-reload runtime bridge for [mirui](https://github.com/W-Mai/mirui).**

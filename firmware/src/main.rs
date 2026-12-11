@@ -29,9 +29,10 @@ use mirui::ui::layout::{AlignItems, JustifyContent};
 use mirui::ui::widgets::Text;
 use mirui_live_protocol::{
     MAX_DECODED_FRAME, MAX_MODULE_BYTES, MSG_ACK, MSG_LOG, MSG_MODULE_BEGIN, MSG_MODULE_CHUNK,
-    MSG_MODULE_COMMIT, MSG_MODULE_STATUS, MSG_PING, MSG_POINTER, MSG_PONG, MSG_SELECT_PREVIEW,
-    MSG_SET_MODEL_FIELD, MSG_SET_PLAYBACK, MSG_SET_THEME, MSG_SET_XRAY, MSG_TELEMETRY,
-    POINTER_DOWN, POINTER_MOVE, POINTER_UP, XrayState, crc32, decode_xray_payload,
+    MSG_MODULE_COMMIT, MSG_MODULE_STATUS, MSG_PING, MSG_POINTER, MSG_PONG, MSG_RESET_COLOR_TOKENS,
+    MSG_SELECT_PREVIEW, MSG_SET_COLOR_TOKEN, MSG_SET_MODEL_FIELD, MSG_SET_PLAYBACK, MSG_SET_THEME,
+    MSG_SET_XRAY, MSG_TELEMETRY, POINTER_DOWN, POINTER_MOVE, POINTER_UP, XrayState, crc32,
+    decode_color_token_payload, decode_xray_payload,
 };
 use mirvm::format::{ExportKind, INIT_MODEL_SLOT, ModuleView};
 use mirvm::{
@@ -273,6 +274,25 @@ fn send_telemetry(
     serial.send_frame(MSG_TELEMETRY, &p);
 }
 
+fn parse_builtin_color_token(name: &str) -> Option<ColorToken> {
+    match name {
+        "Primary" => Some(ColorToken::Primary),
+        "OnPrimary" => Some(ColorToken::OnPrimary),
+        "Secondary" => Some(ColorToken::Secondary),
+        "OnSecondary" => Some(ColorToken::OnSecondary),
+        "Tertiary" => Some(ColorToken::Tertiary),
+        "OnTertiary" => Some(ColorToken::OnTertiary),
+        "Surface" => Some(ColorToken::Surface),
+        "OnSurface" => Some(ColorToken::OnSurface),
+        "SurfaceVariant" => Some(ColorToken::SurfaceVariant),
+        "OnSurfaceVariant" => Some(ColorToken::OnSurfaceVariant),
+        "Outline" => Some(ColorToken::Outline),
+        "Error" => Some(ColorToken::Error),
+        "Success" => Some(ColorToken::Success),
+        _ => None,
+    }
+}
+
 fn apply_theme_cmd<B: mirui::surface::Surface, F: mirui::app::RendererFactory<B>>(
     app: &mut App<B, F>,
     dark: bool,
@@ -420,6 +440,7 @@ fn main() -> ! {
     let mut transfer = RxTransfer::new();
     let mut active_module_id: Option<ModuleId> = None;
     let mut active_target: Option<String> = None;
+    let mut base_theme: Option<Theme> = None;
     let mut current_mirx_bytes: u32 = 0;
     let mut reloads: u16 = 0;
     let mut paused = false;
@@ -617,7 +638,10 @@ fn main() -> ! {
                                         Err(format!("reload token: {err:?}"))
                                     }
                                 };
-                                if res.is_ok() && target_changed {
+                                if res.is_ok() {
+                                    // Always rebuild the mounted preview subtree after reload so
+                                    // static literal edits (e.g. Text("RPM") -> Text("RPM2")) take
+                                    // effect immediately while VmRuntime preserves Model slots.
                                     let new_root = app.spawn_root().id();
                                     mirui::ui::despawn_subtree(&mut app.world, root);
                                     root = new_root;
@@ -714,11 +738,47 @@ fn main() -> ! {
                         } else {
                             ""
                         };
+                        base_theme = None;
                         apply_theme_cmd(&mut app, dark, name);
                         app.step();
                         force_full_render = true;
                         send_ack(&mut serial, MSG_SET_THEME, u32::from(dark), 0);
                     }
+                }
+
+                MSG_SET_COLOR_TOKEN => {
+                    if let Some((name, rgba)) = decode_color_token_payload(payload) {
+                        let current = app.theme().clone();
+                        if base_theme
+                            .as_ref()
+                            .is_none_or(|b| b.id().as_str() != current.id().as_str())
+                        {
+                            base_theme = Some(current.clone());
+                        }
+                        let mut next = current;
+                        let color = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+                        match parse_builtin_color_token(name) {
+                            Some(tok) => {
+                                next.set(tok, color);
+                            }
+                            None => {
+                                next.set_custom(name, color);
+                            }
+                        }
+                        app.with_theme(next);
+                        app.step();
+                        force_full_render = true;
+                        send_ack(&mut serial, MSG_SET_COLOR_TOKEN, 0, 0);
+                    }
+                }
+
+                MSG_RESET_COLOR_TOKENS => {
+                    if let Some(base) = base_theme.take() {
+                        app.with_theme(base);
+                        app.step();
+                        force_full_render = true;
+                    }
+                    send_ack(&mut serial, MSG_RESET_COLOR_TOKENS, 0, 0);
                 }
 
                 MSG_SET_XRAY => {

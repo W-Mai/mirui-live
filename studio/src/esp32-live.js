@@ -18,6 +18,7 @@ let ws = null;
 let reconnectTimer = null;
 let pushTimer = null;
 let lastMirxPayload = null;
+let lastTokenOverrides = new Map();
 let lastXrayKey = '';
 let lastXrayArgs = null;
 
@@ -66,7 +67,10 @@ export function connectEspBridge() {
       const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
       if (msg.connected && !wasConnected && espSyncEnabled.value && isVisible) {
         if (lastMirxPayload && !espError.value) {
-          wsSend({ type: 'upload_mirx', ...lastMirxPayload });
+          wsSend({ type: 'upload_mirx', ...lastMirxPayload, force: true });
+        }
+        for (const [name, rgba] of lastTokenOverrides.entries()) {
+          wsSend({ type: 'set_color_token', name, ...rgba });
         }
         if (lastXrayArgs) {
           espSyncXray(lastXrayArgs, true);
@@ -105,13 +109,14 @@ export function espRescanPort() {
   wsSend({ type: 'rescan_port' });
 }
 
-export function espPushMirx(bytes, { previewIdx = 0, dark = true, themeId = '' } = {}) {
+export function espPushMirx(bytes, { previewIdx = 0, dark = true, themeId = '', force = false } = {}) {
   if (!bytes || !bytes.length) return;
   const payload = {
     mirx_b64: bytesToBase64(bytes),
     preview_idx: previewIdx,
     dark: Boolean(dark),
     theme: themeId || 'studio',
+    force: Boolean(force),
   };
   lastMirxPayload = payload;
   if (!espConnected.value || !espSyncEnabled.value) return;
@@ -119,8 +124,9 @@ export function espPushMirx(bytes, { previewIdx = 0, dark = true, themeId = '' }
   pushTimer = setTimeout(() => {
     if (espConnected.value && espSyncEnabled.value && lastMirxPayload) {
       wsSend({ type: 'upload_mirx', ...lastMirxPayload });
+      lastMirxPayload.force = false;
     }
-  }, 60);
+  }, force ? 10 : 60);
 }
 
 export function espSelectPreview(index) {
@@ -130,12 +136,27 @@ export function espSelectPreview(index) {
 }
 
 export function espSetTheme(dark, themeId = '') {
+  lastTokenOverrides.clear();
   if (lastMirxPayload) {
     lastMirxPayload.dark = Boolean(dark);
     lastMirxPayload.theme = themeId || 'studio';
   }
   if (!espConnected.value || !espSyncEnabled.value) return;
   wsSend({ type: 'set_theme', dark: Boolean(dark), theme: themeId || 'studio' });
+}
+
+export function espSetColorToken(name, r, g, b, a = 255) {
+  if (!name) return;
+  const rgba = { r: Number(r) & 255, g: Number(g) & 255, b: Number(b) & 255, a: Number(a) & 255 };
+  lastTokenOverrides.set(name, rgba);
+  if (!espConnected.value || !espSyncEnabled.value) return;
+  wsSend({ type: 'set_color_token', name, ...rgba });
+}
+
+export function espResetColorTokens() {
+  lastTokenOverrides.clear();
+  if (!espConnected.value || !espSyncEnabled.value) return;
+  wsSend({ type: 'reset_color_tokens' });
 }
 
 export function espSetPlayback(paused, timeScale) {

@@ -11,10 +11,11 @@ use base64::Engine;
 use mirui_live_protocol::{
     MAX_CHUNK_BYTES, MAX_DECODED_FRAME, MAX_ENCODED_FRAME, MAX_XRAY_BOXES, MSG_ACK, MSG_LOG,
     MSG_MODULE_BEGIN, MSG_MODULE_CHUNK, MSG_MODULE_COMMIT, MSG_MODULE_STATUS, MSG_PING,
-    MSG_POINTER, MSG_PONG, MSG_SELECT_PREVIEW, MSG_SET_MODEL_FIELD, MSG_SET_PLAYBACK,
-    MSG_SET_THEME, MSG_SET_XRAY, MSG_TELEMETRY, POINTER_DOWN, POINTER_MOVE, POINTER_UP,
-    XRAY_FLAG_ALL_BOXES, XRAY_FLAG_ENABLED, XRAY_FLAG_SHOW_PADDING, XrayBox, XrayRect, XrayState,
-    cobs_decode_frame, cobs_encode_frame, crc32, encode_xray_payload,
+    MSG_POINTER, MSG_PONG, MSG_RESET_COLOR_TOKENS, MSG_SELECT_PREVIEW, MSG_SET_COLOR_TOKEN,
+    MSG_SET_MODEL_FIELD, MSG_SET_PLAYBACK, MSG_SET_THEME, MSG_SET_XRAY, MSG_TELEMETRY,
+    POINTER_DOWN, POINTER_MOVE, POINTER_UP, XRAY_FLAG_ALL_BOXES, XRAY_FLAG_ENABLED,
+    XRAY_FLAG_SHOW_PADDING, XrayBox, XrayRect, XrayState, cobs_decode_frame, cobs_encode_frame,
+    crc32, encode_color_token_payload, encode_xray_payload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -36,6 +37,8 @@ enum ClientCmd {
         dark: bool,
         #[serde(default)]
         theme: String,
+        #[serde(default)]
+        force: bool,
     },
     SelectPreview {
         index: u8,
@@ -45,6 +48,15 @@ enum ClientCmd {
         #[serde(default)]
         theme: String,
     },
+    SetColorToken {
+        name: String,
+        r: u8,
+        g: u8,
+        b: u8,
+        #[serde(default = "default_alpha")]
+        a: u8,
+    },
+    ResetColorTokens,
     SetXray {
         enabled: bool,
         #[serde(default = "default_true")]
@@ -76,6 +88,9 @@ enum ClientCmd {
 
 fn default_true() -> bool {
     true
+}
+fn default_alpha() -> u8 {
+    255
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -258,6 +273,109 @@ fn wait_for_module_status(
     }
 }
 
+fn send_color_token_override(
+    port: &mut SerialPort,
+    name: &str,
+    rgba: [u8; 4],
+) -> Result<(), String> {
+    let mut payload = [0u8; MAX_DECODED_FRAME];
+    if let Some(len) = encode_color_token_payload(name, rgba, &mut payload) {
+        send_frame(port, MSG_SET_COLOR_TOKEN, &payload[..len]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+enum UploadAttempt {
+    Ok(bool),
+    Retryable(String),
+    Rejected(String),
+    Io(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_mirx_once(
+    sp: &mut SerialPort,
+    framing: &mut SerialFraming,
+    rx_queue: &mut VecDeque<(u8, Vec<u8>)>,
+    clients: &BroadcastList,
+    bytes: &[u8],
+    checksum: u32,
+    preview_idx: u8,
+    dark: bool,
+    theme: &str,
+) -> UploadAttempt {
+    let total_len = bytes.len() as u32;
+    let mut begin = [0u8; 8];
+    begin[0..4].copy_from_slice(&total_len.to_le_bytes());
+    begin[4..8].copy_from_slice(&checksum.to_le_bytes());
+
+    if let Err(err) = sp.write_all(&[0x00]) {
+        return UploadAttempt::Io(err.to_string());
+    }
+    if let Err(err) = send_frame(sp, MSG_MODULE_BEGIN, &begin) {
+        return UploadAttempt::Io(err.to_string());
+    }
+    match wait_for_ack(
+        sp,
+        framing,
+        rx_queue,
+        clients,
+        MSG_MODULE_BEGIN,
+        Duration::from_millis(2500),
+    ) {
+        Err(WaitErr::Io(err)) => return UploadAttempt::Io(err),
+        Err(WaitErr::Timeout(msg)) => return UploadAttempt::Retryable(msg),
+        Ok((_, status)) if status != 0 => {
+            return UploadAttempt::Rejected(format!(
+                "ESP32 rejected module (status={status}, {total_len}B)"
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let mut offset = 0usize;
+    let mut chunk_buf = [0u8; 4 + MAX_CHUNK_BYTES];
+    while offset < bytes.len() {
+        let end = (offset + MAX_CHUNK_BYTES).min(bytes.len());
+        let slice = &bytes[offset..end];
+        chunk_buf[0..4].copy_from_slice(&(offset as u32).to_le_bytes());
+        chunk_buf[4..4 + slice.len()].copy_from_slice(slice);
+        if let Err(err) = send_frame(sp, MSG_MODULE_CHUNK, &chunk_buf[..4 + slice.len()]) {
+            return UploadAttempt::Io(err.to_string());
+        }
+        match wait_for_ack(
+            sp,
+            framing,
+            rx_queue,
+            clients,
+            MSG_MODULE_CHUNK,
+            Duration::from_millis(2000),
+        ) {
+            Ok((_, 0)) => {}
+            Ok((_, st)) => return UploadAttempt::Retryable(format!("chunk NACK status={st}")),
+            Err(WaitErr::Timeout(msg)) => return UploadAttempt::Retryable(msg),
+            Err(WaitErr::Io(err)) => return UploadAttempt::Io(err),
+        }
+        offset = end;
+    }
+
+    let theme_bytes = theme.as_bytes();
+    let tlen = theme_bytes.len().min(64);
+    let mut commit = Vec::with_capacity(3 + tlen);
+    commit.push(preview_idx);
+    commit.push(u8::from(dark));
+    commit.push(tlen as u8);
+    commit.extend_from_slice(&theme_bytes[..tlen]);
+    if let Err(err) = send_frame(sp, MSG_MODULE_COMMIT, &commit) {
+        return UploadAttempt::Io(err.to_string());
+    }
+    match wait_for_module_status(sp, framing, rx_queue, clients, Duration::from_millis(4000)) {
+        Ok(ok) => UploadAttempt::Ok(ok),
+        Err(WaitErr::Timeout(msg)) => UploadAttempt::Retryable(msg),
+        Err(WaitErr::Io(err)) => UploadAttempt::Io(err),
+    }
+}
+
 fn serial_worker(
     cmd_rx: Receiver<ClientCmd>,
     clients: BroadcastList,
@@ -270,6 +388,7 @@ fn serial_worker(
     let mut ping_seq: u16 = 0;
     let mut read_buf = [0u8; 512];
     let mut loaded_sig: Option<(u32, usize, u8, bool, String)> = None;
+    let mut active_token_overrides: Vec<(String, [u8; 4])> = Vec::new();
 
     let emit_status = |connected: bool, path: Option<&Path>, error: Option<String>| {
         let msg = json!({
@@ -375,6 +494,7 @@ fn serial_worker(
                     preview_idx,
                     dark,
                     theme,
+                    force,
                 } => {
                     let t0 = Instant::now();
                     match base64::engine::general_purpose::STANDARD.decode(&mirx_b64) {
@@ -383,169 +503,84 @@ fn serial_worker(
                             Ok(())
                         }
                         Ok(bytes) => {
-                            let total_len = bytes.len() as u32;
                             let checksum = crc32(&bytes);
                             let sig = (checksum, bytes.len(), preview_idx, dark, theme.clone());
-                            if loaded_sig.as_ref() == Some(&sig) {
+                            if !force && loaded_sig.as_ref() == Some(&sig) {
                                 Ok(())
                             } else {
-                                let mut begin = [0u8; 8];
-                                begin[0..4].copy_from_slice(&total_len.to_le_bytes());
-                                begin[4..8].copy_from_slice(&checksum.to_le_bytes());
+                                let mut last_err: Option<String> = None;
+                                let mut io_err: Option<String> = None;
+                                let mut succeeded: Option<bool> = None;
 
-                                // Resync COBS framing before beginning a new module upload
-                                if let Err(err) = sp.write_all(&[0x00]) {
-                                    Err(err.to_string())
-                                } else if let Err(err) = send_frame(sp, MSG_MODULE_BEGIN, &begin) {
-                                    Err(err.to_string())
-                                } else {
-                                    match wait_for_ack(
+                                for attempt in 0..2 {
+                                    if attempt > 0 {
+                                        eprintln!(
+                                            "[bridge] retrying {}B .mirx upload (attempt {})",
+                                            bytes.len(),
+                                            attempt + 1
+                                        );
+                                        thread::sleep(Duration::from_millis(40));
+                                    }
+                                    match upload_mirx_once(
                                         sp,
                                         &mut framing,
                                         &mut rx_queue,
                                         &clients,
-                                        MSG_MODULE_BEGIN,
-                                        Duration::from_millis(2500),
+                                        &bytes,
+                                        checksum,
+                                        preview_idx,
+                                        dark,
+                                        &theme,
                                     ) {
-                                        Err(WaitErr::Io(err)) => Err(err),
-                                        Err(WaitErr::Timeout(msg)) => {
-                                            eprintln!("[bridge] {msg} (keeping serial open)");
-                                            broadcast(
-                                                &clients,
-                                                json!({
-                                                    "type": "module_status",
-                                                    "ok": false,
-                                                    "load_ms": 0,
-                                                    "free_heap": 0,
-                                                    "preview_count": 0,
-                                                    "msg": msg
-                                                })
-                                                .to_string(),
-                                            );
-                                            Ok(())
+                                        UploadAttempt::Ok(ok) => {
+                                            succeeded = Some(ok);
+                                            break;
                                         }
-                                        Ok((_, status)) if status != 0 => {
-                                            broadcast(
-                                                &clients,
-                                                json!({
-                                                    "type": "module_status",
-                                                    "ok": false,
-                                                    "load_ms": 0,
-                                                    "free_heap": 0,
-                                                    "preview_count": 0,
-                                                    "msg": format!("ESP32 rejected module (status={status}, {total_len}B)")
-                                                })
-                                                .to_string(),
-                                            );
-                                            Ok(())
+                                        UploadAttempt::Retryable(msg) => {
+                                            eprintln!("[bridge] upload transient error: {msg}");
+                                            last_err = Some(msg);
                                         }
-                                        Ok(_) => {
-                                            let mut io_err: Option<String> = None;
-                                            let mut proto_err: Option<String> = None;
-                                            let mut offset = 0usize;
-                                            let mut chunk_buf = [0u8; 4 + MAX_CHUNK_BYTES];
-                                            while offset < bytes.len() {
-                                                let end =
-                                                    (offset + MAX_CHUNK_BYTES).min(bytes.len());
-                                                let slice = &bytes[offset..end];
-                                                chunk_buf[0..4].copy_from_slice(
-                                                    &(offset as u32).to_le_bytes(),
-                                                );
-                                                chunk_buf[4..4 + slice.len()]
-                                                    .copy_from_slice(slice);
-                                                if let Err(err) = send_frame(
-                                                    sp,
-                                                    MSG_MODULE_CHUNK,
-                                                    &chunk_buf[..4 + slice.len()],
-                                                ) {
-                                                    io_err = Some(err.to_string());
-                                                    break;
-                                                }
-                                                match wait_for_ack(
-                                                    sp,
-                                                    &mut framing,
-                                                    &mut rx_queue,
-                                                    &clients,
-                                                    MSG_MODULE_CHUNK,
-                                                    Duration::from_millis(1200),
-                                                ) {
-                                                    Ok((_, 0)) => {}
-                                                    Ok((_, st)) => {
-                                                        proto_err =
-                                                            Some(format!("chunk NACK status={st}"));
-                                                        break;
-                                                    }
-                                                    Err(WaitErr::Timeout(msg)) => {
-                                                        proto_err = Some(msg);
-                                                        break;
-                                                    }
-                                                    Err(WaitErr::Io(err)) => {
-                                                        io_err = Some(err);
-                                                        break;
-                                                    }
-                                                }
-                                                offset = end;
-                                            }
-                                            if let Some(err) = io_err {
-                                                Err(err)
-                                            } else if let Some(msg) = proto_err {
-                                                eprintln!("[bridge] upload aborted: {msg}");
-                                                broadcast(
-                                                    &clients,
-                                                    json!({
-                                                        "type": "module_status",
-                                                        "ok": false,
-                                                        "load_ms": 0,
-                                                        "free_heap": 0,
-                                                        "preview_count": 0,
-                                                        "msg": msg
-                                                    })
-                                                    .to_string(),
-                                                );
-                                                Ok(())
-                                            } else {
-                                                let theme_bytes = theme.as_bytes();
-                                                let tlen = theme_bytes.len().min(64);
-                                                let mut commit = Vec::with_capacity(3 + tlen);
-                                                commit.push(preview_idx);
-                                                commit.push(u8::from(dark));
-                                                commit.push(tlen as u8);
-                                                commit.extend_from_slice(&theme_bytes[..tlen]);
-                                                if let Err(err) =
-                                                    send_frame(sp, MSG_MODULE_COMMIT, &commit)
-                                                {
-                                                    Err(err.to_string())
-                                                } else {
-                                                    let tx_ms = t0.elapsed().as_millis();
-                                                    match wait_for_module_status(
-                                                        sp,
-                                                        &mut framing,
-                                                        &mut rx_queue,
-                                                        &clients,
-                                                        Duration::from_millis(3500),
-                                                    ) {
-                                                        Ok(ok) => {
-                                                            if ok {
-                                                                loaded_sig = Some(sig);
-                                                            }
-                                                            eprintln!(
-                                                                "[bridge] uploaded {}B .mirx (tx={}ms, total={}ms, ok={ok})",
-                                                                bytes.len(),
-                                                                tx_ms,
-                                                                t0.elapsed().as_millis()
-                                                            );
-                                                            Ok(())
-                                                        }
-                                                        Err(WaitErr::Timeout(msg)) => {
-                                                            eprintln!("[bridge] {msg}");
-                                                            Ok(())
-                                                        }
-                                                        Err(WaitErr::Io(err)) => Err(err),
-                                                    }
-                                                }
-                                            }
+                                        UploadAttempt::Rejected(msg) => {
+                                            last_err = Some(msg);
+                                            break;
+                                        }
+                                        UploadAttempt::Io(err) => {
+                                            io_err = Some(err);
+                                            break;
                                         }
                                     }
+                                }
+
+                                if let Some(err) = io_err {
+                                    Err(err)
+                                } else if let Some(ok) = succeeded {
+                                    if ok {
+                                        loaded_sig = Some(sig);
+                                        for (name, rgba) in &active_token_overrides {
+                                            let _ = send_color_token_override(sp, name, *rgba);
+                                        }
+                                    }
+                                    eprintln!(
+                                        "[bridge] uploaded {}B .mirx (total={}ms, ok={ok})",
+                                        bytes.len(),
+                                        t0.elapsed().as_millis()
+                                    );
+                                    Ok(())
+                                } else {
+                                    let msg = last_err.unwrap_or_else(|| "upload failed".into());
+                                    broadcast(
+                                        &clients,
+                                        json!({
+                                            "type": "module_status",
+                                            "ok": false,
+                                            "load_ms": 0,
+                                            "free_heap": 0,
+                                            "preview_count": 0,
+                                            "msg": msg
+                                        })
+                                        .to_string(),
+                                    );
+                                    Ok(())
                                 }
                             }
                         }
@@ -558,6 +593,7 @@ fn serial_worker(
                     send_frame(sp, MSG_SELECT_PREVIEW, &[index]).map_err(|e| e.to_string())
                 }
                 ClientCmd::SetTheme { dark, theme } => {
+                    active_token_overrides.clear();
                     if let Some(ref mut sig) = loaded_sig {
                         sig.3 = dark;
                         sig.4 = theme.clone();
@@ -569,6 +605,20 @@ fn serial_worker(
                     payload.push(tlen as u8);
                     payload.extend_from_slice(&tb[..tlen]);
                     send_frame(sp, MSG_SET_THEME, &payload).map_err(|e| e.to_string())
+                }
+                ClientCmd::SetColorToken { name, r, g, b, a } => {
+                    let rgba = [r, g, b, a];
+                    if let Some(entry) = active_token_overrides.iter_mut().find(|(n, _)| n == &name)
+                    {
+                        entry.1 = rgba;
+                    } else {
+                        active_token_overrides.push((name.clone(), rgba));
+                    }
+                    send_color_token_override(sp, &name, rgba)
+                }
+                ClientCmd::ResetColorTokens => {
+                    active_token_overrides.clear();
+                    send_frame(sp, MSG_RESET_COLOR_TOKENS, &[]).map_err(|e| e.to_string())
                 }
                 ClientCmd::SetXray {
                     enabled,

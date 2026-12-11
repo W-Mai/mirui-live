@@ -14,7 +14,9 @@ import {
   espPushMirx,
   espReloads,
   espRescanPort,
+  espResetColorTokens,
   espSelectPreview,
+  espSetColorToken,
   espSetModelField,
   espSetPlayback,
   espSetTheme,
@@ -2022,7 +2024,7 @@ async function boot() {
   }
 }
 
-function compileNow() {
+function compileNow(forceEsp = false) {
   if (!playground) return;
   const raw = isMultiFile.value && typeof playground.compile_and_reload_project === 'function'
     ? playground.compile_and_reload_project(JSON.stringify(files.value), bundleTheme.value)
@@ -2081,6 +2083,7 @@ function compileNow() {
       previewIdx: activePreviewIdx.value,
       dark: previewDark.value,
       themeId: savedThemeId.value || 'studio',
+      force: forceEsp === true,
     });
   }
   if (rafId === undefined) draw();
@@ -2305,7 +2308,7 @@ const xraySelectedNode = computed(() => {
 function pushEspXrayState(force = false) {
   espSyncXray(
     {
-      enabled: xrayEnabled.value,
+      enabled: xrayEnabled.value || inspect3d.value,
       nodes: xrayNodes.value,
       hovered: xrayHovered.value,
       selected: xraySelectedNode.value,
@@ -2317,11 +2320,12 @@ function pushEspXrayState(force = false) {
 }
 
 watch(
-  [xrayEnabled, xrayHovered, xraySelectedNode, xrayNodes, espSyncEnabled, espConnected],
+  [xrayEnabled, inspect3d, xrayHovered, xraySelectedNode, xrayNodes, espSyncEnabled, espConnected],
   () => pushEspXrayState(false),
 );
 
 let espPointerDown = false;
+let espPostClickSyncTimer = 0;
 function onCanvasEspPointerDown(ev) {
   canvas.value?.focus();
   if (xrayEnabled.value || !canvas.value) return;
@@ -2336,6 +2340,22 @@ function onCanvasEspPointerUp(ev) {
   if (!espPointerDown || !canvas.value) return;
   espPointerDown = false;
   espPointer('up', ev.clientX, ev.clientY, canvas.value, xrayNodes.value);
+  // Authoritatively sync scalar Model fields after pointer interaction so Web and
+  // device never drift even when their preview viewport dimensions differ.
+  clearTimeout(espPostClickSyncTimer);
+  espPostClickSyncTimer = setTimeout(() => {
+    if (!playground || !espConnected.value || !espSyncEnabled.value) return;
+    const prev = new Map(prevFieldVals.value);
+    pollRuntimeTelemetry();
+    for (const slot of modelSlots.value) {
+      for (const field of slot.fields || []) {
+        const key = `${slot.slot}:${field.index}`;
+        if (prev.get(key) !== field.value && (field.kind === 'I32' || field.kind === 'Bool' || field.kind === 'Fixed')) {
+          espSetModelField(slot.slot, field.index, field.value);
+        }
+      }
+    }
+  }, 45);
 }
 
 function toggleEspSync() {
@@ -2634,7 +2654,9 @@ function applyPickedColor({ rust, hex }) {
 function applyOverrideThemeToken({ name, rgba, hex }) {
   if (!playground || !name) return;
   if (typeof playground.set_theme_token === 'function') {
-    playground.set_theme_token(name, rgba.r, rgba.g, rgba.b, rgba.a ?? 255);
+    const a = rgba.a ?? 255;
+    playground.set_theme_token(name, rgba.r, rgba.g, rgba.b, a);
+    espSetColorToken(name, rgba.r, rgba.g, rgba.b, a);
     syncLivePalette();
     if (colorPicker.value && colorPicker.value.tokenName === name) {
       colorPicker.value = { ...colorPicker.value, color: hex };
@@ -2665,6 +2687,7 @@ function injectCustomThemeToken() {
   if (!clean || !playground) return;
   customTokenDraft.value = '';
   playground.set_theme_token(clean, 111, 130, 255, 255);
+  espSetColorToken(clean, 111, 130, 255, 255);
   syncLivePalette();
   if (rafId === undefined) draw();
 }
@@ -2693,6 +2716,7 @@ function selectThemeById(themeId) {
 function resetThemeTokens() {
   if (!playground || typeof playground.reset_theme_tokens !== 'function') return;
   playground.reset_theme_tokens();
+  espResetColorTokens();
   syncLivePalette();
   if (colorPicker.value?.tokenName) {
     const restored = liveTokenHexMap.value.get(colorPicker.value.tokenName);
@@ -3079,7 +3103,7 @@ onMounted(() => {
         scheduleStudioPersist();
         scheduleAutoCompile(260);
       },
-      onCompile: () => compileNow(),
+              onCompile: () => compileNow(true),
       onScrub: () => {
         scheduleStudioPersist();
         scheduleAutoCompile(75);
@@ -3459,7 +3483,7 @@ onBeforeUnmount(() => {
                 class="mv-reload-run"
                 :disabled="status !== 'ready'"
                 :title="zh ? '立即编译并原子热重载 (⌘↵ / Ctrl+Enter)' : 'Compile & atomic hot-reload (⌘↵ / Ctrl+Enter)'"
-                @click="compileNow"
+                @click="compileNow(true)"
               >
                 <span>{{ zh ? '热重载' : 'Reload' }}</span>
                 <kbd>⌘↵</kbd>
@@ -4056,6 +4080,7 @@ onBeforeUnmount(() => {
                 :zh="zh"
                 :dark="previewDark"
                 @select-node="node => selectInspectedNode(node, true)"
+                @hover-node="node => { xrayHovered = node; }"
               />
             </Transition>
 

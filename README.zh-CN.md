@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.svg" alt="mirui-live logo" width="112" />
+
 # mirui-live
 
 **面向 [mirui](https://github.com/W-Mai/mirui) 的零烧录实时 UI 调试工作台与设备热重载运行时。**

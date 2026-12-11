@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="mirui-live logo">
+  <defs>
+    <linearGradient id="ml-bg" x1="12%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#171D35"/>
+      <stop offset="55%" stop-color="#101424"/>
+      <stop offset="100%" stop-color="#0A0D18"/>
+    </linearGradient>
+    <linearGradient id="ml-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A5B4FC" stop-opacity="0.55"/>
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.40"/>
+    </linearGradient>
+    <linearGradient id="ml-layer-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="ml-layer-top" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="52%" stop-color="#5B7CFA"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <radialGradient id="ml-glow" cx="72%" cy="28%" r="48%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Outer macOS-pro squircle emblem -->
+  <rect x="4" y="4" width="152" height="152" rx="34" fill="url(#ml-bg)"/>
+  <rect x="4" y="4" width="152" height="152" rx="34" fill="url(#ml-glow)"/>
+  <rect x="4.75" y="4.75" width="150.5" height="150.5" rx="33.25" fill="none" stroke="url(#ml-rim)" stroke-width="1.5"/>
+
+  <!-- Subtle architectural dot hints -->
+  <g fill="#94A3B8" fill-opacity="0.16">
+    <circle cx="28" cy="28" r="1.5"/><circle cx="44" cy="28" r="1.5"/>
+    <circle cx="28" cy="44" r="1.5"/>
+    <circle cx="132" cy="132" r="1.5"/><circle cx="116" cy="132" r="1.5"/>
+    <circle cx="132" cy="116" r="1.5"/>
+  </g>
+
+  <!-- Layer 1 (Bottom): Hardware MCU plane with subtle PCB pins -->
+  <g stroke="#334155" stroke-width="2" stroke-linecap="round">
+    <line x1="56" y1="117" x2="50" y2="122"/>
+    <line x1="68" y1="123" x2="62" y2="128"/>
+    <line x1="92" y1="123" x2="98" y2="128"/>
+    <line x1="104" y1="117" x2="110" y2="122"/>
+  </g>
+  <path d="M80 78 L124 100 L80 122 L36 100 Z" fill="#13192B" stroke="#475569" stroke-width="1.8" stroke-linejoin="round"/>
+
+  <!-- Layer 2 (Middle): Translucent 3D Exploded Inspector layer -->
+  <path d="M80 58 L124 80 L80 102 L36 80 Z" fill="url(#ml-layer-mid)" stroke="#818CF8" stroke-width="1.7" stroke-linejoin="round"/>
+
+  <!-- Layer 3 (Top): Active Luminous mirui UI plane -->
+  <path d="M80 38 L124 60 L80 82 L36 60 Z" fill="url(#ml-layer-top)" stroke="#E0E7FF" stroke-opacity="0.72" stroke-width="1.4" stroke-linejoin="round"/>
+
+  <!-- Crisp geometric UI bar motif on the top plane -->
+  <path d="M62 56 L80 47 L98 56" fill="none" stroke="#FFFFFF" stroke-opacity="0.90" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M66 64 L80 71 L94 64" fill="none" stroke="#FFFFFF" stroke-opacity="0.58" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Live Hot-Reload Pulse Badge (top-right) -->
+  <circle cx="122" cy="36" r="14" fill="#34D399" fill-opacity="0.14"/>
+  <circle cx="122" cy="36" r="9.5" fill="none" stroke="#34D399" stroke-opacity="0.55" stroke-width="1.6"/>
+  <circle cx="122" cy="36" r="5" fill="#34D399"/>
+</svg>
