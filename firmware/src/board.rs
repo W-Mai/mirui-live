@@ -1,6 +1,6 @@
 use embedded_hal::spi::SpiBus;
 use esp_hal::gpio::Output;
-use mirui_live_protocol::{XrayRect, XrayState};
+use mirui_live::wire::{XrayRect, XrayState};
 
 pub const W: u16 = 128;
 pub const H: u16 = 128;

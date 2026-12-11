@@ -900,8 +900,6 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "miril"
 version = "0.61.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5968760577e633fa730f1ea5803f8b4cf68fb57984e4d8c510d4acb69e394b3d"
 dependencies = [
  "mirui-schema",
  "proc-macro2",
@@ -913,8 +911,6 @@ dependencies = [
 [[package]]
 name = "mirui"
 version = "0.61.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "227d3c2c1031041cba3550b9795b85b458858925bb0c851c469613b86238de2a"
 dependencies = [
  "critical-section",
  "hashbrown 0.15.5",
@@ -926,8 +922,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mirui-live"
+version = "0.61.0"
+dependencies = [
+ "mirui",
+ "mirvm",
+]
+
+[[package]]
 name = "mirui-live-esp32c3"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "critical-section",
  "embedded-hal 1.0.0",
@@ -935,20 +939,14 @@ dependencies = [
  "esp-bootloader-esp-idf",
  "esp-hal",
  "mirui",
- "mirui-live-protocol",
+ "mirui-live",
  "mirvm",
  "mirx",
 ]
 
 [[package]]
-name = "mirui-live-protocol"
-version = "0.1.0"
-
-[[package]]
 name = "mirui-macros"
 version = "0.61.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c41420dba0f8b07f8ac9ee123b0fc808ce3bb757fff929a476c341297f3ba673"
 dependencies = [
  "miril",
  "mirui-schema",
@@ -961,14 +959,10 @@ dependencies = [
 [[package]]
 name = "mirui-schema"
 version = "0.61.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "160e460ca8fc43f1e72d9ff8bf441dc77838894da7872d0b758292537b85960e"
 
 [[package]]
 name = "mirvm"
 version = "0.61.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf725f93caab0ab4bb6a010caf79e40984abcbff800a3dee8023dd46c30af05a"
 dependencies = [
  "critical-section",
  "libm",
@@ -980,8 +974,6 @@ dependencies = [
 [[package]]
 name = "mirx"
 version = "0.61.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0aa4a9d4e777d1da699ccfb4c65cbb475ed300ac8ba373e86a301326ac4dec8"
 dependencies = [
  "ttf-parser",
  "wide",
