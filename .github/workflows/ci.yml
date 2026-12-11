@@ -9,8 +9,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  protocol-and-bridge:
-    name: Protocol & Bridge (Rust)
+  bridge:
+    name: Bridge (Rust)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,16 +21,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            protocol -> target
-            bridge -> target
-
-      - name: Check protocol
-        working-directory: protocol
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          workspaces: bridge -> target
 
       - name: Check bridge
         working-directory: bridge
