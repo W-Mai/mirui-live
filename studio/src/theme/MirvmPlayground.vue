@@ -23,6 +23,7 @@ import {
   espStatusText,
   espSyncEnabled,
   espSyncXray,
+  onEspModelDelta,
 } from '../esp32-live';
 import ESP_POCKET_HUD from '../presets/esp_pocket_hud.rs?raw';
 import ESP_RADAR from '../presets/esp_radar.rs?raw';
@@ -2351,7 +2352,7 @@ function onCanvasEspPointerUp(ev) {
       for (const field of slot.fields || []) {
         const key = `${slot.slot}:${field.index}`;
         if (prev.get(key) !== field.value && (field.kind === 'I32' || field.kind === 'Bool' || field.kind === 'Fixed')) {
-          espSetModelField(slot.slot, field.index, field.value);
+          espSetModelField(slot.slot, field.index, field.value, field.kind);
         }
       }
     }
@@ -2967,8 +2968,16 @@ function triggerBootOnce() {
   boot();
 }
 
+let unsubEspModelDelta = null;
+
 onMounted(() => {
   connectEspBridge();
+  unsubEspModelDelta = onEspModelDelta((delta) => {
+    if (!playground || !espSyncEnabled.value) return;
+    if (typeof delta?.slot !== 'number' || typeof delta?.field_idx !== 'number') return;
+    playground.set_model_field(delta.slot, delta.field_idx, String(delta.value));
+    pollRuntimeTelemetry();
+  });
   if (isStudio.value) {
     syncStudioLangFromStorage();
     studioProjects.value = loadStudioProjects();
@@ -3161,6 +3170,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  unsubEspModelDelta?.();
+  unsubEspModelDelta = null;
   bootObserver?.disconnect();
   themeObserver?.disconnect();
   expandAnim?.cancel();

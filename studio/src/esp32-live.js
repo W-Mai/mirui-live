@@ -12,6 +12,9 @@ export const espReloads = ref(0);
 export const espLastMs = ref(0);
 export const espSyncEnabled = ref(true);
 export const espStatusText = ref('Connecting…');
+export const espDeviceName = ref('ESP32-C3');
+export const espViewport = ref({ w: ESP_W, h: ESP_H });
+export const espDeviceLayout = ref({ w: ESP_W, h: ESP_H, nodes: [] });
 export const espError = ref('');
 
 let ws = null;
@@ -21,6 +24,12 @@ let lastMirxPayload = null;
 let lastTokenOverrides = new Map();
 let lastXrayKey = '';
 let lastXrayArgs = null;
+const modelDeltaListeners = new Set();
+
+export function onEspModelDelta(fn) {
+  modelDeltaListeners.add(fn);
+  return () => modelDeltaListeners.delete(fn);
+}
 
 function bytesToBase64(bytes) {
   let binary = '';
@@ -62,8 +71,8 @@ export function connectEspBridge() {
       espPort.value = msg.port || '';
       espError.value = msg.error || '';
       espStatusText.value = msg.connected
-        ? `ESP32-C3 · ${(msg.port || 'USB').replace('/dev/', '')}`
-        : 'ESP32 未连接';
+        ? `${espDeviceName.value} · ${(msg.port || 'Link').replace('/dev/', '')}`
+        : 'Device Offline';
       const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
       if (msg.connected && !wasConnected && espSyncEnabled.value && isVisible) {
         if (lastMirxPayload && !espError.value) {
@@ -76,6 +85,12 @@ export function connectEspBridge() {
           espSyncXray(lastXrayArgs, true);
         }
       }
+    } else if (msg.type === 'welcome') {
+      espConnected.value = true;
+      if (msg.device_name) espDeviceName.value = msg.device_name;
+      if (msg.w && msg.h) espViewport.value = { w: Number(msg.w), h: Number(msg.h) };
+      if (msg.free_heap) espHeapKb.value = Math.round(Number(msg.free_heap) / 1024);
+      espStatusText.value = `${espDeviceName.value} · ${(espPort.value || 'Link').replace('/dev/', '')}`;
     } else if (msg.type === 'pong') {
       espConnected.value = true;
       espFps.value = Number(msg.fps || 0);
@@ -94,6 +109,20 @@ export function connectEspBridge() {
       espFps.value = Number(msg.fps || 0);
       espHeapKb.value = Math.round(Number(msg.free_heap || 0) / 1024);
       espReloads.value = Number(msg.reloads || 0);
+    } else if (msg.type === 'layout_snapshot') {
+      espDeviceLayout.value = {
+        w: Number(msg.w || espViewport.value.w),
+        h: Number(msg.h || espViewport.value.h),
+        nodes: Array.isArray(msg.nodes) ? msg.nodes : [],
+      };
+    } else if (msg.type === 'model_delta') {
+      for (const fn of modelDeltaListeners) {
+        try {
+          fn(msg);
+        } catch {
+          // ignore listener error
+        }
+      }
     }
   };
 
@@ -164,14 +193,30 @@ export function espSetPlayback(paused, timeScale) {
   wsSend({ type: 'set_playback', paused: Boolean(paused), time_scale: Number(timeScale || 1) });
 }
 
-export function espSetModelField(slot, fieldIdx, rawValue) {
+export function espSetModelField(slot, fieldIdx, rawValue, kind = '') {
   if (!espConnected.value || !espSyncEnabled.value) return;
   wsSend({
     type: 'set_model_field',
     slot: Number(slot),
     field_idx: Number(fieldIdx),
     value: String(rawValue),
+    kind: String(kind || ''),
   });
+}
+
+export function espQueryLayout() {
+  if (!espConnected.value) return;
+  wsSend({ type: 'query_layout' });
+}
+
+export function espQueryModels() {
+  if (!espConnected.value) return;
+  wsSend({ type: 'query_models' });
+}
+
+export function espSetLocale(tag) {
+  if (!espConnected.value || !espSyncEnabled.value) return;
+  wsSend({ type: 'set_locale', tag: String(tag || 'en-US') });
 }
 
 function classifyKind(kindStr) {
