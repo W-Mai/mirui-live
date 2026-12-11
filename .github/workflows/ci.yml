@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  protocol-and-bridge:
+    name: Protocol & Bridge (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            protocol -> target
+            bridge -> target
+
+      - name: Check protocol
+        working-directory: protocol
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Check bridge
+        working-directory: bridge
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo build --release
+
+  studio:
+    name: Web Studio (Vue + Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install & build Studio
+        working-directory: studio
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+          test -f ../web/index.html
+
+  firmware-esp32c3:
+    name: Firmware (ESP32-C3 riscv32imc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imc-unknown-none-elf
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware -> target
+
+      - name: Cross-compile ESP32-C3 firmware
+        working-directory: firmware
+        run: cargo build --release

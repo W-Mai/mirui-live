@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-bridge:
+    name: Bridge (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            label: macos-arm64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            label: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build Web Studio bundle
+        working-directory: studio
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Build mirui-live-bridge
+        working-directory: bridge
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package bridge + studio bundle
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          STAGE="mirui-live-${TAG}-${{ matrix.label }}"
+          mkdir -p "dist/${STAGE}"
+          cp "bridge/target/${{ matrix.target }}/release/mirui-live-bridge" "dist/${STAGE}/"
+          cp -R web "dist/${STAGE}/web"
+          cp README.md README.zh-CN.md LICENSE "dist/${STAGE}/"
+          tar -czf "dist/${STAGE}.tar.gz" -C dist "${STAGE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-${{ matrix.label }}
+          path: dist/*.tar.gz
+
+  build-firmware-esp32c3:
+    name: Firmware (ESP32-C3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imc-unknown-none-elf
+
+      - name: Install espflash
+        uses: taiki-e/install-action@v2
+        with:
+          tool: espflash
+
+      - name: Build & export ESP32-C3 flash image
+        working-directory: firmware
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cargo build --release
+          mkdir -p ../dist
+          ELF="target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3"
+          cp "$ELF" "../dist/mirui-live-esp32c3-${TAG}.elf"
+          espflash save-image --chip esp32c3 --merge "$ELF" "../dist/mirui-live-esp32c3-${TAG}-merged.bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32c3
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-bridge, build-firmware-esp32c3]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "mirui-live ${{ github.event.inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          files: release-assets/*

@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 540" width="1160" height="540" role="img" aria-label="mirui-live system architecture">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B0D14"/>
+      <stop offset="100%" stop-color="#111626"/>
+    </linearGradient>
+    <linearGradient id="card-indigo" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#171B2C"/>
+      <stop offset="100%" stop-color="#121522"/>
+    </linearGradient>
+    <linearGradient id="card-cyan" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#13202E"/>
+      <stop offset="100%" stop-color="#101824"/>
+    </linearGradient>
+    <linearGradient id="card-emerald" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#112321"/>
+      <stop offset="100%" stop-color="#0E1A1B"/>
+    </linearGradient>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#818CF8"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <style>
+      .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F8FAFC; }
+      .sub { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94A3B8; }
+      .label { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #E2E8F0; }
+      .mono { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #CBD5E1; }
+      .mono-dim { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94A3B8; }
+      .pill-text { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect width="1160" height="540" rx="18" fill="url(#bg)"/>
+  <rect x="0.75" y="0.75" width="1158.5" height="538.5" rx="17.5" fill="none" stroke="#26304A" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" class="title">mirui-live Architecture — Zero-Reflash Embedded UI Hot-Reload</text>
+  <text x="36" y="62" class="sub">Transport- and target-agnostic live pipeline: edit Rust ui! {} in the browser, push compact .mirx bytecode (2.4–6.8 KB) straight to hardware</text>
+
+  <!-- ==================== COLUMN 1: BROWSER STUDIO ==================== -->
+  <rect x="32" y="88" width="330" height="418" rx="14" fill="url(#card-indigo)" stroke="#3B4570" stroke-width="1.5"/>
+  <rect x="48" y="104" width="118" height="22" rx="6" fill="#312E81"/>
+  <text x="58" y="119" class="pill-text" fill="#C7D2FE">1. WEB STUDIO</text>
+  <text x="176" y="119" class="mono-dim">studio/ · Vue 3 + WASM</text>
+
+  <!-- CodeMirror block -->
+  <rect x="48" y="140" width="298" height="74" rx="10" fill="#0E111B" stroke="#2B3452" stroke-width="1"/>
+  <text x="64" y="164" class="label">CodeMirror 6 Rust Editor</text>
+  <text x="64" y="184" class="mono" fill="#A5B4FC">ui! {} · #[model] · #[preview]</text>
+  <text x="64" y="201" class="mono-dim">Multi-file · ColorToken · Snippets</text>
+
+  <!-- Arrow down -->
+  <line x1="197" y1="214" x2="197" y2="236" stroke="#818CF8" stroke-width="1.8" marker-end="url(#arrow-indigo)"/>
+
+  <!-- mircc WASM compiler -->
+  <rect x="48" y="240" width="298" height="74" rx="10" fill="#131932" stroke="#6366F1" stroke-width="1.2"/>
+  <text x="64" y="264" class="label" fill="#C7D2FE">mircc + mirvm (WASM)</text>
+  <text x="64" y="284" class="mono">Compile in-browser → .mirx bundle</text>
+  <text x="64" y="301" class="mono-dim">Typical payload: 2.4 KB – 6.8 KB</text>
+
+  <!-- Arrow down -->
+  <line x1="197" y1="314" x2="197" y2="336" stroke="#818CF8" stroke-width="1.8" marker-end="url(#arrow-indigo)"/>
+
+  <!-- Web Preview & Inspector -->
+  <rect x="48" y="340" width="298" height="148" rx="10" fill="#0E111B" stroke="#2B3452" stroke-width="1"/>
+  <text x="64" y="364" class="label">Local Preview &amp; DevTools</text>
+  <text x="64" y="388" class="mono">• Interactive Canvas (1:1 parity)</text>
+  <text x="64" y="408" class="mono">• 2D X-Ray &amp; 3D Exploded View</text>
+  <text x="64" y="428" class="mono">• Live State &amp; Theme Token Injector</text>
+  <text x="64" y="448" class="mono">• Source-jump click inspection</text>
+  <text x="64" y="471" class="mono-dim">Synced in real time over WebSocket</text>
+
+  <!-- ==================== COLUMN 2: HOST BRIDGE ==================== -->
+  <rect x="424" y="88" width="292" height="418" rx="14" fill="url(#card-cyan)" stroke="#234861" stroke-width="1.5"/>
+  <rect x="440" y="104" width="124" height="22" rx="6" fill="#0C4A6E"/>
+  <text x="450" y="119" class="pill-text" fill="#BAE6FD">2. HOST BRIDGE</text>
+  <text x="572" y="119" class="mono-dim">bridge/ · Rust</text>
+
+  <!-- HTTP + WS -->
+  <rect x="440" y="140" width="260" height="84" rx="10" fill="#0B131D" stroke="#224056" stroke-width="1"/>
+  <text x="456" y="164" class="label">Local HTTP + WebSocket</text>
+  <text x="456" y="185" class="mono" fill="#7DD3FC">HTTP :4173  → Studio static files</text>
+  <text x="456" y="205" class="mono" fill="#7DD3FC">WS   :4174  ↔ JSON control events</text>
+
+  <!-- Wire Protocol -->
+  <rect x="440" y="242" width="260" height="114" rx="10" fill="#0F1C2A" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="456" y="266" class="label" fill="#E0F2FE">mirui-live-protocol</text>
+  <text x="456" y="286" class="mono">Zero-alloc COBS + CRC16 frames</text>
+  <text x="456" y="305" class="mono-dim">• 224 B chunked .mirx + CRC32</text>
+  <text x="456" y="323" class="mono-dim">• Pointer, Theme, Model, X-Ray</text>
+  <text x="456" y="341" class="mono-dim">• Telemetry (FPS, free_heap, ACK)</text>
+
+  <!-- Transport Layer -->
+  <rect x="440" y="374" width="260" height="114" rx="10" fill="#0B131D" stroke="#224056" stroke-width="1"/>
+  <text x="456" y="398" class="label">Pluggable Transport</text>
+  <rect x="456" y="410" width="228" height="28" rx="6" fill="#0E3A4B" stroke="#38BDF8" stroke-width="1"/>
+  <text x="468" y="428" class="mono" fill="#BAE6FD">Active: USB-Serial / UART</text>
+  <text x="456" y="458" class="mono-dim">Extensible to any byte stream:</text>
+  <text x="456" y="475" class="mono-dim">TCP/Wi-Fi · BLE · USB-HID · RTT</text>
+
+  <!-- ==================== COLUMN 3: TARGET DEVICE ==================== -->
+  <rect x="778" y="88" width="350" height="418" rx="14" fill="url(#card-emerald)" stroke="#1E4D45" stroke-width="1.5"/>
+  <rect x="794" y="104" width="144" height="22" rx="6" fill="#064E3B"/>
+  <text x="804" y="119" class="pill-text" fill="#A7F3D0">3. TARGET DEVICE</text>
+  <text x="948" y="119" class="mono-dim">no_std + alloc</text>
+
+  <!-- Live Host Engine -->
+  <rect x="794" y="140" width="318" height="128" rx="10" fill="#0B1617" stroke="#1E4A44" stroke-width="1"/>
+  <text x="810" y="164" class="label">mirvm + mirui Runtime</text>
+  <text x="810" y="186" class="mono" fill="#6EE7B7">• Hot-swap .mirx without reflash</text>
+  <text x="810" y="206" class="mono">• Declarative ECS + Layout + Anim</text>
+  <text x="810" y="226" class="mono">• 0 B/frame steady-state alloc</text>
+  <text x="810" y="246" class="mono">• On-the-fly 2D X-Ray row overlay</text>
+
+  <!-- Reference Adapter: ESP32-C3 -->
+  <rect x="794" y="286" width="318" height="96" rx="10" fill="#0E2422" stroke="#34D399" stroke-width="1.3"/>
+  <text x="810" y="310" class="label" fill="#D1FAE5">Reference Adapter: ESP32-C3</text>
+  <text x="810" y="331" class="mono">firmware/ · RISC-V (no PSRAM)</text>
+  <text x="810" y="350" class="mono-dim">ST7735 128×128 RGB565 · USB-JTAG</text>
+  <text x="810" y="368" class="mono-dim">Heap used: 162–181 KB / 252 KB</text>
+
+  <!-- Extensible Target Slots -->
+  <rect x="794" y="400" width="318" height="88" rx="10" fill="#0A1415" stroke="#2A5750" stroke-width="1.2" stroke-dasharray="5 4"/>
+  <text x="810" y="424" class="label" fill="#A7F3D0">Any Future Target / Platform</text>
+  <text x="810" y="445" class="mono-dim">Implement Surface + byte transport:</text>
+  <text x="810" y="465" class="mono" fill="#94A3B8">ESP32-S3 · STM32 · RP2040 · NuttX · Linux</text>
+
+  <!-- ==================== CONNECTORS ==================== -->
+  <!-- Studio <-> Bridge -->
+  <line x1="364" y1="184" x2="420" y2="184" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrow-cyan)"/>
+  <line x1="420" y1="202" x2="364" y2="202" stroke="#818CF8" stroke-width="1.8" marker-end="url(#arrow-indigo)"/>
+  <text x="374" y="175" class="mono-dim" fill="#7DD3FC">WS</text>
+
+  <!-- Bridge <-> Target -->
+  <line x1="718" y1="296" x2="774" y2="296" stroke="#34D399" stroke-width="2.2" marker-end="url(#arrow-emerald)"/>
+  <line x1="774" y1="316" x2="718" y2="316" stroke="#38BDF8" stroke-width="1.8" marker-end="url(#arrow-cyan)"/>
+  <text x="723" y="286" class="mono-dim" fill="#6EE7B7">COBS</text>
+</svg>

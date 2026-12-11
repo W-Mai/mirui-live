@@ -1,0 +1,12 @@
+# Rust build artifacts
+target/
+**/target/
+
+# Studio dependencies & Vite build output (built from studio/ -> web/)
+studio/node_modules/
+web/
+dist/
+
+# OS & logs
+.DS_Store
+*.log

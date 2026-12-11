@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 390" width="1160" height="390" role="img" aria-label="mirui-live hot-reload and live-sync protocol flow">
+  <defs>
+    <linearGradient id="bg2" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B0D14"/>
+      <stop offset="100%" stop-color="#101522"/>
+    </linearGradient>
+    <marker id="arr-i" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#818CF8"/>
+    </marker>
+    <marker id="arr-c" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arr-e" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#FBBF24"/>
+    </marker>
+    <style>
+      .t { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F8FAFC; }
+      .s { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #94A3B8; }
+      .actor { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #F1F5F9; }
+      .msg { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #E2E8F0; }
+      .dim { font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94A3B8; }
+    </style>
+  </defs>
+
+  <rect width="1160" height="390" rx="18" fill="url(#bg2)"/>
+  <rect x="0.75" y="0.75" width="1158.5" height="388.5" rx="17.5" fill="none" stroke="#26304A" stroke-width="1.5"/>
+
+  <text x="36" y="38" class="t">Zero-Reflash Hot-Reload &amp; Bidirectional Sync Protocol</text>
+  <text x="36" y="57" class="s">Every frame is COBS-delimited (0x00) with CRC16-CCITT; every .mirx module transfer is verified with CRC32 before atomic VM hot-swap</text>
+
+  <!-- Actors -->
+  <rect x="76" y="76" width="210" height="36" rx="9" fill="#1E1B4B" stroke="#6366F1" stroke-width="1.2"/>
+  <text x="181" y="99" text-anchor="middle" class="actor">Browser Studio (mircc)</text>
+
+  <rect x="475" y="76" width="210" height="36" rx="9" fill="#0C2D42" stroke="#38BDF8" stroke-width="1.2"/>
+  <text x="580" y="99" text-anchor="middle" class="actor">Host Bridge (WS ↔ Serial)</text>
+
+  <rect x="874" y="76" width="210" height="36" rx="9" fill="#08332B" stroke="#34D399" stroke-width="1.2"/>
+  <text x="979" y="99" text-anchor="middle" class="actor">Target Device (mirvm)</text>
+
+  <!-- Lifelines -->
+  <line x1="181" y1="112" x2="181" y2="366" stroke="#334155" stroke-width="1.4" stroke-dasharray="5 5"/>
+  <line x1="580" y1="112" x2="580" y2="366" stroke="#334155" stroke-width="1.4" stroke-dasharray="5 5"/>
+  <line x1="979" y1="112" x2="979" y2="366" stroke="#334155" stroke-width="1.4" stroke-dasharray="5 5"/>
+
+  <!-- Phase 1: Hot-Reload -->
+  <rect x="34" y="128" width="1092" height="122" rx="10" fill="#13192B" fill-opacity="0.65" stroke="#24304D" stroke-width="1"/>
+  <text x="48" y="144" class="dim" fill="#818CF8">PHASE A · HOT-RELOAD (~20–50 ms serial transfer for 2.4–6.8 KB .mirx)</text>
+
+  <line x1="186" y1="172" x2="572" y2="172" stroke="#818CF8" stroke-width="2" marker-end="url(#arr-i)"/>
+  <text x="379" y="165" text-anchor="middle" class="msg">upload_mirx (base64 .mirx + preview_idx + theme)</text>
+
+  <line x1="585" y1="196" x2="971" y2="196" stroke="#38BDF8" stroke-width="2" marker-end="url(#arr-c)"/>
+  <text x="778" y="189" text-anchor="middle" class="msg">MODULE_BEGIN → N × MODULE_CHUNK (224 B) → MODULE_COMMIT (CRC32)</text>
+
+  <line x1="974" y1="226" x2="188" y2="226" stroke="#34D399" stroke-width="2" marker-end="url(#arr-e)"/>
+  <text x="580" y="219" text-anchor="middle" class="msg" fill="#6EE7B7">MODULE_STATUS (ok, load_ms, free_heap) ← atomic mirvm reload + render</text>
+
+  <!-- Phase 2: Real-time Interaction & Debug Sync -->
+  <rect x="34" y="264" width="1092" height="92" rx="10" fill="#101B24" fill-opacity="0.65" stroke="#1E3547" stroke-width="1"/>
+  <text x="48" y="284" class="dim" fill="#38BDF8">PHASE B · REAL-TIME INTERACTION &amp; X-RAY SYNC</text>
+
+  <line x1="186" y1="308" x2="971" y2="308" stroke="#FBBF24" stroke-width="2" marker-end="url(#arr-a)"/>
+  <text x="580" y="301" text-anchor="middle" class="msg" fill="#FDE68A">POINTER (x, y) · SET_THEME · SET_MODEL_FIELD · SET_XRAY (24 rects) · SET_PLAYBACK</text>
+
+  <line x1="974" y1="338" x2="188" y2="338" stroke="#34D399" stroke-width="1.8" stroke-dasharray="6 3" marker-end="url(#arr-e)"/>
+  <text x="580" y="331" text-anchor="middle" class="msg" fill="#A7F3D0">TELEMETRY (fps, free_heap, reloads) + LOG stream</text>
+</svg>
