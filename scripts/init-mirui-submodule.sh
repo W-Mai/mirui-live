@@ -21,12 +21,11 @@ if [[ "${1:-}" != "--update" ]]; then
 fi
 
 echo "Initializing sparse submodule vendor/mirui (docs/.vitepress/theme only)..."
-git -C "$ROOT" submodule init vendor/mirui
 
 if [[ "${1:-}" == "--update" ]]; then
-  git -C "$ROOT" submodule update --remote --depth 1 --filter=blob:none vendor/mirui
+  git -C "$ROOT" submodule update --init --remote --depth 1 --filter=blob:none vendor/mirui
 else
-  git -C "$ROOT" submodule update --depth 1 --filter=blob:none vendor/mirui
+  git -C "$ROOT" submodule update --init --depth 1 --filter=blob:none vendor/mirui
 fi
 
 git -C "$SUBMODULE" sparse-checkout init --cone
