@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -8,21 +7,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use mirui_live_protocol::{
-    MAX_CHUNK_BYTES, MAX_DECODED_FRAME, MAX_ENCODED_FRAME, MAX_XRAY_BOXES, MSG_ACK, MSG_LOG,
-    MSG_MODULE_BEGIN, MSG_MODULE_CHUNK, MSG_MODULE_COMMIT, MSG_MODULE_STATUS, MSG_PING,
-    MSG_POINTER, MSG_PONG, MSG_RESET_COLOR_TOKENS, MSG_SELECT_PREVIEW, MSG_SET_COLOR_TOKEN,
-    MSG_SET_MODEL_FIELD, MSG_SET_PLAYBACK, MSG_SET_THEME, MSG_SET_XRAY, MSG_TELEMETRY,
-    POINTER_DOWN, POINTER_MOVE, POINTER_UP, XRAY_FLAG_ALL_BOXES, XRAY_FLAG_ENABLED,
-    XRAY_FLAG_SHOW_PADDING, XrayBox, XrayRect, XrayState, cobs_decode_frame, cobs_encode_frame,
-    crc32, encode_color_token_payload, encode_xray_payload,
+use mirui_live::host::{DynamicLink, HostClient, HostEvent, OwnedWireVal, TransportEndpoint};
+use mirui_live::wire::{
+    MAX_XRAY_BOXES, PointerEventKind, WireVal, XRAY_FLAG_ALL_BOXES, XRAY_FLAG_ENABLED,
+    XRAY_FLAG_SHOW_PADDING, XrayBox, XrayRect, XrayState, crc32,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tungstenite::{Message, WebSocket};
-
-mod serial_posix;
-use serial_posix::{SerialPort, find_esp_port};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -39,6 +31,8 @@ enum ClientCmd {
         theme: String,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        token: String,
     },
     SelectPreview {
         index: u8,
@@ -57,6 +51,9 @@ enum ClientCmd {
         a: u8,
     },
     ResetColorTokens,
+    SetLocale {
+        tag: String,
+    },
     SetXray {
         enabled: bool,
         #[serde(default = "default_true")]
@@ -79,11 +76,15 @@ enum ClientCmd {
         slot: u32,
         field_idx: u16,
         value: String,
+        #[serde(default)]
+        kind: String,
     },
     SetPlayback {
         paused: bool,
         time_scale: f32,
     },
+    QueryLayout,
+    QueryModels,
 }
 
 fn default_true() -> bool {
@@ -130,271 +131,171 @@ fn broadcast(clients: &BroadcastList, msg: String) {
     }
 }
 
-struct SerialFraming {
-    rx_raw: Vec<u8>,
+fn owned_val_to_json(v: &OwnedWireVal) -> (&'static str, serde_json::Value) {
+    match v {
+        OwnedWireVal::Bool(b) => ("Bool", json!(b)),
+        OwnedWireVal::I32(n) => ("I32", json!(n)),
+        OwnedWireVal::FixedBits(bits) => ("Fixed", json!(f64::from(*bits) / 256.0)),
+        OwnedWireVal::Str(s) => ("Str", json!(s)),
+    }
 }
 
-impl SerialFraming {
-    fn new() -> Self {
-        Self {
-            rx_raw: Vec::with_capacity(MAX_ENCODED_FRAME),
-        }
-    }
-
-    fn feed(&mut self, bytes: &[u8], out: &mut VecDeque<(u8, Vec<u8>)>) {
-        let mut decoded = [0u8; MAX_DECODED_FRAME];
-        for &b in bytes {
-            if b == 0x00 {
-                if !self.rx_raw.is_empty() {
-                    if let Some((msg_type, payload)) = cobs_decode_frame(&self.rx_raw, &mut decoded)
-                    {
-                        out.push_back((msg_type, payload.to_vec()));
-                    }
-                    self.rx_raw.clear();
-                }
-            } else if self.rx_raw.len() < MAX_ENCODED_FRAME {
-                self.rx_raw.push(b);
+fn parse_typed_wire_val<'a>(kind: &str, raw: &'a str) -> WireVal<'a> {
+    let s = raw.trim();
+    match kind {
+        "Bool" => WireVal::Bool(s == "true" || s == "1"),
+        "I32" => s
+            .parse::<i32>()
+            .map(WireVal::I32)
+            .unwrap_or(WireVal::Str(raw)),
+        "Fixed" => s
+            .parse::<f64>()
+            .map(|f| WireVal::FixedBits((f * 256.0).round() as i32))
+            .unwrap_or(WireVal::Str(raw)),
+        _ => {
+            if s == "true" {
+                WireVal::Bool(true)
+            } else if s == "false" {
+                WireVal::Bool(false)
+            } else if let Ok(n) = s.parse::<i32>() {
+                WireVal::I32(n)
+            } else if let Ok(f) = s.parse::<f64>() {
+                WireVal::FixedBits((f * 256.0).round() as i32)
             } else {
-                self.rx_raw.clear();
+                WireVal::Str(raw)
             }
         }
     }
 }
 
-fn send_frame(port: &mut SerialPort, msg_type: u8, payload: &[u8]) -> std::io::Result<()> {
-    let mut encoded = [0u8; MAX_ENCODED_FRAME];
-    let n = cobs_encode_frame(msg_type, payload, &mut encoded)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
-    port.write_all(&encoded[..n])
-}
-
-fn forward_device_frame(clients: &BroadcastList, msg_type: u8, payload: &[u8]) {
-    let event = match msg_type {
-        MSG_PONG if payload.len() >= 15 => json!({
+fn forward_host_event(clients: &BroadcastList, event: HostEvent) {
+    let payload = match event {
+        HostEvent::Welcome(info) => json!({
+            "type": "welcome",
+            "proto_version": info.proto_version,
+            "device_name": info.device_name,
+            "w": info.viewport_w,
+            "h": info.viewport_h,
+            "max_frame": info.max_frame,
+            "max_chunk": info.max_chunk,
+            "max_module_bytes": info.max_module_bytes,
+            "window_size": info.window_size,
+            "caps": info.caps.0,
+            "free_heap": info.free_heap,
+        }),
+        HostEvent::Pong {
+            timestamp_ms,
+            viewport_w,
+            viewport_h,
+            free_heap,
+            fps_x10,
+            reloads,
+            xray_on,
+        } => json!({
             "type": "pong",
-            "seq": u16::from_le_bytes([payload[0], payload[1]]),
-            "w": u16::from_le_bytes([payload[2], payload[3]]),
-            "h": u16::from_le_bytes([payload[4], payload[5]]),
-            "free_heap": u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]),
-            "fps": f64::from(u16::from_le_bytes([payload[10], payload[11]])) / 10.0,
-            "reloads": u16::from_le_bytes([payload[12], payload[13]]),
-            "xray_on": payload[14] != 0,
+            "seq": timestamp_ms,
+            "w": viewport_w,
+            "h": viewport_h,
+            "free_heap": free_heap,
+            "fps": f64::from(fps_x10) / 10.0,
+            "reloads": reloads,
+            "xray_on": xray_on,
         }),
-        MSG_MODULE_STATUS if payload.len() >= 8 => json!({
+        HostEvent::ModuleStatus {
+            ok,
+            load_ms,
+            free_heap,
+            preview_count,
+            msg,
+        } => json!({
             "type": "module_status",
-            "ok": payload[0] != 0,
-            "load_ms": u16::from_le_bytes([payload[1], payload[2]]),
-            "free_heap": u32::from_le_bytes([payload[3], payload[4], payload[5], payload[6]]),
-            "preview_count": payload[7],
-            "msg": String::from_utf8_lossy(&payload[8..]),
+            "ok": ok,
+            "load_ms": load_ms,
+            "free_heap": free_heap,
+            "preview_count": preview_count,
+            "msg": msg,
         }),
-        MSG_TELEMETRY if payload.len() >= 17 => json!({
+        HostEvent::Telemetry {
+            free_heap,
+            fps_x10,
+            reloads,
+            last_frame_us,
+            mirx_bytes,
+            xray_on,
+        } => json!({
             "type": "telemetry",
-            "free_heap": u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]),
-            "fps": f64::from(u16::from_le_bytes([payload[4], payload[5]])) / 10.0,
-            "reloads": u16::from_le_bytes([payload[6], payload[7]]),
-            "last_frame_us": u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]),
-            "mirx_bytes": u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]),
-            "xray_on": payload[16] != 0,
+            "free_heap": free_heap,
+            "fps": f64::from(fps_x10) / 10.0,
+            "reloads": reloads,
+            "last_frame_us": last_frame_us,
+            "mirx_bytes": mirx_bytes,
+            "xray_on": xray_on,
         }),
-        MSG_LOG if !payload.is_empty() => json!({
+        HostEvent::Log { level, msg } => json!({
             "type": "log",
-            "level": payload[0],
-            "msg": String::from_utf8_lossy(&payload[1..]),
+            "level": level,
+            "msg": msg,
         }),
-        _ => return,
+        HostEvent::LayoutSnapshot(snap) => json!({
+            "type": "layout_snapshot",
+            "w": snap.viewport_w,
+            "h": snap.viewport_h,
+            "nodes": snap.nodes.iter().map(|n| json!({
+                "entity_id": n.entity_id,
+                "parent_id": n.parent_id,
+                "x": n.rect.x,
+                "y": n.rect.y,
+                "w": n.rect.w,
+                "h": n.rect.h,
+                "pad": n.pad,
+                "kind": n.kind,
+            })).collect::<Vec<_>>(),
+        }),
+        HostEvent::ModelDelta {
+            slot,
+            field_idx,
+            value,
+        } => {
+            let (kind, val) = owned_val_to_json(&value);
+            json!({
+                "type": "model_delta",
+                "slot": slot,
+                "field_idx": field_idx,
+                "kind": kind,
+                "value": val,
+            })
+        }
+        HostEvent::DevicePointer { kind, x, y } => json!({
+            "type": "device_pointer",
+            "kind": match kind {
+                PointerEventKind::Down => "down",
+                PointerEventKind::Move => "move",
+                PointerEventKind::Up => "up",
+            },
+            "x": x,
+            "y": y,
+        }),
     };
-    broadcast(clients, event.to_string());
+    broadcast(clients, payload.to_string());
 }
 
-enum WaitErr {
-    Timeout(String),
-    Io(String),
-}
-
-fn wait_for_ack(
-    port: &mut SerialPort,
-    framing: &mut SerialFraming,
-    pending_rx: &mut VecDeque<(u8, Vec<u8>)>,
-    clients: &BroadcastList,
-    expected_kind: u8,
-    timeout: Duration,
-) -> Result<(u32, u8), WaitErr> {
-    let deadline = Instant::now() + timeout;
-    let mut tmp = [0u8; 256];
-    loop {
-        while let Some((mt, payload)) = pending_rx.pop_front() {
-            if mt == MSG_ACK && payload.len() >= 6 && payload[0] == expected_kind {
-                let arg = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
-                let status = payload[5];
-                return Ok((arg, status));
-            }
-            forward_device_frame(clients, mt, &payload);
-        }
-        if Instant::now() >= deadline {
-            return Err(WaitErr::Timeout(format!(
-                "timeout waiting for ACK kind={expected_kind:#x}"
-            )));
-        }
-        match port.read_nonblocking(&mut tmp) {
-            Ok(0) => thread::sleep(Duration::from_millis(1)),
-            Ok(n) => framing.feed(&tmp[..n], pending_rx),
-            Err(err) => return Err(WaitErr::Io(format!("serial read error: {err}"))),
-        }
-    }
-}
-
-fn wait_for_module_status(
-    port: &mut SerialPort,
-    framing: &mut SerialFraming,
-    pending_rx: &mut VecDeque<(u8, Vec<u8>)>,
-    clients: &BroadcastList,
-    timeout: Duration,
-) -> Result<bool, WaitErr> {
-    let deadline = Instant::now() + timeout;
-    let mut tmp = [0u8; 256];
-    loop {
-        while let Some((mt, payload)) = pending_rx.pop_front() {
-            forward_device_frame(clients, mt, &payload);
-            if mt == MSG_MODULE_STATUS && !payload.is_empty() {
-                return Ok(payload[0] != 0);
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(WaitErr::Timeout(
-                "timeout waiting for ESP32 MODULE_STATUS".into(),
-            ));
-        }
-        match port.read_nonblocking(&mut tmp) {
-            Ok(0) => thread::sleep(Duration::from_millis(2)),
-            Ok(n) => framing.feed(&tmp[..n], pending_rx),
-            Err(err) => return Err(WaitErr::Io(format!("serial read error: {err}"))),
-        }
-    }
-}
-
-fn send_color_token_override(
-    port: &mut SerialPort,
-    name: &str,
-    rgba: [u8; 4],
-) -> Result<(), String> {
-    let mut payload = [0u8; MAX_DECODED_FRAME];
-    if let Some(len) = encode_color_token_payload(name, rgba, &mut payload) {
-        send_frame(port, MSG_SET_COLOR_TOKEN, &payload[..len]).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-enum UploadAttempt {
-    Ok(bool),
-    Retryable(String),
-    Rejected(String),
-    Io(String),
-}
-
-#[allow(clippy::too_many_arguments)]
-fn upload_mirx_once(
-    sp: &mut SerialPort,
-    framing: &mut SerialFraming,
-    rx_queue: &mut VecDeque<(u8, Vec<u8>)>,
-    clients: &BroadcastList,
-    bytes: &[u8],
-    checksum: u32,
-    preview_idx: u8,
-    dark: bool,
-    theme: &str,
-) -> UploadAttempt {
-    let total_len = bytes.len() as u32;
-    let mut begin = [0u8; 8];
-    begin[0..4].copy_from_slice(&total_len.to_le_bytes());
-    begin[4..8].copy_from_slice(&checksum.to_le_bytes());
-
-    if let Err(err) = sp.write_all(&[0x00]) {
-        return UploadAttempt::Io(err.to_string());
-    }
-    if let Err(err) = send_frame(sp, MSG_MODULE_BEGIN, &begin) {
-        return UploadAttempt::Io(err.to_string());
-    }
-    match wait_for_ack(
-        sp,
-        framing,
-        rx_queue,
-        clients,
-        MSG_MODULE_BEGIN,
-        Duration::from_millis(2500),
-    ) {
-        Err(WaitErr::Io(err)) => return UploadAttempt::Io(err),
-        Err(WaitErr::Timeout(msg)) => return UploadAttempt::Retryable(msg),
-        Ok((_, status)) if status != 0 => {
-            return UploadAttempt::Rejected(format!(
-                "ESP32 rejected module (status={status}, {total_len}B)"
-            ));
-        }
-        Ok(_) => {}
-    }
-
-    let mut offset = 0usize;
-    let mut chunk_buf = [0u8; 4 + MAX_CHUNK_BYTES];
-    while offset < bytes.len() {
-        let end = (offset + MAX_CHUNK_BYTES).min(bytes.len());
-        let slice = &bytes[offset..end];
-        chunk_buf[0..4].copy_from_slice(&(offset as u32).to_le_bytes());
-        chunk_buf[4..4 + slice.len()].copy_from_slice(slice);
-        if let Err(err) = send_frame(sp, MSG_MODULE_CHUNK, &chunk_buf[..4 + slice.len()]) {
-            return UploadAttempt::Io(err.to_string());
-        }
-        match wait_for_ack(
-            sp,
-            framing,
-            rx_queue,
-            clients,
-            MSG_MODULE_CHUNK,
-            Duration::from_millis(2000),
-        ) {
-            Ok((_, 0)) => {}
-            Ok((_, st)) => return UploadAttempt::Retryable(format!("chunk NACK status={st}")),
-            Err(WaitErr::Timeout(msg)) => return UploadAttempt::Retryable(msg),
-            Err(WaitErr::Io(err)) => return UploadAttempt::Io(err),
-        }
-        offset = end;
-    }
-
-    let theme_bytes = theme.as_bytes();
-    let tlen = theme_bytes.len().min(64);
-    let mut commit = Vec::with_capacity(3 + tlen);
-    commit.push(preview_idx);
-    commit.push(u8::from(dark));
-    commit.push(tlen as u8);
-    commit.extend_from_slice(&theme_bytes[..tlen]);
-    if let Err(err) = send_frame(sp, MSG_MODULE_COMMIT, &commit) {
-        return UploadAttempt::Io(err.to_string());
-    }
-    match wait_for_module_status(sp, framing, rx_queue, clients, Duration::from_millis(4000)) {
-        Ok(ok) => UploadAttempt::Ok(ok),
-        Err(WaitErr::Timeout(msg)) => UploadAttempt::Retryable(msg),
-        Err(WaitErr::Io(err)) => UploadAttempt::Io(err),
-    }
-}
-
-fn serial_worker(
+fn transport_worker(
     cmd_rx: Receiver<ClientCmd>,
     clients: BroadcastList,
-    explicit_port: Option<PathBuf>,
+    endpoint: TransportEndpoint,
 ) {
-    let mut port: Option<SerialPort> = None;
-    let mut framing = SerialFraming::new();
-    let mut rx_queue: VecDeque<(u8, Vec<u8>)> = VecDeque::new();
+    let mut client: Option<(HostClient<DynamicLink>, String)> = None;
     let mut last_scan = Instant::now() - Duration::from_secs(10);
-    let mut ping_seq: u16 = 0;
-    let mut read_buf = [0u8; 512];
-    let mut loaded_sig: Option<(u32, usize, u8, bool, String)> = None;
+    let mut ping_ts: u32 = 0;
+    let mut loaded_sig: Option<(u32, usize, u8, bool, String, String)> = None;
     let mut active_token_overrides: Vec<(String, [u8; 4])> = Vec::new();
+    let mut event_buf: Vec<HostEvent> = Vec::new();
 
-    let emit_status = |connected: bool, path: Option<&Path>, error: Option<String>| {
+    let emit_status = |connected: bool, label: Option<&str>, error: Option<String>| {
         let msg = json!({
             "type": "serial_status",
             "connected": connected,
-            "port": path.map(|p| p.display().to_string()),
+            "port": label,
             "error": error,
         })
         .to_string();
@@ -402,44 +303,59 @@ fn serial_worker(
     };
 
     loop {
-        // 1. Auto-connect serial port every 1.5s when disconnected
-        if port.is_none() && last_scan.elapsed() >= Duration::from_millis(1500) {
+        // 1. Auto-connect transport every 1.5s when disconnected
+        if client.is_none() && last_scan.elapsed() >= Duration::from_millis(1500) {
             last_scan = Instant::now();
-            let candidate = explicit_port.clone().or_else(find_esp_port);
-            if let Some(p) = candidate {
-                match SerialPort::open(&p) {
-                    Ok(mut sp) => {
-                        eprintln!("[bridge] connected to {}", p.display());
-                        emit_status(true, Some(&p), None);
-                        ping_seq = ping_seq.wrapping_add(1);
-                        let _ = sp.write_all(&[0x00]);
-                        let _ = send_frame(&mut sp, MSG_PING, &ping_seq.to_le_bytes());
-                        port = Some(sp);
-                        framing = SerialFraming::new();
-                        rx_queue.clear();
-                        loaded_sig = None;
+            match endpoint.open() {
+                Ok((link, label)) => {
+                    eprintln!("[bridge] connected to {label}");
+                    let mut hc = HostClient::new(link);
+                    emit_status(true, Some(&label), None);
+                    match hc.hello(Duration::from_millis(1200)) {
+                        Ok(info) => {
+                            eprintln!(
+                                "[bridge] handshake ok: {} ({}x{}, chunk={}B, win={}, max={}KB)",
+                                info.device_name,
+                                info.viewport_w,
+                                info.viewport_h,
+                                info.max_chunk,
+                                info.window_size,
+                                info.max_module_bytes / 1024
+                            );
+                            forward_host_event(&clients, HostEvent::Welcome(info));
+                        }
+                        Err(err) => {
+                            eprintln!("[bridge] hello skipped/retryable: {err}");
+                        }
                     }
-                    Err(err) => {
-                        emit_status(false, Some(&p), Some(err.to_string()));
+                    ping_ts = ping_ts.wrapping_add(1);
+                    let _ = hc.ping(ping_ts);
+                    client = Some((hc, label));
+                    loaded_sig = None;
+                }
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        emit_status(false, None, Some(err.to_string()));
                     }
                 }
             }
         }
 
-        // 2. Drain incoming serial bytes
+        // 2. Drain incoming device events
         let mut disconnect_err: Option<String> = None;
-        if let Some(sp) = port.as_mut() {
-            match sp.read_nonblocking(&mut read_buf) {
-                Ok(n) if n > 0 => framing.feed(&read_buf[..n], &mut rx_queue),
-                Ok(_) => {}
+        if let Some((hc, _)) = client.as_mut() {
+            event_buf.clear();
+            match hc.drain_events(&mut event_buf) {
+                Ok(()) => {
+                    for ev in event_buf.drain(..) {
+                        forward_host_event(&clients, ev);
+                    }
+                }
                 Err(err) => disconnect_err = Some(err.to_string()),
             }
         }
-        while let Some((mt, payload)) = rx_queue.pop_front() {
-            forward_device_frame(&clients, mt, &payload);
-        }
 
-        // 3. Process incoming WebSocket commands (coalesce consecutive SetXray/PointerMove)
+        // 3. Process incoming WebSocket commands (coalesce bursty X-Ray and UploadMirx)
         let mut pending_cmds: Vec<ClientCmd> = Vec::new();
         loop {
             match cmd_rx.try_recv() {
@@ -449,7 +365,6 @@ fn serial_worker(
             }
         }
 
-        // Coalesce bursty X-Ray updates AND redundant UploadMirx commands in a batch
         let mut last_xray_idx = None;
         let mut last_upload_idx = None;
         for (i, c) in pending_cmds.iter().enumerate() {
@@ -468,25 +383,27 @@ fn serial_worker(
                 continue;
             }
             if matches!(cmd, ClientCmd::RescanPort) {
-                port = None;
+                client = None;
                 loaded_sig = None;
                 last_scan = Instant::now() - Duration::from_secs(10);
                 emit_status(false, None, None);
                 continue;
             }
-            let Some(sp) = port.as_mut() else {
+            let Some((hc, label)) = client.as_mut() else {
                 if matches!(cmd, ClientCmd::Ping) {
-                    emit_status(false, None, Some("ESP32 serial port not connected".into()));
+                    emit_status(false, None, Some("Device not connected".into()));
                 }
                 continue;
             };
 
             let res: Result<(), String> = match cmd {
                 ClientCmd::Ping => {
-                    ping_seq = ping_seq.wrapping_add(1);
-                    let path = sp.path().to_path_buf();
-                    emit_status(true, Some(&path), None);
-                    send_frame(sp, MSG_PING, &ping_seq.to_le_bytes()).map_err(|e| e.to_string())
+                    ping_ts = ping_ts.wrapping_add(1);
+                    emit_status(true, Some(label.as_str()), None);
+                    if let Some(info) = hc.device_info().cloned() {
+                        forward_host_event(&clients, HostEvent::Welcome(info));
+                    }
+                    hc.ping(ping_ts).map(|_| ()).map_err(|e| e.to_string())
                 }
                 ClientCmd::RescanPort => Ok(()),
                 ClientCmd::UploadMirx {
@@ -495,8 +412,14 @@ fn serial_worker(
                     dark,
                     theme,
                     force,
+                    token,
                 } => {
                     let t0 = Instant::now();
+                    let tok = if token.is_empty() {
+                        String::from("playground")
+                    } else {
+                        token
+                    };
                     match base64::engine::general_purpose::STANDARD.decode(&mirx_b64) {
                         Err(err) => {
                             eprintln!("[bridge] base64 decode error: {err}");
@@ -504,83 +427,56 @@ fn serial_worker(
                         }
                         Ok(bytes) => {
                             let checksum = crc32(&bytes);
-                            let sig = (checksum, bytes.len(), preview_idx, dark, theme.clone());
+                            let sig = (
+                                checksum,
+                                bytes.len(),
+                                preview_idx,
+                                dark,
+                                theme.clone(),
+                                tok.clone(),
+                            );
                             if !force && loaded_sig.as_ref() == Some(&sig) {
                                 Ok(())
                             } else {
-                                let mut last_err: Option<String> = None;
-                                let mut io_err: Option<String> = None;
-                                let mut succeeded: Option<bool> = None;
-
-                                for attempt in 0..2 {
-                                    if attempt > 0 {
-                                        eprintln!(
-                                            "[bridge] retrying {}B .mirx upload (attempt {})",
-                                            bytes.len(),
-                                            attempt + 1
+                                match hc.upload_module(&tok, &bytes, preview_idx, dark, &theme) {
+                                    Ok(status_ev) => {
+                                        let ok = matches!(
+                                            status_ev,
+                                            HostEvent::ModuleStatus { ok: true, .. }
                                         );
-                                        thread::sleep(Duration::from_millis(40));
+                                        forward_host_event(&clients, status_ev);
+                                        if ok {
+                                            loaded_sig = Some(sig);
+                                            for (name, rgba) in &active_token_overrides {
+                                                let _ = hc.set_color_token(name, *rgba);
+                                            }
+                                            let _ = hc.query_layout();
+                                        }
+                                        eprintln!(
+                                            "[bridge] uploaded {}B .mirx (total={}ms, ok={ok})",
+                                            bytes.len(),
+                                            t0.elapsed().as_millis()
+                                        );
+                                        Ok(())
                                     }
-                                    match upload_mirx_once(
-                                        sp,
-                                        &mut framing,
-                                        &mut rx_queue,
-                                        &clients,
-                                        &bytes,
-                                        checksum,
-                                        preview_idx,
-                                        dark,
-                                        &theme,
-                                    ) {
-                                        UploadAttempt::Ok(ok) => {
-                                            succeeded = Some(ok);
-                                            break;
-                                        }
-                                        UploadAttempt::Retryable(msg) => {
-                                            eprintln!("[bridge] upload transient error: {msg}");
-                                            last_err = Some(msg);
-                                        }
-                                        UploadAttempt::Rejected(msg) => {
-                                            last_err = Some(msg);
-                                            break;
-                                        }
-                                        UploadAttempt::Io(err) => {
-                                            io_err = Some(err);
-                                            break;
-                                        }
+                                    Err(mirui_live::host::HostError::Transport(io_err)) => {
+                                        Err(io_err.to_string())
                                     }
-                                }
-
-                                if let Some(err) = io_err {
-                                    Err(err)
-                                } else if let Some(ok) = succeeded {
-                                    if ok {
-                                        loaded_sig = Some(sig);
-                                        for (name, rgba) in &active_token_overrides {
-                                            let _ = send_color_token_override(sp, name, *rgba);
-                                        }
+                                    Err(err) => {
+                                        broadcast(
+                                            &clients,
+                                            json!({
+                                                "type": "module_status",
+                                                "ok": false,
+                                                "load_ms": 0,
+                                                "free_heap": 0,
+                                                "preview_count": 0,
+                                                "msg": err.to_string(),
+                                            })
+                                            .to_string(),
+                                        );
+                                        Ok(())
                                     }
-                                    eprintln!(
-                                        "[bridge] uploaded {}B .mirx (total={}ms, ok={ok})",
-                                        bytes.len(),
-                                        t0.elapsed().as_millis()
-                                    );
-                                    Ok(())
-                                } else {
-                                    let msg = last_err.unwrap_or_else(|| "upload failed".into());
-                                    broadcast(
-                                        &clients,
-                                        json!({
-                                            "type": "module_status",
-                                            "ok": false,
-                                            "load_ms": 0,
-                                            "free_heap": 0,
-                                            "preview_count": 0,
-                                            "msg": msg
-                                        })
-                                        .to_string(),
-                                    );
-                                    Ok(())
                                 }
                             }
                         }
@@ -590,7 +486,12 @@ fn serial_worker(
                     if let Some(ref mut sig) = loaded_sig {
                         sig.2 = index;
                     }
-                    send_frame(sp, MSG_SELECT_PREVIEW, &[index]).map_err(|e| e.to_string())
+                    let r = hc
+                        .select_preview(index)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    let _ = hc.query_layout();
+                    r
                 }
                 ClientCmd::SetTheme { dark, theme } => {
                     active_token_overrides.clear();
@@ -598,13 +499,9 @@ fn serial_worker(
                         sig.3 = dark;
                         sig.4 = theme.clone();
                     }
-                    let tb = theme.as_bytes();
-                    let tlen = tb.len().min(64);
-                    let mut payload = Vec::with_capacity(2 + tlen);
-                    payload.push(u8::from(dark));
-                    payload.push(tlen as u8);
-                    payload.extend_from_slice(&tb[..tlen]);
-                    send_frame(sp, MSG_SET_THEME, &payload).map_err(|e| e.to_string())
+                    hc.set_theme(dark, &theme)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                 }
                 ClientCmd::SetColorToken { name, r, g, b, a } => {
                     let rgba = [r, g, b, a];
@@ -614,11 +511,18 @@ fn serial_worker(
                     } else {
                         active_token_overrides.push((name.clone(), rgba));
                     }
-                    send_color_token_override(sp, &name, rgba)
+                    hc.set_color_token(&name, rgba)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                 }
                 ClientCmd::ResetColorTokens => {
                     active_token_overrides.clear();
-                    send_frame(sp, MSG_RESET_COLOR_TOKENS, &[]).map_err(|e| e.to_string())
+                    hc.reset_color_tokens()
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+                ClientCmd::SetLocale { tag } => {
+                    hc.set_locale(&tag).map(|_| ()).map_err(|e| e.to_string())
                 }
                 ClientCmd::SetXray {
                     enabled,
@@ -659,46 +563,35 @@ fn serial_worker(
                             kind: b.kind,
                         };
                     }
-                    let mut buf = [0u8; MAX_DECODED_FRAME];
-                    if let Some(n) = encode_xray_payload(&state, &mut buf) {
-                        send_frame(sp, MSG_SET_XRAY, &buf[..n]).map_err(|e| e.to_string())
-                    } else {
-                        Ok(())
-                    }
+                    hc.set_xray(&state).map(|_| ()).map_err(|e| e.to_string())
                 }
                 ClientCmd::Pointer { kind, x, y } => {
                     let k = match kind.as_str() {
-                        "down" => POINTER_DOWN,
-                        "move" => POINTER_MOVE,
-                        _ => POINTER_UP,
+                        "down" => PointerEventKind::Down,
+                        "move" => PointerEventKind::Move,
+                        _ => PointerEventKind::Up,
                     };
-                    let mut payload = [0u8; 5];
-                    payload[0] = k;
-                    payload[1..3].copy_from_slice(&x.to_le_bytes());
-                    payload[3..5].copy_from_slice(&y.to_le_bytes());
-                    send_frame(sp, MSG_POINTER, &payload).map_err(|e| e.to_string())
+                    hc.send_pointer(k, x, y)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                 }
                 ClientCmd::SetModelField {
                     slot,
                     field_idx,
                     value,
+                    kind,
                 } => {
-                    let vb = value.as_bytes();
-                    let vlen = vb.len().min(64);
-                    let mut payload = Vec::with_capacity(7 + vlen);
-                    payload.extend_from_slice(&slot.to_le_bytes());
-                    payload.extend_from_slice(&field_idx.to_le_bytes());
-                    payload.push(vlen as u8);
-                    payload.extend_from_slice(&vb[..vlen]);
-                    send_frame(sp, MSG_SET_MODEL_FIELD, &payload).map_err(|e| e.to_string())
+                    let wval = parse_typed_wire_val(&kind, &value);
+                    hc.set_model_field(slot, field_idx, wval)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                 }
-                ClientCmd::SetPlayback { paused, time_scale } => {
-                    let scale_x100 = ((time_scale.clamp(0.0, 4.0)) * 100.0).round() as u16;
-                    let mut payload = [0u8; 3];
-                    payload[0] = u8::from(paused);
-                    payload[1..3].copy_from_slice(&scale_x100.to_le_bytes());
-                    send_frame(sp, MSG_SET_PLAYBACK, &payload).map_err(|e| e.to_string())
-                }
+                ClientCmd::SetPlayback { paused, time_scale } => hc
+                    .set_playback(paused, time_scale)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                ClientCmd::QueryLayout => hc.query_layout().map(|_| ()).map_err(|e| e.to_string()),
+                ClientCmd::QueryModels => hc.query_models().map(|_| ()).map_err(|e| e.to_string()),
             };
 
             if let Err(err) = res {
@@ -708,8 +601,8 @@ fn serial_worker(
         }
 
         if let Some(err) = disconnect_err {
-            eprintln!("[bridge] serial disconnected: {err}");
-            port = None;
+            eprintln!("[bridge] transport disconnected: {err}");
+            client = None;
             loaded_sig = None;
             emit_status(false, None, Some(err));
         }
@@ -729,17 +622,14 @@ fn handle_ws_client(stream: TcpStream, cmd_tx: Sender<ClientCmd>, clients: Broad
     if let Ok(mut list) = clients.lock() {
         list.push(tx);
     }
-    // Trigger immediate status + ping on connect
     let _ = cmd_tx.send(ClientCmd::Ping);
 
     loop {
-        // Flush outgoing broadcasts
         while let Ok(text) = rx.try_recv() {
             if ws.send(Message::Text(text)).is_err() {
                 return;
             }
         }
-        // Poll incoming commands
         match ws.read() {
             Ok(Message::Text(text)) => match serde_json::from_str::<ClientCmd>(&text) {
                 Ok(cmd) => {
@@ -798,7 +688,6 @@ fn handle_http(mut stream: TcpStream, web_root: &Path) {
         clean_path.trim_start_matches('/')
     };
 
-    // Prevent directory traversal
     if rel.contains("..") {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden");
         return;
@@ -824,10 +713,16 @@ fn handle_http(mut stream: TcpStream, web_root: &Path) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let explicit_port = args
+    let transport_arg = args
         .windows(2)
-        .find(|w| w[0] == "--port")
-        .map(|w| PathBuf::from(&w[1]));
+        .find(|w| w[0] == "--transport" || w[0] == "--port")
+        .map(|w| w[1].as_str())
+        .unwrap_or("auto");
+
+    let endpoint = TransportEndpoint::parse(transport_arg).unwrap_or_else(|e| {
+        eprintln!("Invalid --transport `{transport_arg}`: {e}");
+        std::process::exit(2);
+    });
 
     let explicit_web = args
         .windows(2)
@@ -856,10 +751,10 @@ fn main() {
     let clients: BroadcastList = Arc::new(Mutex::new(Vec::new()));
     let (cmd_tx, cmd_rx) = mpsc::channel::<ClientCmd>();
 
-    let serial_clients = Arc::clone(&clients);
-    thread::spawn(move || serial_worker(cmd_rx, serial_clients, explicit_port));
+    let worker_clients = Arc::clone(&clients);
+    let worker_endpoint = endpoint.clone();
+    thread::spawn(move || transport_worker(cmd_rx, worker_clients, worker_endpoint));
 
-    // WebSocket server on 127.0.0.1:4174
     let ws_listener = TcpListener::bind("127.0.0.1:4174").expect("bind WS 127.0.0.1:4174");
     let ws_clients = Arc::clone(&clients);
     thread::spawn(move || {
@@ -870,13 +765,13 @@ fn main() {
         }
     });
 
-    // HTTP static server on 127.0.0.1:4173
     let http_listener = TcpListener::bind("127.0.0.1:4173").expect("bind HTTP 127.0.0.1:4173");
     eprintln!("========================================================");
-    eprintln!("  mirui-live Studio Bridge");
-    eprintln!("  Web UI : http://127.0.0.1:4173");
-    eprintln!("  WS API : ws://127.0.0.1:4174");
-    eprintln!("  Static : {}", web_root.display());
+    eprintln!("  mirui-live Studio Bridge (v0.2 · mirui-live extension)");
+    eprintln!("  Web UI    : http://127.0.0.1:4173");
+    eprintln!("  WS API    : ws://127.0.0.1:4174");
+    eprintln!("  Transport : {endpoint:?}");
+    eprintln!("  Static    : {}", web_root.display());
     eprintln!("========================================================");
 
     for incoming in http_listener.incoming().flatten() {
