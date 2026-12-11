@@ -133,7 +133,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mirui-live"
-version = "0.61.0"
+version = "0.61.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c47cfecfa54fddd06f0154732a995265bd4c66b7724ccefcc47ad180d45447f2"
 dependencies = [
  "libc",
 ]

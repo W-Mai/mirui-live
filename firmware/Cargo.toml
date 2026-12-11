@@ -4,10 +4,10 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
-mirui = { path = "../../miru", default-features = false }
-mirvm = { path = "../../miru/mirvm", default-features = false, features = ["builtins"] }
-mirx = { path = "../../miru/mirx" }
-mirui-live = { path = "../../miru/extensions/live", default-features = false, features = ["device"] }
+mirui = { version = "0.61.1", default-features = false }
+mirvm = { version = "0.61.1", default-features = false, features = ["builtins"] }
+mirx = "0.61.1"
+mirui-live = { version = "0.61.1", default-features = false, features = ["device"] }
 
 esp-hal = { version = "1.3.0", features = ["esp32c3", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32c3"] }
