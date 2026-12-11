@@ -18,7 +18,7 @@ Edit declarative Rust `ui! {}` code in your browser, compile in-place to compact
 
 </div>
 
-> **Platform Support Scope:** This repository currently ships with a reference firmware adapter for **ESP32-C3** (RISC-V, no PSRAM, ST7735 `128×128` RGB565 over SPI). However, the entire pipeline — `mirui-live-protocol` (`#![no_std]`, zero-alloc), `.mirx` bytecode bundles, `mirvm`, and `mirui` — is **completely transport- and target-agnostic**, and can theoretically be adapted to **any MCU, RTOS (FreeRTOS / NuttX / Zephyr), Linux `fbdev`/DRM device, or custom embedded platform** by implementing a byte stream and a `mirui::Surface`.
+> **Platform Support Scope:** This repository currently ships with a reference firmware adapter for **ESP32-C3** (RISC-V, no PSRAM, ST7735 `128×128` RGB565 over SPI, dual-mode **USB-Serial-JTAG + BLE 5.0 NUS**). However, the entire pipeline — the [`mirui-live`](https://crates.io/crates/mirui-live) crate (`#![no_std]`, zero-alloc wire protocol + device/host adapters), `.mirx` bytecode bundles, `mirvm`, and `mirui` — is **completely transport- and target-agnostic**, and can be adapted to **any MCU, RTOS (FreeRTOS / NuttX / Zephyr), Linux `fbdev`/DRM device, or custom embedded platform** by implementing `mirui_live::ByteStream` and a `mirui::Surface`.
 
 ---
 
@@ -48,13 +48,14 @@ Click the preview below to watch the full unedited hardware sync walkthrough on 
 
 1. **Browser Studio (`studio/`)**
    - CodeMirror 6 Rust editor with declarative `ui! {}` syntax highlighting, inline `ColorToken` swatches, multi-file editing, and `#[preview]` discovery.
+   - Shares its canonical Live-Link protocol client (`COBS` / `CRC16` / `CRC32` / sliding-window transfer), browser transports (**Web Serial**, **WebHID**, **Web Bluetooth / BLE NUS**), and Inspector UI directly with [`W-Mai/mirui`](https://github.com/W-Mai/mirui) via a shallow sparse-checkout submodule (`vendor/mirui`, `docs/.vitepress/theme` only).
    - Runs `mircc` + `mirvm` compiled to WebAssembly locally in the browser — zero cloud server required — emitting self-contained `.mirx` bytecode bundles (`2.4–6.8 KB` for typical screens).
    - Provides 1:1 local canvas preview alongside **2D X-Ray**, **3D Exploded View**, live **State** editing, and **Theme** token overrides.
 2. **Host Bridge (`bridge/`)**
-   - Lightweight Rust binary serving the compiled Studio UI over HTTP (`:4173`) and bridging Studio JSON events over WebSocket (`:4174`) into compact binary wire frames.
-   - Currently transports frames over POSIX USB-Serial / UART (`serial_posix.rs`) with automatic device discovery and reconnect; the transport boundary is cleanly isolated so TCP/Wi-Fi, BLE, USB-HID, or RTT adapters drop right in.
-3. **Target Device Firmware (`firmware/` + `protocol/`)**
-   - Shares the `#![no_std]` zero-allocation `mirui-live-protocol` crate with the host bridge.
+   - Optional lightweight Rust binary built on `mirui-live` (`features = ["host"]`), serving the compiled Studio UI over HTTP (`:4173`) and bridging Studio JSON events over WebSocket (`:4174`) into compact binary wire frames.
+   - Transports frames over POSIX USB-Serial / UART or TCP (`--tcp host:port`) with automatic device discovery and reconnect. When connecting via browser-native **Web Serial / WebHID / Web Bluetooth**, no bridge is required.
+3. **Target Device Firmware (`firmware/`)**
+   - Built directly on the `#![no_std]` `mirui-live` (`features = ["device"]`) crate from crates.io, running dual-mode **USB-Serial-JTAG + BLE 5.0 NUS** (`trouble-host`, 251B DLE / 2M PHY).
    - Validates incoming `.mirx` chunks with per-frame CRC16 and whole-module CRC32, atomically hot-swaps the active module inside `mirvm`, and renders directly to the display `Surface` with **zero per-frame heap allocation (`0 B/f`)** in steady state.
    - Composites 2D X-Ray layout rectangles **on the fly in a 256-byte stack row buffer** during display flush — zero extra framebuffer RAM and zero mutation of `mirui`'s underlying framebuffer.
 
@@ -124,12 +125,12 @@ All figures below were measured directly from the release `riscv32imc-unknown-no
 
 ## Porting to Another Platform or MCU
 
-Because `protocol/` is `#![no_std]` with zero allocations and `mirui` / `mirvm` are platform-independent, porting `mirui-live` to another target (ESP32-S3, STM32, RP2040, NuttX, Zephyr, Linux `fbdev`/DRM, etc.) only requires two thin adapters:
+Because `mirui-live` is `#![no_std]` with zero wire allocations and `mirui` / `mirvm` are platform-independent, porting `mirui-live` to another target (ESP32-S3, STM32, RP2040, NuttX, Zephyr, Linux `fbdev`/DRM, etc.) only requires two thin adapters:
 
 1. **Display `Surface`**: Wrap your display flush routine in `mirui::render::FramebufSurface` (optional: overlay `XrayState` boxes during row push for zero-RAM 2D X-Ray).
-2. **Byte Transport**: Feed incoming bytes from UART / USB-CDC / TCP / BLE / RTT into `mirui_live_protocol::cobs_decode_frame` and dispatch the 10 host opcodes (`MSG_MODULE_BEGIN`..`MSG_SET_PLAYBACK`) into `App` + `VmRuntime`.
+2. **Byte Transport**: Implement `mirui_live::ByteStream` over UART / USB-CDC / TCP / BLE / HID / RTT and drive `mirui_live::DeviceServer` each frame.
 
-See [`firmware/src/main.rs`](firmware/src/main.rs) and [`firmware/src/board.rs`](firmware/src/board.rs) for the complete reference implementation.
+See [`firmware/src/main.rs`](firmware/src/main.rs), [`firmware/src/ble.rs`](firmware/src/ble.rs), and [`firmware/src/board.rs`](firmware/src/board.rs) for the complete reference implementation.
 
 ---
 
@@ -143,9 +144,12 @@ See [`firmware/src/main.rs`](firmware/src/main.rs) and [`firmware/src/board.rs`]
 
 ### 1. Build the Web Studio (`studio/` → `web/`)
 
+`bun run build` automatically initializes the shallow sparse submodule `vendor/mirui` (`docs/.vitepress/theme` only) via `scripts/init-mirui-submodule.sh`:
+
 ```bash
 cd studio
 bun install
+bun run test
 bun run build
 ```
 
@@ -172,10 +176,11 @@ Open **`http://127.0.0.1:4173`** in your browser. As soon as an ESP32-C3 running
 
 ```text
 mirui-live/
-├── protocol/          # #![no_std] zero-alloc COBS + CRC16/CRC32 wire protocol
-├── bridge/            # Host HTTP (:4173) + WebSocket (:4174) <-> Serial bridge
-├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm live Studio
-├── firmware/          # Reference target firmware (currently ESP32-C3 + ST7735)
+├── bridge/            # Optional host HTTP (:4173) + WS (:4174) <-> Serial/TCP bridge (mirui-live host)
+├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm Studio (WS / Web Serial / WebHID / BLE)
+├── firmware/          # Reference ESP32-C3 + ST7735 firmware (USB-Serial-JTAG + BLE 5.0 NUS, mirui-live device)
+├── vendor/mirui/      # Shallow sparse-checkout submodule of W-Mai/mirui (docs/.vitepress/theme only)
+├── scripts/           # Sparse submodule init/update helper
 ├── docs/assets/       # Architecture SVGs and real hardware screenshots
 └── .github/workflows/ # CI verification & automated multi-target releases
 ```

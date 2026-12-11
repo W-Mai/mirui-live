@@ -36,6 +36,9 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
+      - name: Initialize mirui sparse submodule (docs/.vitepress/theme)
+        run: bash scripts/init-mirui-submodule.sh
+
       - name: Build Web Studio bundle
         working-directory: studio
         run: |

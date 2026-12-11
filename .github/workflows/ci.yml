@@ -38,10 +38,14 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
-      - name: Install & build Studio
+      - name: Initialize mirui sparse submodule (docs/.vitepress/theme)
+        run: bash scripts/init-mirui-submodule.sh
+
+      - name: Install, test & build Studio
         working-directory: studio
         run: |
           bun install --frozen-lockfile
+          bun run test
           bun run build
           test -f ../web/index.html
 

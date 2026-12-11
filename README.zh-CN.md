@@ -18,7 +18,7 @@
 
 </div>
 
-> **平台适配说明**：当前仓库内置的参考固件**暂时只适配了 ESP32-C3**（RISC-V、无 PSRAM、SPI ST7735 `128×128` RGB565 屏）。但整套底层架构 —— 包括 `#![no_std]` 零分配线协议 `mirui-live-protocol`、`.mirx` 字节码容器、`mirvm` 虚拟机与 `mirui` 框架 —— **完全与芯片、操作系统和传输介质解耦**，理论上可以适配**几乎所有 MCU（ESP32-S3 / STM32 / RP2040 等）、RTOS（NuttX / Zephyr / FreeRTOS）以及 Linux `fbdev`/DRM 等嵌入式平台与设备**。
+> **平台适配说明**：当前仓库内置的参考固件**暂时只适配了 ESP32-C3**（RISC-V、无 PSRAM、SPI ST7735 `128×128` RGB565 屏，双模 **USB-Serial-JTAG + BLE 5.0 NUS**）。但整套底层架构 —— 包括发布在 crates.io 的 [`mirui-live`](https://crates.io/crates/mirui-live)（`#![no_std]` 零分配线协议 + 设备/宿主机适配器）、`.mirx` 字节码容器、`mirvm` 虚拟机与 `mirui` 框架 —— **完全与芯片、操作系统和传输介质解耦**，理论上可以适配**几乎所有 MCU（ESP32-S3 / STM32 / RP2040 等）、RTOS（NuttX / Zephyr / FreeRTOS）以及 Linux `fbdev`/DRM 等嵌入式平台与设备**。
 
 ---
 
@@ -48,13 +48,13 @@
 
 1. **Web Studio（`studio/`）**
    - 基于 Vue 3 + CodeMirror 6，支持 Rust 声明式 `ui! {}` 语法高亮、内联 `ColorToken` 色块编辑、多文件工程以及 `#[preview]` 自动发现。
+   - 通过浅克隆稀疏子模块（`vendor/mirui`，仅拉取 `docs/.vitepress/theme`）与 [`W-Mai/mirui`](https://github.com/W-Mai/mirui) 官方 Playground 直接共享 Live-Link 协议客户端（`COBS`/`CRC16`/`CRC32`/滑动窗口）和浏览器直连传输层（**Web Serial**、**WebHID**、**Web Bluetooth / BLE NUS**）。
    - 浏览器本地通过 WebAssembly 运行 `mircc + mirvm`（无需云端编译），保存即产出 `2.4–6.8 KB` 的 `.mirx` 模块包。
    - 提供与硬件 1:1 对齐的画布预览、**2D X-Ray 框选**、**3D 爆炸视图**、实时 **State** 注入与 **Theme** 语义调色。
 2. **宿主机桥接服务（`bridge/`）**
-   - 轻量级 Rust 服务，提供本地 HTTP 静态站（`:4173`）与 WebSocket 控制面（`:4174`），负责把 Studio 的 JSON 指令编码为紧凑二进制帧。
-   - 当前通过 POSIX USB-Serial / UART 自动发现并重连串口设备；传输层抽象独立，可平滑扩展至 TCP/Wi-Fi、BLE、USB-HID 或 RTT 通道。
-3. **目标设备运行时（`firmware/` + `protocol/`）**
-   - 复用同一个 `#![no_std]` 零分配 `mirui-live-protocol` 协议库。
+   - 可选的轻量级 Rust 服务（基于 `mirui-live` `host` feature），提供本地 HTTP 静态站（`:4173`）与 WebSocket 控制面（`:4174`），支持 POSIX USB-Serial / UART 自动发现重连及 `--tcp host:port`。使用浏览器原生 **Web Serial / WebHID / Web Bluetooth** 直连时无需运行 bridge。
+3. **目标设备运行时（`firmware/`）**
+   - 直接依赖 crates.io 上的 `#![no_std]` `mirui-live`（`device` feature），内置 **USB-Serial-JTAG + BLE 5.0 NUS** 双模传输（`trouble-host`，251B DLE / 2M PHY）。
    - 接收分片 `.mirx` 并完成帧级 CRC16 + 整包 CRC32 校验后，在 `mirvm` 中原子热替换当前 UI 模块，稳态渲染保持 **`0 B/frame`**（每帧零堆分配）。
    - 实机 2D X-Ray 高亮在刷屏阶段通过 **256 字节栈行缓冲** 实时叠加绘制，不额外占用显存和堆内存，也不污染底层 Framebuffer。
 
@@ -124,12 +124,12 @@
 
 ## 适配其他芯片 / 平台
 
-由于协议层 `protocol/` 是纯 `#![no_std]` 零分配实现，且 `mirui` / `mirvm` 不绑定硬件，将 `mirui-live` 移植到其他平台（ESP32-S3、STM32、RP2040、NuttX、Zephyr、Linux `fbdev`/DRM 等）只需要补齐两段极薄的胶水代码：
+由于 `mirui-live` 协议层是纯 `#![no_std]` 零分配实现，且 `mirui` / `mirvm` 不绑定硬件，将 `mirui-live` 移植到其他平台（ESP32-S3、STM32、RP2040、NuttX、Zephyr、Linux `fbdev`/DRM 等）只需要补齐两段极薄的胶水代码：
 
 1. **显示输出（`Surface`）**：用 `mirui::render::FramebufSurface` 接入你的刷屏函数（可选：刷屏时叠加 `XrayState` 即可零额外显存支持实机 2D X-Ray）。
-2. **字节流传输**：把来自 UART / USB-CDC / TCP / BLE / RTT 的字节喂给 `mirui_live_protocol::cobs_decode_frame`，再将解出的消息路由到 `App` 与 `VmRuntime`。
+2. **字节流传输**：为你的 UART / USB-CDC / TCP / BLE / HID / RTT 实现 `mirui_live::ByteStream`，并在主循环中驱动 `mirui_live::DeviceServer`。
 
-完整实现可参考 [`firmware/src/main.rs`](firmware/src/main.rs) 和 [`firmware/src/board.rs`](firmware/src/board.rs)。
+完整实现可参考 [`firmware/src/main.rs`](firmware/src/main.rs)、[`firmware/src/ble.rs`](firmware/src/ble.rs) 和 [`firmware/src/board.rs`](firmware/src/board.rs)。
 
 ---
 
@@ -143,9 +143,12 @@
 
 ### 1. 构建 Web Studio（输出到 `web/`）
 
+`bun run build` 会通过 `scripts/init-mirui-submodule.sh` 自动拉取浅克隆稀疏子模块 `vendor/mirui`（仅 `docs/.vitepress/theme` 目录）：
+
 ```bash
 cd studio
 bun install
+bun run test
 bun run build
 ```
 
@@ -172,10 +175,11 @@ cargo run --release
 
 ```text
 mirui-live/
-├── protocol/          # #![no_std] 零分配 COBS + CRC16/CRC32 通信协议
-├── bridge/            # 本地 HTTP (:4173) + WebSocket (:4174) <-> 串口桥接
-├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm 实时工作台
-├── firmware/          # 目标设备参考固件（当前为 ESP32-C3 + ST7735）
+├── bridge/            # 可选本地 HTTP (:4173) + WS (:4174) <-> 串口/TCP 桥接（mirui-live host）
+├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm 工作台（WS / Web Serial / WebHID / BLE）
+├── firmware/          # ESP32-C3 + ST7735 参考固件（USB-Serial-JTAG + BLE 5.0 NUS，mirui-live device）
+├── vendor/mirui/      # W-Mai/mirui 浅克隆稀疏子模块（仅拉取 docs/.vitepress/theme）
+├── scripts/           # 稀疏子模块初始化与更新脚本
 ├── docs/assets/       # 架构 SVG 图与实机联调截图
 └── .github/workflows/ # CI 自动化检查与多平台 Release 发布流水线
 ```
