@@ -1,0 +1,4 @@
+[submodule "vendor/mirui"]
+	path = vendor/mirui
+	url = https://github.com/W-Mai/mirui.git
+	shallow = true

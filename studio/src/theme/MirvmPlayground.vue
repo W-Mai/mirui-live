@@ -3,27 +3,22 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useData, withBase } from 'vitepress';
 import { toggleStudioAppearance } from '../vitepress-shim';
 import { mountPreviewFrame } from '../first-app/preview-frame.js';
+import MirvmLiveLinkControl from '@mirui-theme/MirvmLiveLinkControl.vue';
 import {
   connectEspBridge,
   espConnected,
-  espError,
-  espFps,
-  espHeapKb,
-  espLastMs,
   espPointer,
   espPushMirx,
-  espReloads,
-  espRescanPort,
   espResetColorTokens,
   espSelectPreview,
   espSetColorToken,
   espSetModelField,
   espSetPlayback,
   espSetTheme,
-  espStatusText,
   espSyncEnabled,
   espSyncXray,
   onEspModelDelta,
+  studioLiveLink,
 } from '../esp32-live';
 import ESP_POCKET_HUD from '../presets/esp_pocket_hud.rs?raw';
 import ESP_RADAR from '../presets/esp_radar.rs?raw';
@@ -43,12 +38,12 @@ import FLIGHT_PID_LIB from '../presets/flight_pid/lib.rs?raw';
 import FLIGHT_PID_CONTROL from '../presets/flight_pid/control.rs?raw';
 import FLIGHT_PID_TERRAIN from '../presets/flight_pid/terrain.rs?raw';
 import FLIGHT_PID_SCOPE from '../presets/flight_pid/scope.rs?raw';
-import { highlightMirvmCode } from './mirvm-editor';
-import MirvmColorPicker from './MirvmColorPicker.vue';
-import MirvmEntityInspector from './MirvmEntityInspector.vue';
-import MirvmInspect3D from './MirvmInspect3D.vue';
-import MirvmMirxInspector from './MirvmMirxInspector.vue';
-import MirvmProjectModal from './MirvmProjectModal.vue';
+import { highlightMirvmCode } from '@mirui-theme/mirvm-editor.js';
+import MirvmColorPicker from '@mirui-theme/MirvmColorPicker.vue';
+import MirvmEntityInspector from '@mirui-theme/MirvmEntityInspector.vue';
+import MirvmInspect3D from '@mirui-theme/MirvmInspect3D.vue';
+import MirvmMirxInspector from '@mirui-theme/MirvmMirxInspector.vue';
+import MirvmProjectModal from '@mirui-theme/MirvmProjectModal.vue';
 import {
   computeLineDiff,
   createMirvmEditor,
@@ -59,7 +54,7 @@ import {
   findSourceLineForWidget,
   findSourceLocationForWidget,
   scanSourceColorTokens,
-} from './mirvm-cm';
+} from '@mirui-theme/mirvm-cm.js';
 import {
   STUDIO_STARTERS,
   base64ToBytes,
@@ -83,7 +78,7 @@ import {
   studioLang,
   syncStudioLangFromStorage,
   updateStudioProject,
-} from './mirvm-studio';
+} from '@mirui-theme/mirvm-studio.js';
 
 const props = defineProps({
   mode: { type: String, default: 'embedded' }, // 'studio' | 'embedded' | 'compact'
@@ -3349,32 +3344,8 @@ onBeforeUnmount(() => {
           </template>
 
           <template v-else>
-            <!-- ESP32-C3 Hardware Live Link Pill -->
-            <div class="mv-esp-group" role="group">
-              <button
-                type="button"
-                class="mv-esp-pill"
-                :class="{ online: espConnected && espSyncEnabled, paused: espConnected && !espSyncEnabled, err: Boolean(espError) }"
-                :title="espError || (espConnected
-                  ? `${espStatusText} · ${espFps.toFixed(1)} fps · ${espHeapKb} KB free · ${espReloads} reloads${espLastMs ? ` (${espLastMs}ms)` : ''} — 点击开关实时同步`
-                  : (zh ? 'ESP32-C3 未连接（等待 /dev/cu.usbmodem*）' : 'ESP32-C3 disconnected (waiting for /dev/cu.usbmodem*)'))"
-                @click="toggleEspSync"
-              >
-                <span class="mv-esp-led"></span>
-                <span>{{ espConnected ? 'ESP32-C3' : (zh ? 'ESP32 离线' : 'ESP32 Off') }}</span>
-                <span v-if="espConnected" class="mv-esp-meta">{{ espHeapKb }}K</span>
-              </button>
-              <button
-                type="button"
-                class="mv-esp-rescan"
-                :title="zh ? '重连 ESP32 串口并立即推送当前 .mirx' : 'Reconnect ESP32 serial & push .mirx'"
-                @click="espRescanPort"
-              >
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.5M13.2 2.6v2.5h-2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-              </button>
-            </div>
+            <!-- Multi-transport Hardware Live Link (Bridge WS / WebSerial / WebHID / WebBLE) -->
+            <MirvmLiveLinkControl :zh="zh" :link="studioLiveLink" @toggle-sync="toggleEspSync" />
 
             <button
               type="button"
@@ -6050,61 +6021,6 @@ html.mv-lock-scroll {
 .mv-challenge-pill.done { border-color: rgba(47, 158, 68, 0.45); background: rgba(47, 158, 68, 0.14); color: #2f9e44; }
 .mv-unavail-sub { max-width: 300px; font-size: 12px; color: var(--site-muted); text-align: center; }
 
-/* ESP32-C3 Live Link Controls */
-.mv-esp-group {
-  display: inline-flex;
-  align-items: center;
-  border-radius: 8px;
-  border: 1px solid var(--site-rule-strong);
-  background: var(--site-panel-2);
-  overflow: hidden;
-}
-.mv-esp-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 9px;
-  border: none;
-  background: transparent;
-  color: var(--site-muted);
-  font: 600 11.5px/1 var(--font-mono);
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-.mv-esp-pill:hover { background: var(--site-hover); color: var(--site-ink); }
-.mv-esp-pill.online { color: #2f9e44; background: rgba(47, 158, 68, 0.11); }
-.mv-esp-pill.paused { color: #d97706; background: rgba(217, 119, 6, 0.11); }
-.mv-esp-pill.err { color: #d9534f; background: rgba(217, 83, 79, 0.12); }
-.mv-esp-led {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: #d9534f;
-  flex: 0 0 auto;
-}
-.mv-esp-pill.online .mv-esp-led {
-  background: #22c55e;
-  box-shadow: 0 0 7px rgba(34, 197, 94, 0.75);
-}
-.mv-esp-pill.paused .mv-esp-led { background: #f59e0b; }
-.mv-esp-meta {
-  font-size: 10px;
-  opacity: 0.78;
-}
-.mv-esp-rescan {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 28px;
-  border: none;
-  border-left: 1px solid var(--site-rule-strong);
-  background: transparent;
-  color: var(--site-muted);
-  cursor: pointer;
-}
-.mv-esp-rescan:hover { background: var(--site-hover); color: var(--site-ink); }
 .mv-xray-wire {
   position: absolute;
   pointer-events: none;

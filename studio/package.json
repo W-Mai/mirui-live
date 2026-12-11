@@ -3,8 +3,12 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "predev": "bash ../scripts/init-mirui-submodule.sh",
     "dev": "vite --port 5175",
-    "build": "vite build"
+    "prebuild": "bash ../scripts/init-mirui-submodule.sh",
+    "build": "vite build",
+    "pretest": "bash ../scripts/init-mirui-submodule.sh",
+    "test": "node --test ../vendor/mirui/docs/.vitepress/theme/live/wire.test.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",
