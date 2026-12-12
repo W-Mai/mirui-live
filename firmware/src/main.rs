@@ -25,7 +25,9 @@ use mirui::surface::framebuf::FramebufSurface;
 use mirui::ui::layout::{AlignItems, JustifyContent};
 use mirui::ui::widgets::Text;
 use mirui_live::device::{LiveHost, LiveLimits};
-use mirui_live::wire::{ByteStream, CobsLink, DEFAULT_MAX_ENCODED_FRAME};
+#[cfg(feature = "ble")]
+use mirui_live::wire::ByteStream;
+use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME};
 use mirvm::VmRuntime;
 
 #[cfg(feature = "ble")]

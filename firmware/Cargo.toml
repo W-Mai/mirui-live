@@ -24,7 +24,7 @@ mirui-live = { version = "0.61.2", default-features = false, features = ["device
 
 esp-hal = { version = "1.3.0", features = ["esp32c3", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32c3"] }
-esp-alloc = "0.12"
+esp-alloc = { version = "0.12", features = ["esp32c3"] }
 embedded-hal = "1.0"
 critical-section = "1.2"
 

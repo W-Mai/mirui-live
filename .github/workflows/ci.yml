@@ -66,3 +66,7 @@ jobs:
       - name: Cross-compile ESP32-C3 firmware
         working-directory: firmware
         run: cargo build --release
+
+      - name: Cross-compile USB-only ESP32-C3 firmware
+        working-directory: firmware
+        run: cargo build --release --no-default-features

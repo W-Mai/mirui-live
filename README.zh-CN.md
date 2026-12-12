@@ -160,6 +160,8 @@ cargo build --release
 espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 ```
 
+默认固件同时支持 USB 和 BLE。只用 USB 时，在 `firmware` 目录执行 `cargo build --release --no-default-features`。
+
 ### 3. 启动桥接服务并打开 Studio
 
 ```bash

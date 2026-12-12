@@ -161,6 +161,8 @@ cargo build --release
 espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 ```
 
+The default build supports USB and BLE. For USB only, use `cargo build --release --no-default-features`.
+
 ### 3. Run the Host Bridge & Open Studio
 
 ```bash
