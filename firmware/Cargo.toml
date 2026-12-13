@@ -17,10 +17,10 @@ ble = [
 ]
 
 [dependencies]
-mirui = { version = "0.61.2", default-features = false }
-mirvm = { version = "0.61.2", default-features = false, features = ["builtins"] }
-mirx = "0.61.2"
-mirui-live = { version = "0.61.2", default-features = false, features = ["device"] }
+mirui = { path = "../vendor/mirui", default-features = false }
+mirvm = { path = "../vendor/mirui/mirvm", default-features = false, features = ["builtins"] }
+mirx = { path = "../vendor/mirui/mirx" }
+mirui-live = { path = "../vendor/mirui/extensions/live", default-features = false, features = ["device"] }
 
 esp-hal = { version = "1.3.0", features = ["esp32c3", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32c3"] }

@@ -48,13 +48,13 @@
 
 1. **Web Studio（`studio/`）**
    - 基于 Vue 3 + CodeMirror 6，支持 Rust 声明式 `ui! {}` 语法高亮、内联 `ColorToken` 色块编辑、多文件工程以及 `#[preview]` 自动发现。
-   - 通过浅克隆稀疏子模块（`vendor/mirui`，仅拉取 `docs/.vitepress/theme`）与 [`W-Mai/mirui`](https://github.com/W-Mai/mirui) 官方 Playground 直接共享 Live-Link 协议客户端（`COBS`/`CRC16`/`CRC32`/滑动窗口）和浏览器直连传输层（**Web Serial**、**WebHID**、**Web Bluetooth / BLE NUS**）。
+   - 通过浅克隆稀疏子模块（`vendor/mirui`）与 [`W-Mai/mirui`](https://github.com/W-Mai/mirui) 官方 Playground 直接共享 Live-Link 协议客户端（`COBS`/`CRC16`/`CRC32`/滑动窗口）和浏览器直连传输层（**Web Serial**、**WebHID**、**Web Bluetooth / BLE NUS**）。
    - 浏览器本地通过 WebAssembly 运行 `mircc + mirvm`（无需云端编译），保存即产出 `2.4–6.8 KB` 的 `.mirx` 模块包。
    - 提供与硬件 1:1 对齐的画布预览、**2D X-Ray 框选**、**3D 爆炸视图**、实时 **State** 注入与 **Theme** 语义调色。
 2. **宿主机桥接服务（`bridge/`）**
    - 可选的轻量级 Rust 服务（基于 `mirui-live` `host` feature），提供本地 HTTP 静态站（`:4173`）与 WebSocket 控制面（`:4174`），支持 POSIX USB-Serial / UART 自动发现重连及 `--tcp host:port`。使用浏览器原生 **Web Serial / WebHID / Web Bluetooth** 直连时无需运行 bridge。
 3. **目标设备运行时（`firmware/`）**
-   - 直接依赖 crates.io 上的 `#![no_std]` `mirui-live`（`device` feature），内置 **USB-Serial-JTAG + BLE 5.0 NUS** 双模传输（`trouble-host`，251B DLE / 2M PHY）。
+   - 直接依赖子模块固定版本的 `#![no_std]` `mirui-live`（`device` feature），内置 **USB-Serial-JTAG + BLE 5.0 NUS** 双模传输（`trouble-host`，251B DLE / 2M PHY）。
    - 接收分片 `.mirx` 并完成帧级 CRC16 + 整包 CRC32 校验后，在 `mirvm` 中原子热替换当前 UI 模块，稳态渲染保持 **`0 B/frame`**（每帧零堆分配）。
    - 实机 2D X-Ray 高亮在刷屏阶段通过 **256 字节栈行缓冲** 实时叠加绘制，不额外占用显存和堆内存，也不污染底层 Framebuffer。
 
@@ -154,7 +154,10 @@ bun run build
 
 ### 2. 烧录 ESP32-C3 参考固件（可选，不插板子也可独立在浏览器体验）
 
+以下命令均从仓库根目录执行。Bridge 和固件与 Studio 主题共用同一版本的源码。`--rust` 会在稀疏检出中增加编译所需的 Rust 目录。
+
 ```bash
+bash scripts/init-mirui-submodule.sh --rust
 cd firmware
 cargo build --release
 espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
@@ -165,6 +168,7 @@ espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 ### 3. 启动桥接服务并打开 Studio
 
 ```bash
+bash scripts/init-mirui-submodule.sh --rust
 cd bridge
 cargo run --release
 ```
@@ -180,7 +184,7 @@ mirui-live/
 ├── bridge/            # 可选本地 HTTP (:4173) + WS (:4174) <-> 串口/TCP 桥接（mirui-live host）
 ├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm 工作台（WS / Web Serial / WebHID / BLE）
 ├── firmware/          # ESP32-C3 + ST7735 参考固件（USB-Serial-JTAG + BLE 5.0 NUS，mirui-live device）
-├── vendor/mirui/      # W-Mai/mirui 浅克隆稀疏子模块（仅拉取 docs/.vitepress/theme）
+├── vendor/mirui/      # W-Mai/mirui 浅克隆稀疏子模块（共享主题和 Rust 运行时）
 ├── scripts/           # 稀疏子模块初始化与更新脚本
 ├── docs/assets/       # 架构 SVG 图与实机联调截图
 └── .github/workflows/ # CI 自动化检查与多平台 Release 发布流水线

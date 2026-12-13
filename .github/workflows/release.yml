@@ -36,8 +36,8 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
-      - name: Initialize mirui sparse submodule (docs/.vitepress/theme)
-        run: bash scripts/init-mirui-submodule.sh
+      - name: Check out the shared theme and runtime
+        run: bash scripts/init-mirui-submodule.sh --rust
 
       - name: Build Web Studio bundle
         working-directory: studio
@@ -73,6 +73,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: riscv32imc-unknown-none-elf
+
+      - name: Check out the shared runtime
+        run: bash scripts/init-mirui-submodule.sh --rust
 
       - name: Install espflash
         uses: taiki-e/install-action@v2

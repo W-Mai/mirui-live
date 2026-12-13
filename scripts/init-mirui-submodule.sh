@@ -1,39 +1,40 @@
 #!/usr/bin/env bash
-# Initialize (or refresh) the shallow sparse-checkout submodule for shared
-# mirui Playground / Live-Link theme modules (`docs/.vitepress/theme` only).
-#
-# Usage:
-#   ./scripts/init-mirui-submodule.sh           # idempotent init if missing
-#   ./scripts/init-mirui-submodule.sh --update  # advance submodule to latest remote HEAD
+# Keep the Studio theme and Rust endpoints at the same pinned revision.
+# Web-only checkouts need the theme. --rust adds the runtime source directories.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SUBMODULE="$ROOT/vendor/mirui"
-MARKER="$SUBMODULE/docs/.vitepress/theme/live/client.js"
+rust=0
+update=0
+for arg in "$@"; do
+  case "$arg" in
+    --rust) rust=1 ;;
+    --update) update=1 ;;
+    *) echo "Usage: $0 [--rust] [--update]" >&2; exit 2 ;;
+  esac
+done
 
-if [[ "${1:-}" != "--update" ]]; then
-  if [[ -n "${MIRUI_THEME_DIR:-}" && -f "${MIRUI_THEME_DIR}/live/client.js" ]]; then
-    exit 0
-  fi
-  if [[ -f "$MARKER" ]]; then
-    exit 0
-  fi
+if [[ $rust == 0 && $update == 0 && -n "${MIRUI_THEME_DIR:-}" && -f "$MIRUI_THEME_DIR/live/client.js" ]]; then
+  exit 0
 fi
 
-echo "Initializing sparse submodule vendor/mirui (docs/.vitepress/theme only)..."
-
-if [[ "${1:-}" == "--update" ]]; then
+# Use the index so a staged submodule update can be tested before committing.
+pin="$(git -C "$ROOT" rev-parse :vendor/mirui)"
+if [[ $update == 1 ]]; then
   git -C "$ROOT" submodule update --init --remote --depth 1 --filter=blob:none vendor/mirui
-else
+elif [[ ! -e "$SUBMODULE/.git" || "$(git -C "$SUBMODULE" rev-parse HEAD)" != "$pin" ]]; then
   git -C "$ROOT" submodule update --init --depth 1 --filter=blob:none vendor/mirui
 fi
 
-git -C "$SUBMODULE" sparse-checkout init --cone
-git -C "$SUBMODULE" sparse-checkout set docs/.vitepress/theme
-
-if [[ ! -f "$MARKER" ]]; then
-  echo "error: expected $MARKER after sparse-checkout" >&2
-  exit 1
+theme=docs/.vitepress/theme
+if [[ $rust == 1 ]]; then
+  git -C "$SUBMODULE" sparse-checkout set --cone "$theme" src extensions/live/src \
+    miril/src mirui-macros/src mirui-schema/src mirvm/src mirx/src mirx/docs
+elif [[ ! -f "$SUBMODULE/$theme/live/client.js" ]] || ! git -C "$SUBMODULE" sparse-checkout list >/dev/null 2>&1; then
+  git -C "$SUBMODULE" sparse-checkout set --cone "$theme"
 fi
-
-echo "Ready: $SUBMODULE/docs/.vitepress/theme"
+test -f "$SUBMODULE/$theme/live/client.js"
+if [[ $rust == 1 ]]; then
+  test -f "$SUBMODULE/extensions/live/src/host/capabilities.rs"
+fi

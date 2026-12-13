@@ -19,6 +19,9 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Check out the shared runtime
+        run: bash scripts/init-mirui-submodule.sh --rust
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bridge -> target
@@ -58,6 +61,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: riscv32imc-unknown-none-elf
+
+      - name: Check out the shared runtime
+        run: bash scripts/init-mirui-submodule.sh --rust
 
       - uses: Swatinem/rust-cache@v2
         with:

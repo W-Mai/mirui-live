@@ -100,7 +100,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     w.write_hex(sp);
     w.write_bytes(b" bt=");
     for _ in 0..10 {
-        if fp < 0x3fc8_0000 || fp > 0x3fce_0000 || (fp & 3) != 0 {
+        if !(0x3fc8_0000..=0x3fce_0000).contains(&fp) || (fp & 3) != 0 {
             break;
         }
         let ret_addr = unsafe { ((fp - 4) as *const u32).read_volatile() };
@@ -236,7 +236,9 @@ fn splash_view() -> Entity {
     }
 }
 
-fn setup_display_and_app<L>(
+type Display = St7735<'static, Spi<'static, esp_hal::Blocking>>;
+
+fn init_display(
     spi2: esp_hal::peripherals::SPI2<'static>,
     gpio5: esp_hal::peripherals::GPIO5<'static>,
     gpio4: esp_hal::peripherals::GPIO4<'static>,
@@ -244,11 +246,7 @@ fn setup_display_and_app<L>(
     gpio7: esp_hal::peripherals::GPIO7<'static>,
     gpio3: esp_hal::peripherals::GPIO3<'static>,
     gpio2: esp_hal::peripherals::GPIO2<'static>,
-    live: &mut LiveHost<L>,
-) -> App<FramebufSurface<impl FnMut(&[u8], PhysicalRect) + use<L>>>
-where
-    L: mirui_live::wire::LiveLink,
-{
+) -> Display {
     let spi = Spi::new(
         spi2,
         SpiConfig::default()
@@ -268,6 +266,16 @@ where
     lcd.init(&mut rst);
     bl.set_high();
 
+    lcd
+}
+
+fn setup_app<L>(
+    mut lcd: Display,
+    live: &mut LiveHost<L>,
+) -> App<FramebufSurface<impl FnMut(&[u8], PhysicalRect) + use<L>>>
+where
+    L: mirui_live::wire::LiveLink,
+{
     let xray_for_flush = live.xray_shared();
     let surface = FramebufSurface::with_format(
         W,
@@ -275,21 +283,13 @@ where
         ColorFormat::RGB565Swapped,
         move |buf: &[u8], area: PhysicalRect| {
             let xray = xray_for_flush.borrow();
-            lcd.push_region_with_xray(
-                buf,
-                W,
-                area.x(),
-                area.y(),
-                area.width(),
-                area.height(),
-                &xray,
-            );
+            lcd.push_region_with_xray(buf, W, area, &xray);
         },
     );
 
     let mut app = App::new(surface);
     app.with_theme(palette::studio(true));
-    app.with_default_widgets().with_default_systems();
+    app.with_default_systems();
     app.with_offscreen_pool_budget(0);
 
     // Zero-copy static Geist 12px font borrowed straight from Flash.
@@ -361,7 +361,7 @@ async fn main(spawner: Spawner) {
         .with_free_heap_fn(|| esp_alloc::HEAP.free())
         .with_theme_resolver(palette::studio);
 
-    let mut app = setup_display_and_app(
+    let lcd = init_display(
         peripherals.SPI2,
         peripherals.GPIO5,
         peripherals.GPIO4,
@@ -369,8 +369,8 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO7,
         peripherals.GPIO3,
         peripherals.GPIO2,
-        &mut live,
     );
+    let mut app = setup_app(lcd, &mut live);
 
     let reason = esp_hal::system::reset_reason();
     live.send_log(
@@ -420,7 +420,7 @@ fn main() -> ! {
         .with_free_heap_fn(|| esp_alloc::HEAP.free())
         .with_theme_resolver(palette::studio);
 
-    let mut app = setup_display_and_app(
+    let lcd = init_display(
         peripherals.SPI2,
         peripherals.GPIO5,
         peripherals.GPIO4,
@@ -428,8 +428,8 @@ fn main() -> ! {
         peripherals.GPIO7,
         peripherals.GPIO3,
         peripherals.GPIO2,
-        &mut live,
     );
+    let mut app = setup_app(lcd, &mut live);
 
     live.send_log(0, "ESP32-C3 mirui-live host ready");
 

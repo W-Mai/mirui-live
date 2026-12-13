@@ -1,5 +1,6 @@
 use embedded_hal::spi::SpiBus;
 use esp_hal::gpio::Output;
+use mirui::prelude::PhysicalRect;
 use mirui_live::wire::{XrayRect, XrayState};
 
 pub const W: u16 = 128;
@@ -92,12 +93,10 @@ impl<'a, S: SpiBus<u8>> St7735<'a, S> {
         &mut self,
         rgb565: &[u8],
         fb_w: u16,
-        x: u16,
-        y: u16,
-        w: u16,
-        h: u16,
+        area: PhysicalRect,
         xray: &XrayState,
     ) {
+        let (x, y, w, h) = (area.x(), area.y(), area.width(), area.height());
         if w == 0 || h == 0 {
             return;
         }
@@ -138,9 +137,9 @@ impl<'a, S: SpiBus<u8>> St7735<'a, S> {
 fn blend_pixel_rgb565_swapped(slot: &mut [u8], r: u8, g: u8, b: u8, alpha: u16) {
     // RGB565Swapped is big-endian u16 on wire: [hi, lo]
     let dst = u16::from_be_bytes([slot[0], slot[1]]);
-    let dr = ((dst >> 11) & 0x1F) as u16;
-    let dg = ((dst >> 5) & 0x3F) as u16;
-    let db = (dst & 0x1F) as u16;
+    let dr = (dst >> 11) & 0x1F;
+    let dg = (dst >> 5) & 0x3F;
+    let db = dst & 0x1F;
 
     let sr = (r >> 3) as u16;
     let sg = (g >> 2) as u16;

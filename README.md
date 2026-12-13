@@ -48,14 +48,14 @@ Click the preview below to watch the full unedited hardware sync walkthrough on 
 
 1. **Browser Studio (`studio/`)**
    - CodeMirror 6 Rust editor with declarative `ui! {}` syntax highlighting, inline `ColorToken` swatches, multi-file editing, and `#[preview]` discovery.
-   - Shares its canonical Live-Link protocol client (`COBS` / `CRC16` / `CRC32` / sliding-window transfer), browser transports (**Web Serial**, **WebHID**, **Web Bluetooth / BLE NUS**), and Inspector UI directly with [`W-Mai/mirui`](https://github.com/W-Mai/mirui) via a shallow sparse-checkout submodule (`vendor/mirui`, `docs/.vitepress/theme` only).
+   - Shares its canonical Live-Link protocol client (`COBS` / `CRC16` / `CRC32` / sliding-window transfer), browser transports (**Web Serial**, **WebHID**, **Web Bluetooth / BLE NUS**), and Inspector UI directly with [`W-Mai/mirui`](https://github.com/W-Mai/mirui) via a shallow sparse-checkout submodule (`vendor/mirui`).
    - Runs `mircc` + `mirvm` compiled to WebAssembly locally in the browser — zero cloud server required — emitting self-contained `.mirx` bytecode bundles (`2.4–6.8 KB` for typical screens).
    - Provides 1:1 local canvas preview alongside **2D X-Ray**, **3D Exploded View**, live **State** editing, and **Theme** token overrides.
 2. **Host Bridge (`bridge/`)**
    - Optional lightweight Rust binary built on `mirui-live` (`features = ["host"]`), serving the compiled Studio UI over HTTP (`:4173`) and bridging Studio JSON events over WebSocket (`:4174`) into compact binary wire frames.
    - Transports frames over POSIX USB-Serial / UART or TCP (`--tcp host:port`) with automatic device discovery and reconnect. When connecting via browser-native **Web Serial / WebHID / Web Bluetooth**, no bridge is required.
 3. **Target Device Firmware (`firmware/`)**
-   - Built directly on the `#![no_std]` `mirui-live` (`features = ["device"]`) crate from crates.io, running dual-mode **USB-Serial-JTAG + BLE 5.0 NUS** (`trouble-host`, 251B DLE / 2M PHY).
+   - Built directly on the `#![no_std]` `mirui-live` (`features = ["device"]`) crate in the pinned submodule, running dual-mode **USB-Serial-JTAG + BLE 5.0 NUS** (`trouble-host`, 251B DLE / 2M PHY).
    - Validates incoming `.mirx` chunks with per-frame CRC16 and whole-module CRC32, atomically hot-swaps the active module inside `mirvm`, and renders directly to the display `Surface` with **zero per-frame heap allocation (`0 B/f`)** in steady state.
    - Composites 2D X-Ray layout rectangles **on the fly in a 256-byte stack row buffer** during display flush — zero extra framebuffer RAM and zero mutation of `mirui`'s underlying framebuffer.
 
@@ -155,7 +155,10 @@ bun run build
 
 ### 2. Flash the ESP32-C3 Reference Firmware (optional — Studio also works standalone!)
 
+Run each block from the repository root. The bridge and firmware use the same revision as the Studio theme. The `--rust` option adds the source directories for those builds to the sparse checkout.
+
 ```bash
+bash scripts/init-mirui-submodule.sh --rust
 cd firmware
 cargo build --release
 espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
@@ -166,6 +169,7 @@ The default build supports USB and BLE. For USB only, use `cargo build --release
 ### 3. Run the Host Bridge & Open Studio
 
 ```bash
+bash scripts/init-mirui-submodule.sh --rust
 cd bridge
 cargo run --release
 ```
@@ -181,7 +185,7 @@ mirui-live/
 ├── bridge/            # Optional host HTTP (:4173) + WS (:4174) <-> Serial/TCP bridge (mirui-live host)
 ├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm Studio (WS / Web Serial / WebHID / BLE)
 ├── firmware/          # Reference ESP32-C3 + ST7735 firmware (USB-Serial-JTAG + BLE 5.0 NUS, mirui-live device)
-├── vendor/mirui/      # Shallow sparse-checkout submodule of W-Mai/mirui (docs/.vitepress/theme only)
+├── vendor/mirui/      # Shallow sparse-checkout submodule of W-Mai/mirui (shared theme and Rust runtime)
 ├── scripts/           # Sparse submodule init/update helper
 ├── docs/assets/       # Architecture SVGs and real hardware screenshots
 └── .github/workflows/ # CI verification & automated multi-target releases
