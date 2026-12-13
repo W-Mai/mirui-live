@@ -18,7 +18,7 @@
 
 </div>
 
-> **平台适配说明**：当前仓库内置的参考固件**暂时只适配了 ESP32-C3**（RISC-V、无 PSRAM、SPI ST7735 `128×128` RGB565 屏，双模 **USB-Serial-JTAG + BLE 5.0 NUS**）。但整套底层架构 —— 包括发布在 crates.io 的 [`mirui-live`](https://crates.io/crates/mirui-live)（`#![no_std]` 零分配线协议 + 设备/宿主机适配器）、`.mirx` 字节码容器、`mirvm` 虚拟机与 `mirui` 框架 —— **完全与芯片、操作系统和传输介质解耦**，理论上可以适配**几乎所有 MCU（ESP32-S3 / STM32 / RP2040 等）、RTOS（NuttX / Zephyr / FreeRTOS）以及 Linux `fbdev`/DRM 等嵌入式平台与设备**。
+> 参考板使用无 PSRAM 的 **ESP32-C3**，通过 SPI 驱动 128×128 RGB565 ST7735 屏，支持 USB Serial/JTAG 和 BLE NUS。将 [Live 协议](https://crates.io/crates/mirui-live) 移植到其他板卡时，为通信链路实现 `mirui_live::wire::ByteStream`，为显示驱动提供 `mirui::surface::Surface`。
 
 ---
 
@@ -68,7 +68,8 @@
 
 | 特性 | 规格 |
 | :--- | :--- |
-| 帧封装 | COBS 编码（`0x00` 帧定界），单帧最大解码负载 `300 B` |
+| 帧封装 | COBS 编码，以 `0x00` 定界。解码后的帧长由握手协商，上限为 300 B。 |
+| 设备能力 | `WELCOME` 提供包长上限和可用堆快照。按页查询 `QUERY_CAPS` / `CAPS_MANIFEST` 可获取当前会话的原生调用与绘制能力。 |
 | 完整性校验 | 单帧 `CRC16-CCITT` (`0x1021`) + 整模块 `CRC32` |
 | 模块分片传输 | `224 B` 分片（`MODULE_BEGIN` → `MODULE_CHUNK` × N → `MODULE_COMMIT`） |
 | 实时联动指令 | `POINTER`（触控坐标）、`SELECT_PREVIEW`、`SET_THEME`、`SET_MODEL_FIELD`、`SET_XRAY`（最多 24 个布局框）、`SET_PLAYBACK` |
@@ -99,37 +100,58 @@
 
 ---
 
-## 实测资源占用（ESP32-C3 参考固件）
+## ESP32-C3 上的固件与模块体积
 
-以下数据均基于 `riscv32imc-unknown-none-elf` Release 固件（`opt-level = "z"`, `lto = "fat"`, 无 PSRAM）的 ELF 段表与 ESP32-C3 实机 `free_heap` 遥测（堆池总预算 `252 KB`）：
+参考板使用 128×128 RGB565 屏，无 PSRAM。下表记录 Rust 1.100.1、`riscv32imc-unknown-none-elf`、`opt-level = "z"` 和 `lto = "fat"` 下由 espflash 4.7.0 生成的应用镜像。所有版本都保留完整软件绘制。链接路径和工具链可能造成小幅差异。
 
-### 各演示 Demo 运行时 RAM 与 `.mirx` 模块体积
+| 固件中可用的原生调用 | USB + BLE | 纯 USB |
+| --- | ---: | ---: |
+| 默认开放版，含全部 `mirui` 调用 | 3,255,472 B | 3,032,448 B |
+| 开放版加 `mirx` 脚本接口 | 3,391,408 B | 3,160,432 B |
+| 13 个示例合用的 188 个 `mirui` 调用 | 2,219,872 B | 1,986,000 B |
+| 四个 ESP 示例合用的 54 个 `mirui` 调用 | 2,099,648 B | 1,871,056 B |
 
-| Demo | UI 节点数 | `.mirx` 模块体积 | 实机剩余 `free_heap` | 已用动态 Heap | 稳态每帧分配 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Blank Starter**（计数器 + 按钮） | 8 | **2.4 KB**（`2,400–2,484 B`） | 90 KB | **~162 KB** | **0 B/f** |
-| **ESP32 Smart Dial**（100C 温控动画） | 14 | **5.5 KB**（`5,532–5,616 B`） | 78 KB | **~174 KB** | **0 B/f** |
-| **ESP32 Pocket HUD**（4800 RPM 仪表盘） | 21 | **6.8 KB**（`6,948 B`） | 71 KB | **~181 KB** | **0 B/f** |
+四示例双链路版本比默认版少 **1,155,824 B**。下表列出测试所用的完整模块及设备返回的布局节点数。模块通过 Live 单独传输。修改示例后，包长和所需调用都可能变化。
 
-- **252 KB 动态堆固定开销组成**：`128×128 RGB565` 显存 **32 KB** + `FontManager` 缓存预算上限 **24 KB**（`248 KB` Geist 字体本体直接从 Flash 零拷贝借用）+ VM 沙箱预算（`8 KB` 堆 / `8 KB` 字符串 / 512 栈槽）+ ECS 与 `mirui` 框架底座。
-- **单界面增量开销**：Pocket HUD 比 Blank Starter 多 13 个节点和更复杂状态，动态 Heap 仅增加 **~19 KB**。
+| 示例 | `.mirx` 包长 | 布局节点 |
+| --- | ---: | ---: |
+| Smart Dial | 5,608 B | 13 |
+| Pocket HUD | 6,948 B | 20 |
+| Radar Pulse | 5,192 B | 9 |
+| Wave Scope | 5,012 B | 9 |
 
-### Flash 占用说明（万能动态宿主 vs 生产静态编译）
+双链路和纯 USB 固件的堆分别为 275 KiB 和 252 KiB。帧缓冲占 32 KiB，字体缓存上限分别为 16 KiB 和 24 KiB。`VmLimits::mcu_standard()` 允许 512 个值栈槽，每个模块的字符串和向量各有 8 KiB 预算。重载期间旧模块、接收缓冲和新模块可能同时驻留。评估余量时应测量切换过程中的峰值。
 
-- **万能动态调试宿主（`mirui-live-esp32c3`）**：`espflash` 烧录镜像为 **3.64 MB**（`3,821,600 B`）。原因是为了支持在浏览器中**任意编写代码热更新**，固件完整保留了全量 `mirui` 控件与渲染（~873 KB）、全量 VM Native API 桥接表（~997 KB）、`mirvm` 虚拟机（~670 KB）、`mirx` 解析器（~180 KB）以及 `248 KB` 完整字体，LTO 无法做死代码裁剪。
-- **热更新业务模块（`.mirx`）**：单个界面仅 **`2.4–6.8 KB`**。
-- **生产静态 AOT 编译（不启用 `mirvm`）**：LTO 会自动裁掉 `mirvm`、近 1 MB 桥接表以及所有未用到的控件和字形，Flash 体积可大幅缩小。
+四示例固件在冷启动后首次握手时，双链路版通过 BLE 上报的可用堆为 177,316 B，纯 USB 版为 190,340 B。这是加载首个模块前的快照，无法据此推算重载峰值。
+
+### 为已知模块生成固件选表
+
+默认的 `live.attach(&mut app)` 适合随时编写新模块。若设备只运行一组已知模块，把它们放入 `dist/`，在仓库根目录使用与固件依赖版本匹配的 `mircc`。
+
+```bash
+mircc native-profile dist/*.mirx --out firmware/src/device.rs
+mircc inspect firmware/src/device.rs
+```
+
+在 [firmware/src/main.rs](firmware/src/main.rs) 中用下列调用替换原有的 `live.attach` 调用链，再按快速开始中的步骤构建固件。
+
+```rust
+live.attach_with_profile(&mut app, include!("device.rs"))
+    .set_vm_limits(VmLimits::mcu_standard());
+```
+
+原有编号和命名空间指纹保持不变。只用到已选调用的新模块可以直接加载。增加调用或更新接口定义后，重新生成选表并构建固件。连接后 Studio 会读取实际安装的调用，遇到缺失调用时仍可在浏览器本地预览。
+
+读取 `.mirx` 包本身不需要开放 `mirx` 脚本接口。默认开放版若需提供该接口，在 `firmware/` 下执行 `cargo build --locked --release --features mirvm/mirx-api`。使用选表的固件则按模块的实际导入生成对应调用。
 
 ---
 
-## 适配其他芯片 / 平台
+## 适配其他芯片或平台
 
-由于 `mirui-live` 协议层是纯 `#![no_std]` 零分配实现，且 `mirui` / `mirvm` 不绑定硬件，将 `mirui-live` 移植到其他平台（ESP32-S3、STM32、RP2040、NuttX、Zephyr、Linux `fbdev`/DRM 等）只需要补齐两段极薄的胶水代码：
+1. 使用 `mirui::surface::framebuf::FramebufSurface` 连接显示驱动。参考板在提交显示区域时叠加 X-Ray 布局框，复用一行像素的缓冲。
+2. 对字节流实现 `mirui_live::wire::ByteStream` 并用 `CobsLink` 封装。将链路交给 `mirui_live::device::LiveHost`，在主循环调用 `live.tick(&mut app, now_ms)`。双链路需要为每个端口维护独立的解码状态。
 
-1. **显示输出（`Surface`）**：用 `mirui::render::FramebufSurface` 接入你的刷屏函数（可选：刷屏时叠加 `XrayState` 即可零额外显存支持实机 2D X-Ray）。
-2. **字节流传输**：为你的 UART / USB-CDC / TCP / BLE / HID / RTT 实现 `mirui_live::ByteStream`，并在主循环中驱动 `mirui_live::DeviceServer`。
-
-完整实现可参考 [`firmware/src/main.rs`](firmware/src/main.rs)、[`firmware/src/ble.rs`](firmware/src/ble.rs) 和 [`firmware/src/board.rs`](firmware/src/board.rs)。
+参见 [应用入口](firmware/src/main.rs)、[双链路](firmware/src/dual.rs)、[BLE](firmware/src/ble.rs) 和 [显示驱动](firmware/src/board.rs)。
 
 ---
 

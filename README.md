@@ -18,7 +18,7 @@ Edit declarative Rust `ui! {}` code in your browser, compile in-place to compact
 
 </div>
 
-> **Platform Support Scope:** This repository currently ships with a reference firmware adapter for **ESP32-C3** (RISC-V, no PSRAM, ST7735 `128×128` RGB565 over SPI, dual-mode **USB-Serial-JTAG + BLE 5.0 NUS**). However, the entire pipeline — the [`mirui-live`](https://crates.io/crates/mirui-live) crate (`#![no_std]`, zero-alloc wire protocol + device/host adapters), `.mirx` bytecode bundles, `mirvm`, and `mirui` — is **completely transport- and target-agnostic**, and can be adapted to **any MCU, RTOS (FreeRTOS / NuttX / Zephyr), Linux `fbdev`/DRM device, or custom embedded platform** by implementing `mirui_live::ByteStream` and a `mirui::Surface`.
+> The reference board is an **ESP32-C3** without PSRAM. It drives a 128×128 RGB565 ST7735 display over SPI and connects via USB Serial/JTAG or BLE NUS. To port the [Live protocol](https://crates.io/crates/mirui-live) to another board, implement `mirui_live::wire::ByteStream` for the transport and provide a `mirui::surface::Surface` for the display.
 
 ---
 
@@ -69,7 +69,8 @@ Click the preview below to watch the full unedited hardware sync walkthrough on 
 
 | Property | Specification |
 | :--- | :--- |
-| Framing | COBS-encoded (`0x00` delimiter), max `300 B` decoded frame |
+| Framing | COBS with a `0x00` delimiter. The handshake negotiates a decoded frame limit of up to 300 B. |
+| Device capabilities | `WELCOME` reports the package size limit and a heap snapshot. Use paged `QUERY_CAPS` / `CAPS_MANIFEST` messages to read the native calls and drawing support for this session. |
 | Integrity | Per-frame `CRC16-CCITT` (`0x1021`) + whole-module `CRC32` |
 | Module Chunking | `224 B` payload chunks (`MODULE_BEGIN` → `MODULE_CHUNK` × N → `MODULE_COMMIT`) |
 | Live Debug Opcodes | `POINTER` (down/move/up), `SELECT_PREVIEW`, `SET_THEME`, `SET_MODEL_FIELD`, `SET_XRAY` (up to 24 boxes), `SET_PLAYBACK` |
@@ -100,37 +101,58 @@ Click the preview below to watch the full unedited hardware sync walkthrough on 
 
 ---
 
-## Measured Resource Footprint (ESP32-C3 Reference)
+## ESP32-C3 firmware and module sizes
 
-All figures below were measured directly from the release `riscv32imc-unknown-none-elf` binary (`opt-level = "z"`, `lto = "fat"`, no PSRAM) and real-time device `free_heap` telemetry (`esp_alloc` heap pool = `252 KB`):
+The reference board has a 128×128 RGB565 display and no PSRAM. These application images came from espflash 4.7.0 with Rust 1.100.1 targeting `riscv32imc-unknown-none-elf`, `opt-level = "z"` and `lto = "fat"`. All four builds use the full software renderer. Build paths and toolchain versions can change the exact sizes.
 
-### Runtime RAM & `.mirx` Payload per Demo
+| Native calls installed in the firmware | USB + BLE | USB only |
+| --- | ---: | ---: |
+| Default host with all `mirui` calls | 3,255,472 B | 3,032,448 B |
+| Default host plus the `mirx` script API | 3,391,408 B | 3,160,432 B |
+| 188 `mirui` calls required by 13 examples | 2,219,872 B | 1,986,000 B |
+| 54 `mirui` calls used by the four ESP examples | 2,099,648 B | 1,871,056 B |
 
-| Demo | UI Nodes | `.mirx` Module Size | Remaining `free_heap` | Total Dynamic Heap Used | Steady-State Alloc |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| **Blank Starter** (Counter + Buttons) | 8 | **2.4 KB** (`2,400–2,484 B`) | 90 KB | **~162 KB** | **0 B/frame** |
-| **ESP32 Smart Dial** (`100C` Animated) | 14 | **5.5 KB** (`5,532–5,616 B`) | 78 KB | **~174 KB** | **0 B/frame** |
-| **ESP32 Pocket HUD** (`4800 RPM`) | 21 | **6.8 KB** (`6,948 B`) | 71 KB | **~181 KB** | **0 B/frame** |
+Selecting the calls used by the four ESP examples saves **1,155,824 B** on the dual transport build. Live transfers the packages separately. The table shows the complete packages used in the measurement and the node counts returned by the device. Editing an example can change its size and imports.
 
-- **Fixed heap breakdown inside the 252 KB pool**: `128×128 RGB565` framebuffer = **32 KB**, `FontManager` cache budget = **24 KB** (248 KB `ui_geist.mirx` font is zero-copy borrowed directly from Flash), VM sandbox (`8 KB` heap / `8 KB` strings / 512 value-stack slots), plus `mirui` ECS & widget runtime.
-- **Per-demo incremental cost**: adding 13 nodes + richer state (Blank Starter → Pocket HUD) increases runtime heap by only **~19 KB**.
+| Example | `.mirx` package | Layout nodes |
+| --- | ---: | ---: |
+| Smart Dial | 5,608 B | 13 |
+| Pocket HUD | 6,948 B | 20 |
+| Radar Pulse | 5,192 B | 9 |
+| Wave Scope | 5,012 B | 9 |
 
-### Flash Footprint (Universal Live Host vs. Production AOT)
+The dual transport and USB-only builds have 275 KiB and 252 KiB of heap respectively. The framebuffer uses 32 KiB. The font cache limits are 16 KiB and 24 KiB respectively. `VmLimits::mcu_standard()` allows 512 value stack slots and separate 8 KiB budgets for strings and vectors per module. Measure peak usage during a reload when the old module, receive buffer and new module can coexist.
 
-- **Universal live-debug host (`mirui-live-esp32c3`)**: `espflash` image is **3.64 MB** (`3,821,600 B`), because a universal live host intentionally links the **entire `mirui` widget suite (~873 KB) + full VM Native API thunk table (~997 KB) + `mirvm` (~670 KB) + `mirx` (~180 KB) + embedded 248 KB Geist font**, allowing *arbitrary* hand-written Rust UI code to run without reflashing.
-- **Incremental UI modules (`.mirx`)**: only **2.4–6.8 KB** each.
-- **Production static AOT firmware** (without `mirvm`): LTO strips `mirvm`, the ~1 MB VM thunk table, and unused widgets/glyphs, reducing Flash footprint dramatically.
+At the first handshake after a cold boot, the four-example build reported 177,316 B of free heap over BLE on the dual transport image and 190,340 B on the USB-only image. These readings precede the first upload and cannot predict peak usage during reload.
+
+### Select calls for a known set of modules
+
+Keep the default `live.attach(&mut app)` for an editor that accepts new scripts. For a fixed collection, place the packages in `dist/` and run these commands from the repository root with a `mircc` built from the same revision as the firmware dependencies.
+
+```bash
+mircc native-profile dist/*.mirx --out firmware/src/device.rs
+mircc inspect firmware/src/device.rs
+```
+
+In [firmware/src/main.rs](firmware/src/main.rs), replace the existing `live.attach` chain with the following call and build the firmware as shown in the quick start.
+
+```rust
+live.attach_with_profile(&mut app, include!("device.rs"))
+    .set_vm_limits(VmLimits::mcu_standard());
+```
+
+The profile preserves local IDs and namespace fingerprints. New modules that use a subset of those calls can load immediately. Regenerate the profile and rebuild the firmware after adding calls or changing API declarations. Studio reads the installed selection on connection and keeps the browser preview available when a call is missing.
+
+Reading a `.mirx` package does not require the `mirx` script API. To expose that API on the default host, run `cargo build --locked --release --features mirvm/mirx-api` in `firmware/`. A generated profile selects the calls imported by its input modules.
 
 ---
 
-## Porting to Another Platform or MCU
+## Porting to another platform or MCU
 
-Because `mirui-live` is `#![no_std]` with zero wire allocations and `mirui` / `mirvm` are platform-independent, porting `mirui-live` to another target (ESP32-S3, STM32, RP2040, NuttX, Zephyr, Linux `fbdev`/DRM, etc.) only requires two thin adapters:
+1. Connect the display driver with `mirui::surface::framebuf::FramebufSurface`. The reference board overlays X-Ray bounds in a reusable row buffer during display updates.
+2. For a byte stream, implement `mirui_live::wire::ByteStream` and wrap it in `CobsLink`. Pass the link to `mirui_live::device::LiveHost` and call `live.tick(&mut app, now_ms)` in the main loop. Keep separate decoder state for each port when using multiple transports.
 
-1. **Display `Surface`**: Wrap your display flush routine in `mirui::render::FramebufSurface` (optional: overlay `XrayState` boxes during row push for zero-RAM 2D X-Ray).
-2. **Byte Transport**: Implement `mirui_live::ByteStream` over UART / USB-CDC / TCP / BLE / HID / RTT and drive `mirui_live::DeviceServer` each frame.
-
-See [`firmware/src/main.rs`](firmware/src/main.rs), [`firmware/src/ble.rs`](firmware/src/ble.rs), and [`firmware/src/board.rs`](firmware/src/board.rs) for the complete reference implementation.
+See the [application](firmware/src/main.rs), [dual transport](firmware/src/dual.rs), [BLE](firmware/src/ble.rs) and [display driver](firmware/src/board.rs).
 
 ---
 
