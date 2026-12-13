@@ -53,7 +53,7 @@ Click the preview below to watch the full unedited hardware sync walkthrough on 
    - Provides 1:1 local canvas preview alongside **2D X-Ray**, **3D Exploded View**, live **State** editing, and **Theme** token overrides.
 2. **Host Bridge (`bridge/`)**
    - Optional lightweight Rust binary built on `mirui-live` (`features = ["host"]`), serving the compiled Studio UI over HTTP (`:4173`) and bridging Studio JSON events over WebSocket (`:4174`) into compact binary wire frames.
-   - Transports frames over POSIX USB-Serial / UART or TCP (`--tcp host:port`) with automatic device discovery and reconnect. When connecting via browser-native **Web Serial / WebHID / Web Bluetooth**, no bridge is required.
+   - Transports frames over POSIX USB-Serial / UART or TCP (`--transport tcp://host:port`) with automatic device discovery and reconnect. When connecting via browser-native **Web Serial / WebHID / Web Bluetooth**, no bridge is required.
 3. **Target Device Firmware (`firmware/`)**
    - Built directly on the `#![no_std]` `mirui-live` (`features = ["device"]`) crate in the pinned submodule, running dual-mode **USB-Serial-JTAG + BLE 5.0 NUS** (`trouble-host`, 251B DLE / 2M PHY).
    - Validates incoming `.mirx` chunks with per-frame CRC16 and whole-module CRC32, atomically hot-swaps the active module inside `mirvm`, and renders directly to the display `Surface` with **zero per-frame heap allocation (`0 B/f`)** in steady state.
@@ -175,6 +175,10 @@ cargo run --release
 ```
 
 Open **`http://127.0.0.1:4173`** in your browser. As soon as an ESP32-C3 running `mirui-live-esp32c3` is plugged in via USB, the bridge auto-connects and starts live syncing!
+
+Studio checks the final package length and installed native calls before each transfer. An incompatible package stays in the local preview. The connection menu shows the missing IDs and lets you retry a failed query. On devices without native manifests, only a manual size-checked transfer is available.
+
+The bridge includes a numeric `session` in `welcome`. A `query_caps` command sends that number and a `request` ID. The `caps_manifest` reply echoes both with either `manifest_b64` or `error`. Keep the bytes intact to preserve 64-bit fingerprints. Include the current session in `upload_mirx` and `select_preview` commands.
 
 ---
 

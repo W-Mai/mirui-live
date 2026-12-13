@@ -23,6 +23,35 @@ export const bridgeTransport = {
     let ws = null;
     let reconnectTimer = null;
     let closed = false;
+    let session = 0;
+    let pending = null;
+    let request = crypto.getRandomValues(new Uint32Array(1))[0];
+
+    function reset() {
+      session = 0;
+      if (pending) {
+        clearTimeout(pending.timer);
+        pending.reject(new Error('Device session changed'));
+        pending = null;
+      }
+    }
+
+    function acceptPage(msg) {
+      if (!pending || msg.request !== pending.request || msg.session !== session) return;
+      const { resolve, reject, timer } = pending;
+      pending = null;
+      clearTimeout(timer);
+      if (msg.error) return reject(new Error(msg.error));
+      const b64 = msg.manifest_b64;
+      if (!b64 || typeof b64 !== 'string' || b64.length > Math.ceil(1048576 / 3) * 4) {
+        return reject(new Error('Invalid native manifest'));
+      }
+      try {
+        resolve(Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)));
+      } catch (err) {
+        reject(err);
+      }
+    }
 
     const sendJson = (obj) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -35,23 +64,35 @@ export const bridgeTransport = {
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
 
       const url = `ws://${window.location.hostname || '127.0.0.1'}:4174`;
-      ws = new WebSocket(url);
-
+      const socket = new WebSocket(url);
+      ws = socket;
       ws.onopen = () => {
+        if (socket !== ws) return;
         sendJson({ type: 'rescan_port' });
         sendJson({ type: 'ping' });
       };
 
       ws.onmessage = (ev) => {
+        if (socket !== ws || closed) return;
+        let msg;
         try {
-          const msg = JSON.parse(ev.data);
-          onEvent(msg);
+          msg = JSON.parse(ev.data);
         } catch {
-          // ignore malformed JSON
+          return;
         }
+        if (msg?.type === 'caps_manifest') return acceptPage(msg);
+        if (msg?.type === 'serial_status' && !msg.connected) reset();
+        if (msg?.type === 'welcome') {
+          if (session && msg.session === session) return;
+          reset();
+          session = msg.session;
+        }
+        onEvent(msg);
       };
 
       ws.onclose = () => {
+        if (socket !== ws) return;
+        reset();
         onEvent({
           type: 'serial_status',
           connected: false,
@@ -68,9 +109,13 @@ export const bridgeTransport = {
 
     return {
       connect,
-      reconnect: () => sendJson({ type: 'rescan_port' }),
+      reconnect: () => {
+        reset();
+        sendJson({ type: 'rescan_port' });
+      },
       disconnect: async () => {
         closed = true;
+        reset();
         clearTimeout(reconnectTimer);
         if (ws) {
           // Ask local bridge to release the serial port so browser WebSerial can open it immediately.
@@ -82,16 +127,32 @@ export const bridgeTransport = {
           ws = null;
         }
       },
-      uploadMirx: (bytes, opts = {}) =>
+      queryCaps: () => new Promise((resolve, reject) => {
+        if (!session || ws?.readyState !== WebSocket.OPEN || pending) {
+          reject(new Error('Device session unavailable'));
+          return;
+        }
+        request = (request + 1) >>> 0;
+        const timer = setTimeout(() => {
+          pending = null;
+          reject(new Error('Manifest query timed out'));
+        }, 5000);
+        pending = { request, resolve, reject, timer };
+        sendJson({ type: 'query_caps', session, request });
+      }),
+      uploadMirx: (bytes, opts = {}) => {
+        if (!session || session !== opts.session || !opts.beforeBegin?.()) return;
         sendJson({
           type: 'upload_mirx',
+          session,
           mirx_b64: bytesToBase64(bytes),
           preview_idx: opts.previewIdx ?? 0,
           dark: Boolean(opts.dark ?? true),
           theme: opts.themeId || 'studio',
           force: Boolean(opts.force),
-        }),
-      selectPreview: (index) => sendJson({ type: 'select_preview', index }),
+        });
+      },
+      selectPreview: (index) => sendJson({ type: 'select_preview', index, session }),
       setTheme: (dark, theme) => sendJson({ type: 'set_theme', dark: Boolean(dark), theme: theme || 'studio' }),
       setColorToken: (name, r, g, b, a = 255) => sendJson({ type: 'set_color_token', name, r, g, b, a }),
       resetColorTokens: () => sendJson({ type: 'reset_color_tokens' }),

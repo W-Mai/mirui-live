@@ -52,7 +52,7 @@
    - 浏览器本地通过 WebAssembly 运行 `mircc + mirvm`（无需云端编译），保存即产出 `2.4–6.8 KB` 的 `.mirx` 模块包。
    - 提供与硬件 1:1 对齐的画布预览、**2D X-Ray 框选**、**3D 爆炸视图**、实时 **State** 注入与 **Theme** 语义调色。
 2. **宿主机桥接服务（`bridge/`）**
-   - 可选的轻量级 Rust 服务（基于 `mirui-live` `host` feature），提供本地 HTTP 静态站（`:4173`）与 WebSocket 控制面（`:4174`），支持 POSIX USB-Serial / UART 自动发现重连及 `--tcp host:port`。使用浏览器原生 **Web Serial / WebHID / Web Bluetooth** 直连时无需运行 bridge。
+   - 可选的轻量级 Rust 服务（基于 `mirui-live` `host` feature），提供本地 HTTP 静态站（`:4173`）与 WebSocket 控制面（`:4174`），支持 POSIX USB-Serial / UART 自动发现重连及 `--transport tcp://host:port`。使用浏览器原生 **Web Serial / WebHID / Web Bluetooth** 直连时无需运行 bridge。
 3. **目标设备运行时（`firmware/`）**
    - 直接依赖子模块固定版本的 `#![no_std]` `mirui-live`（`device` feature），内置 **USB-Serial-JTAG + BLE 5.0 NUS** 双模传输（`trouble-host`，251B DLE / 2M PHY）。
    - 接收分片 `.mirx` 并完成帧级 CRC16 + 整包 CRC32 校验后，在 `mirvm` 中原子热替换当前 UI 模块，稳态渲染保持 **`0 B/frame`**（每帧零堆分配）。
@@ -174,6 +174,10 @@ cargo run --release
 ```
 
 浏览器打开 **`http://127.0.0.1:4173`**。插入已烧录 `mirui-live-esp32c3` 的开发板后，bridge 会自动识别串口并开始实时同步。
+
+Studio 会在发送前核对最终包长和设备实际装入的原生调用。不兼容的模块可以继续在本地预览。打开连接菜单可查看缺失编号或重新查询。设备不支持清单时，只能在校验大小后手动尝试发送。
+
+Bridge 在 `welcome` 中提供数值型 `session`。`query_caps` 携带当前会话和 `request` 编号，`caps_manifest` 原样返回两个编号，另附 `manifest_b64` 或 `error`。保留原始字节可避免 64 位指纹精度丢失。`upload_mirx` 与 `select_preview` 也要携带当前会话编号。
 
 ---
 

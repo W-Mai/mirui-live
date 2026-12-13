@@ -22,7 +22,12 @@ enum ClientCmd {
     Ping,
     RescanPort,
     ReleasePort,
+    QueryCaps {
+        session: u32,
+        request: u32,
+    },
     UploadMirx {
+        session: u32,
         mirx_b64: String,
         #[serde(default)]
         preview_idx: u8,
@@ -36,6 +41,7 @@ enum ClientCmd {
         token: String,
     },
     SelectPreview {
+        session: u32,
         index: u8,
     },
     SetTheme {
@@ -86,6 +92,28 @@ enum ClientCmd {
     },
     QueryLayout,
     QueryModels,
+}
+
+impl ClientCmd {
+    fn matches_session(&self, active: u32) -> bool {
+        match self {
+            Self::QueryCaps { session, .. }
+            | Self::UploadMirx { session, .. }
+            | Self::SelectPreview { session, .. } => active != 0 && active == *session,
+            _ => true,
+        }
+    }
+}
+
+fn manifest_message(session: u32, request: u32, result: Result<Vec<u8>, String>) -> String {
+    let mut msg = json!({ "type": "caps_manifest", "session": session, "request": request });
+    match result {
+        Ok(bytes) => {
+            msg["manifest_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes))
+        }
+        Err(error) => msg["error"] = json!(error),
+    }
+    msg.to_string()
 }
 
 fn default_true() -> bool {
@@ -169,10 +197,11 @@ fn parse_typed_wire_val<'a>(kind: &str, raw: &'a str) -> WireVal<'a> {
     }
 }
 
-fn forward_host_event(clients: &BroadcastList, event: HostEvent) {
+fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
     let payload = match event {
         HostEvent::Welcome(info) => json!({
             "type": "welcome",
+            "session": session,
             "proto_version": info.proto_version,
             "device_name": info.device_name,
             "w": info.viewport_w,
@@ -287,6 +316,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
     let mut client: Option<(HostClient<BoxedLink>, String)> = None;
     let mut paused_scan = transport_uri.eq_ignore_ascii_case("none");
     let mut last_scan = Instant::now() - Duration::from_secs(10);
+    let mut session = 0u32;
     let mut ping_ts: u32 = 0;
     let mut loaded_sig: Option<(u32, usize, u8, bool, String, String)> = None;
     let mut active_token_overrides: Vec<(String, [u8; 4])> = Vec::new();
@@ -314,6 +344,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                     emit_status(true, Some(&label), None);
                     match hc.hello(Duration::from_millis(1200)) {
                         Ok(info) => {
+                            session = session.wrapping_add(1).max(1);
                             eprintln!(
                                 "[bridge] handshake ok: {} ({}x{}, chunk={}B, win={}, max={}KB)",
                                 info.device_name,
@@ -323,10 +354,11 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                                 info.window_size,
                                 info.max_module_bytes / 1024
                             );
-                            forward_host_event(&clients, HostEvent::Welcome(info));
+                            forward_host_event(&clients, session, HostEvent::Welcome(info));
                         }
                         Err(err) => {
-                            eprintln!("[bridge] hello skipped/retryable: {err}");
+                            emit_status(false, None, Some(err.to_string()));
+                            continue;
                         }
                     }
                     ping_ts = ping_ts.wrapping_add(1);
@@ -349,7 +381,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
             match hc.drain_events(&mut event_buf) {
                 Ok(()) => {
                     for ev in event_buf.drain(..) {
-                        forward_host_event(&clients, ev);
+                        forward_host_event(&clients, session, ev);
                     }
                 }
                 Err(err) => disconnect_err = Some(err.to_string()),
@@ -371,7 +403,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
         for (i, c) in pending_cmds.iter().enumerate() {
             if matches!(c, ClientCmd::SetXray { .. }) {
                 last_xray_idx = Some(i);
-            } else if matches!(c, ClientCmd::UploadMirx { .. }) {
+            } else if matches!(c, ClientCmd::UploadMirx { .. }) && c.matches_session(session) {
                 last_upload_idx = Some(i);
             }
         }
@@ -406,17 +438,28 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                 continue;
             };
 
+            if !cmd.matches_session(session) {
+                continue;
+            }
             let res: Result<(), String> = match cmd {
                 ClientCmd::Ping => {
                     ping_ts = ping_ts.wrapping_add(1);
                     emit_status(true, Some(label.as_str()), None);
                     if let Some(info) = hc.device_info().cloned() {
-                        forward_host_event(&clients, HostEvent::Welcome(info));
+                        forward_host_event(&clients, session, HostEvent::Welcome(info));
                     }
                     hc.ping(ping_ts).map(|_| ()).map_err(|e| e.to_string())
                 }
                 ClientCmd::RescanPort | ClientCmd::ReleasePort => Ok(()),
+                ClientCmd::QueryCaps { request, .. } => {
+                    let result = hc
+                        .query_caps(Duration::from_secs(4))
+                        .map_err(|e| e.to_string());
+                    broadcast(&clients, manifest_message(session, request, result));
+                    Ok(())
+                }
                 ClientCmd::UploadMirx {
+                    session: _,
                     mirx_b64,
                     preview_idx,
                     dark,
@@ -436,6 +479,15 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                             Ok(())
                         }
                         Ok(bytes) => {
+                            if let Some(info) = hc.device_info()
+                                && bytes.len() > info.max_module_bytes as usize
+                            {
+                                broadcast(&clients, json!({
+                                    "type": "module_status", "ok": false,
+                                    "msg": format!("Module is {} B, device limit is {} B", bytes.len(), info.max_module_bytes),
+                                }).to_string());
+                                continue;
+                            }
                             let checksum = crc32(&bytes);
                             let sig = (
                                 checksum,
@@ -454,7 +506,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                                             status_ev,
                                             HostEvent::ModuleStatus { ok: true, .. }
                                         );
-                                        forward_host_event(&clients, status_ev);
+                                        forward_host_event(&clients, session, status_ev);
                                         if ok {
                                             loaded_sig = Some(sig);
                                             for (name, rgba) in &active_token_overrides {
@@ -492,7 +544,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                         }
                     }
                 }
-                ClientCmd::SelectPreview { index } => {
+                ClientCmd::SelectPreview { index, .. } => {
                     if let Some(ref mut sig) = loaded_sig {
                         sig.2 = index;
                     }
@@ -782,5 +834,45 @@ fn main() {
     for incoming in http_listener.incoming().flatten() {
         let root = web_root.clone();
         thread::spawn(move || handle_http(incoming, &root));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_device_commands_are_bound_to_the_current_handshake() {
+        for payload in [
+            json!({"type":"query_caps","session":42,"request":9}),
+            json!({"type":"upload_mirx","session":42,"mirx_b64":"AQID"}),
+            json!({"type":"select_preview","session":42,"index":0}),
+        ] {
+            let cmd: ClientCmd = serde_json::from_value(payload).unwrap();
+            assert!(cmd.matches_session(42));
+            assert!(!cmd.matches_session(0));
+            assert!(!cmd.matches_session(43));
+        }
+        assert!(
+            serde_json::from_value::<ClientCmd>(json!({"type":"upload_mirx","mirx_b64":"AA=="}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn manifest_reply_preserves_all_fingerprint_bits_and_echoes_request() {
+        let fingerprint = 0xb2b882e988e7d7b3u64.to_le_bytes();
+        let reply = manifest_message(17, 23, Ok(fingerprint.to_vec()));
+        let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["session"], 17);
+        assert_eq!(value["request"], 23);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(value["manifest_b64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(bytes, fingerprint);
+        let err = manifest_message(17, 24, Err("incomplete".into()));
+        let value: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(value["error"], "incomplete");
+        assert!(value.get("manifest_b64").is_none());
     }
 }
