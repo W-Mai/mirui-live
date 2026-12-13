@@ -166,7 +166,7 @@ espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 
 The default build supports USB and BLE. For USB only, use `cargo build --release --no-default-features`.
 
-Each port has its own frame decoder. A complete `Hello` switches control to that port and cancels any unfinished upload. The running preview stays visible. Send a fresh `Hello` when switching back or reconnecting. The dual build allocates 276 KiB of heap and reserves at least 32 KiB for the main stack. The USB-only build uses a 252 KiB heap.
+Each port has its own frame decoder. A complete `Hello` switches control to that port and cancels any unfinished upload. The running preview stays visible. Send a fresh `Hello` when switching back or reconnecting. The dual build allocates 275 KiB of heap and reserves at least 32 KiB for the main stack. The USB-only build uses a 252 KiB heap.
 
 ### 3. Run the Host Bridge & Open Studio
 

@@ -165,7 +165,7 @@ espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 
 默认固件同时支持 USB 和 BLE。只用 USB 时，在 `firmware` 目录执行 `cargo build --release --no-default-features`。
 
-USB 和蓝牙独立解码。完整的 `Hello` 会将控制权交给发起握手的端口，丢弃未传完的模块，保留正在运行的预览。切回另一端口或断线重连时，先重新握手。双链路固件分配 276 KiB 堆，给主栈预留至少 32 KiB。纯 USB 版使用 252 KiB 堆。
+USB 和蓝牙独立解码。完整的 `Hello` 会将控制权交给发起握手的端口，丢弃未传完的模块，保留正在运行的预览。切回另一端口或断线重连时，先重新握手。双链路固件分配 275 KiB 堆，给主栈预留至少 32 KiB。纯 USB 版使用 252 KiB 堆。
 
 ### 3. 启动桥接服务并打开 Studio
 

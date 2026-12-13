@@ -70,18 +70,21 @@ jobs:
         with:
           workspaces: firmware -> target
 
-      - name: Cross-compile ESP32-C3 firmware
-        working-directory: firmware
-        run: cargo build --release
-
-      - name: Check the main stack available during BLE module uploads
+      - name: Build both BLE configurations and check main stack space
         working-directory: firmware
         run: |
-          elf=target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
-          size=$(readelf -WS "$elf" | awk '$2 == ".stack" {print $6} $3 == ".stack" {print $7}')
-          test -n "$size"
-          echo "Main stack has $((16#$size)) bytes"
-          test "$((16#$size))" -ge 32768
+          check_stack() {
+            local elf="${CARGO_TARGET_DIR:-target}/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3"
+            local size
+            size=$(readelf -WS "$elf" | awk '$2 == ".stack" {print $6} $3 == ".stack" {print $7}')
+            test -n "$size"
+            echo "Main stack has $((16#$size)) bytes"
+            test "$((16#$size))" -ge 32768
+          }
+          cargo build --locked --release
+          check_stack
+          cargo build --locked --release --features mirvm/mirx-api
+          check_stack
 
       - name: Cross-compile USB-only ESP32-C3 firmware
         working-directory: firmware

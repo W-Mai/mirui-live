@@ -264,9 +264,9 @@ where
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
     // Module mounting and radio interrupts share the main stack. Leave
-    // at least 32 KiB for it in the dual-transport release image.
+    // at least 32 KiB even with the optional MIRX API linked.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 212 * 1024);
+    esp_alloc::heap_allocator!(size: 211 * 1024);
 
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
