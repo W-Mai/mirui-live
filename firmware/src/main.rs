@@ -28,7 +28,7 @@ use mirui_live::device::{LiveHost, LiveLimits};
 #[cfg(feature = "ble")]
 use mirui_live::wire::ByteStream;
 use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME};
-use mirvm::VmRuntime;
+use mirvm::VmLimits;
 
 #[cfg(feature = "ble")]
 mod ble;
@@ -287,10 +287,7 @@ where
         },
     );
 
-    let mut app = App::new(surface);
-    app.with_theme(palette::studio(true));
-    app.with_default_systems();
-    app.with_offscreen_pool_budget(0);
+    let mut builder = App::builder(surface).with_config(AppConfig::mcu_standard());
 
     // Zero-copy static Geist 12px font borrowed straight from Flash.
     let limits = &mirx::reader::PayloadLimits::HOST;
@@ -303,21 +300,16 @@ where
         let fonts = FontManager::new(MaxSize::Bytes(font_cache_bytes), base_font.clone());
         fonts.add_static(FontToken::Heading, base_font.clone());
         fonts.add_static(FontToken::Mono, base_font);
-        app.with_fonts(fonts);
+        builder = builder.with_fonts(fonts);
     }
+    let mut app = builder.build();
+    app.with_theme(palette::studio(true));
+    app.with_default_systems();
 
     mirui::core::time::set_clock(esp_clock_ns);
     app.add_resource(MonoClock::manual(0));
-    live.attach(&mut app);
-
-    if let Some(rt) = app.world.resource_mut::<VmRuntime>() {
-        let mut lim = rt.vm_limits();
-        lim.max_call_depth = 12;
-        lim.value_stack_slots = 8 * 64;
-        lim.string_bytes = 8 * 1024;
-        lim.heap_bytes = 8 * 1024;
-        rt.set_vm_limits(lim);
-    }
+    live.attach(&mut app)
+        .set_vm_limits(VmLimits::mcu_standard());
 
     let root = app.spawn_root().id();
     app.compose(root, splash_view());
