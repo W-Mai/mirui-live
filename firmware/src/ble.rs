@@ -29,61 +29,8 @@ const NUS_SERVICE_UUID_LE: [u8; 16] = [
 const RX_RING_CAP: usize = 2048;
 const TX_RING_CAP: usize = 2048;
 
-struct Ring<const N: usize> {
-    buf: [u8; N],
-    head: usize,
-    tail: usize,
-    len: usize,
-}
-
-impl<const N: usize> Ring<N> {
-    const fn new() -> Self {
-        Self {
-            buf: [0; N],
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.len = 0;
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn push_slice(&mut self, data: &[u8]) -> usize {
-        let mut written = 0;
-        for &b in data {
-            if self.len == N {
-                break;
-            }
-            self.buf[self.tail] = b;
-            self.tail = (self.tail + 1) % N;
-            self.len += 1;
-            written += 1;
-        }
-        written
-    }
-
-    fn pop_slice(&mut self, out: &mut [u8]) -> usize {
-        let mut read = 0;
-        for slot in out.iter_mut() {
-            if self.len == 0 {
-                break;
-            }
-            *slot = self.buf[self.head];
-            self.head = (self.head + 1) % N;
-            self.len -= 1;
-            read += 1;
-        }
-        read
-    }
-}
+mod ring;
+use ring::Ring;
 
 struct BleQueues {
     rx: Ring<RX_RING_CAP>,
@@ -115,10 +62,8 @@ pub fn connection_id() -> u32 {
     BLE_CONNECTION.load(Ordering::Relaxed)
 }
 
-fn push_rx(data: &[u8]) {
-    critical_section::with(|cs| {
-        BLE_QUEUES.borrow_ref_mut(cs).rx.push_slice(data);
-    });
+fn push_rx(data: &[u8]) -> bool {
+    critical_section::with(|cs| BLE_QUEUES.borrow_ref_mut(cs).rx.push_slice(data) == data.len())
 }
 
 fn wake_tx() {
@@ -167,7 +112,11 @@ impl ByteStream for BleNusStream {
             }
             n
         });
-        Ok(written)
+        if written == data.len() {
+            Ok(written)
+        } else {
+            Err(())
+        }
     }
 }
 
@@ -294,8 +243,12 @@ pub async fn ble_task(bt: BT<'static>) {
                         GattConnectionEvent::Disconnected { .. } => break,
                         GattConnectionEvent::Gatt { event } => match event {
                             GattEvent::Write(e) if e.handle() == rx_handle => {
-                                e.with_data(|_off, data| push_rx(data));
-                                if let Ok(reply) = e.accept_unprocessed() {
+                                let reply = if e.with_data(|_off, data| push_rx(data)) {
+                                    e.accept_unprocessed()
+                                } else {
+                                    e.reject(AttErrorCode::INSUFFICIENT_RESOURCES)
+                                };
+                                if let Ok(reply) = reply {
                                     reply.send().await;
                                 }
                             }
