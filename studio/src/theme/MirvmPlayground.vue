@@ -1815,6 +1815,8 @@ function parseJsonSafe(str, fallback) {
   }
 }
 
+watch(files, () => studioLiveLink.invalidateMirx(), { flush: 'sync' });
+
 function scheduleAutoCompile(delayMs = 260) {
   if (!autoReload.value || status.value !== 'ready') return;
   clearTimeout(autoCompileTimer);
@@ -1838,6 +1840,7 @@ function draw() {
 }
 
 function release() {
+  studioLiveLink.invalidateMirx();
   generation++;
   clearTimeout(autoCompileTimer);
   clearTimeout(hotReloadNoticeTimer);
@@ -2008,6 +2011,7 @@ async function boot() {
     }
     if (isWasmDefaultPreset && playground && report.value.ok) {
       espPushMirx(playground.download_mirx(), {
+        checkDevice: wasmModule.MirvmPlayground.check_device_json,
         previewIdx: activePreviewIdx.value,
         dark: previewDark.value,
         themeId: savedThemeId.value || 'studio',
@@ -2022,6 +2026,8 @@ async function boot() {
 
 function compileNow(forceEsp = false) {
   if (!playground) return;
+  clearTimeout(autoCompileTimer);
+  studioLiveLink.invalidateMirx();
   const raw = isMultiFile.value && typeof playground.compile_and_reload_project === 'function'
     ? playground.compile_and_reload_project(JSON.stringify(files.value), bundleTheme.value)
     : playground.compile_and_reload(primarySourceOf(files.value), bundleTheme.value);
@@ -2076,6 +2082,7 @@ function compileNow(forceEsp = false) {
   pollRuntimeTelemetry();
   if (next.ok && playground) {
     espPushMirx(playground.download_mirx(), {
+      checkDevice: wasmModule.MirvmPlayground.check_device_json,
       previewIdx: activePreviewIdx.value,
       dark: previewDark.value,
       themeId: savedThemeId.value || 'studio',
@@ -2357,11 +2364,7 @@ function onCanvasEspPointerUp(ev) {
 function toggleEspSync() {
   espSyncEnabled.value = !espSyncEnabled.value;
   if (espSyncEnabled.value && playground && report.value.ok) {
-    espPushMirx(playground.download_mirx(), {
-      previewIdx: activePreviewIdx.value,
-      dark: previewDark.value,
-      themeId: savedThemeId.value || 'studio',
-    });
+    studioLiveLink.resumeMirx();
     pushEspXrayState(true);
   }
 }
