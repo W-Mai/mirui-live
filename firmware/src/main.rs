@@ -25,14 +25,15 @@ use mirui::surface::framebuf::FramebufSurface;
 use mirui::ui::layout::{AlignItems, JustifyContent};
 use mirui::ui::widgets::Text;
 use mirui_live::device::{LiveHost, LiveLimits};
-#[cfg(feature = "ble")]
-use mirui_live::wire::ByteStream;
+#[cfg(not(feature = "ble"))]
 use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME};
 use mirvm::VmLimits;
 
 #[cfg(feature = "ble")]
 mod ble;
 mod board;
+#[cfg(feature = "ble")]
+mod dual;
 mod palette;
 mod serial;
 
@@ -125,67 +126,6 @@ fn esp_clock_ns() -> u64 {
         .duration_since_epoch()
         .as_micros()
         .saturating_mul(1000)
-}
-
-/// Dual-transport [`ByteStream`] multiplexing USB-Serial-JTAG and BLE NUS.
-///
-/// Automatically routes replies back over whichever link received the latest bytes,
-/// so both Web Serial / Bridge WS and Web Bluetooth (BLE) work out of the box.
-#[cfg(feature = "ble")]
-struct DualStream<'d> {
-    usb: UsbSerialStream<'d>,
-    ble: ble::BleNusStream,
-    active_ble: bool,
-}
-
-#[cfg(feature = "ble")]
-impl<'d> DualStream<'d> {
-    fn new(usb: UsbSerialStream<'d>, ble: ble::BleNusStream) -> Self {
-        Self {
-            usb,
-            ble,
-            active_ble: false,
-        }
-    }
-}
-
-#[cfg(feature = "ble")]
-impl ByteStream for DualStream<'_> {
-    type Error = ();
-
-    fn read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
-        if ble::is_connected() {
-            let n = self.ble.read_nonblocking(buf)?;
-            if n > 0 {
-                self.active_ble = true;
-                return Ok(n);
-            }
-        } else {
-            self.active_ble = false;
-        }
-
-        let n = self.usb.read_nonblocking(buf)?;
-        if n > 0 {
-            self.active_ble = false;
-        }
-        Ok(n)
-    }
-
-    fn write_nonblocking(&mut self, data: &[u8]) -> Result<usize, ()> {
-        if self.active_ble && ble::is_connected() {
-            self.ble.write_nonblocking(data)
-        } else {
-            self.usb.write_nonblocking(data)
-        }
-    }
-
-    fn flush(&mut self) -> Result<(), ()> {
-        if self.active_ble && ble::is_connected() {
-            self.ble.flush()
-        } else {
-            self.usb.flush()
-        }
-    }
 }
 
 #[compose]
@@ -323,10 +263,10 @@ where
 #[cfg(feature = "ble")]
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
-    // Reclaim 64 KB bootloader DRAM + 220 KB main heap = 284 KB total heap,
-    // leaving ~27 KB stack (measured peak stack during hot-reload is ~11.5 KB).
+    // Module mounting and radio interrupts share the main stack. Leave
+    // at least 32 KiB for it in the dual-transport release image.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 220 * 1024);
+    esp_alloc::heap_allocator!(size: 212 * 1024);
 
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
@@ -340,8 +280,7 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO19,
         peripherals.GPIO18,
     );
-    let dual_stream = DualStream::new(usb_stream, ble::BleNusStream::new());
-    let link = CobsLink::<_, DEFAULT_MAX_ENCODED_FRAME>::new(dual_stream);
+    let link = dual::DualLink::new(usb_stream, ble::BleNusStream::new());
 
     let mut limits = LiveLimits::mcu_256k();
     limits.window_size = 6;
@@ -375,6 +314,7 @@ async fn main(spawner: Spawner) {
 
     loop {
         let frame_t0 = esp_clock_ns();
+        live.link_mut().set_ble_connection(ble::connection_id());
         let report = live.tick(&mut app, frame_t0);
         if !report.transfer_active {
             let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;

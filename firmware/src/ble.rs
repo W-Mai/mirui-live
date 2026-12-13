@@ -6,7 +6,7 @@
 
 use core::cell::RefCell;
 use core::future::poll_fn;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Poll, Waker};
 
 use critical_section::Mutex;
@@ -108,11 +108,11 @@ impl BleQueues {
 }
 
 static BLE_QUEUES: Mutex<RefCell<BleQueues>> = Mutex::new(RefCell::new(BleQueues::new()));
-static BLE_CONNECTED: AtomicBool = AtomicBool::new(false);
+static BLE_CONNECTION: AtomicU32 = AtomicU32::new(0);
 
-/// Returns true while a BLE central is connected.
-pub fn is_connected() -> bool {
-    BLE_CONNECTED.load(Ordering::Relaxed)
+/// Zero while disconnected. Each new central starts a separate byte stream.
+pub fn connection_id() -> u32 {
+    BLE_CONNECTION.load(Ordering::Relaxed)
 }
 
 fn push_rx(data: &[u8]) {
@@ -156,8 +156,8 @@ impl ByteStream for BleNusStream {
     }
 
     fn write_nonblocking(&mut self, data: &[u8]) -> Result<usize, ()> {
-        if !is_connected() {
-            return Ok(data.len());
+        if connection_id() == 0 {
+            return Err(());
         }
         let written = critical_section::with(|cs| {
             let mut q = BLE_QUEUES.borrow_ref_mut(cs);
@@ -236,8 +236,9 @@ pub async fn ble_task(bt: BT<'static>) {
     };
 
     let peripheral_loop = async {
+        let mut connection = 0_u32;
         loop {
-            BLE_CONNECTED.store(false, Ordering::Relaxed);
+            BLE_CONNECTION.store(0, Ordering::Relaxed);
             reset_queues();
 
             let adv = Advertisement::ConnectableScannableUndirected {
@@ -263,7 +264,8 @@ pub async fn ble_task(bt: BT<'static>) {
                 Err(_) => continue,
             };
 
-            BLE_CONNECTED.store(true, Ordering::Relaxed);
+            connection = connection.wrapping_add(1).max(1);
+            BLE_CONNECTION.store(connection, Ordering::Relaxed);
             let rx_handle = server.nus.rx.handle;
 
             let conn_param_upgrade = async {
@@ -353,7 +355,7 @@ pub async fn ble_task(bt: BT<'static>) {
             };
 
             let _ = select(gatt_loop, join(tx_loop, conn_param_upgrade)).await;
-            BLE_CONNECTED.store(false, Ordering::Relaxed);
+            BLE_CONNECTION.store(0, Ordering::Relaxed);
             reset_queues();
         }
     };
