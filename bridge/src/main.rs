@@ -261,6 +261,11 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "mirx_bytes": mirx_bytes,
             "xray_on": xray_on,
         }),
+        HostEvent::RenderStatus { error } => json!({
+            "type": "render_status",
+            "session": session,
+            "error": error,
+        }),
         HostEvent::Log { level, msg } => json!({
             "type": "log",
             "level": level,
@@ -840,6 +845,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_errors_and_recovery_share_the_device_session() {
+        let (tx, rx) = mpsc::channel();
+        let clients = Arc::new(Mutex::new(vec![tx]));
+        for error in [Some("device diagnostic".to_string()), None] {
+            let expected = json!({"type":"render_status", "session": 37, "error": error});
+            forward_host_event(&clients, 37, HostEvent::RenderStatus { error });
+            let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(event, expected);
+        }
+    }
 
     #[test]
     fn delayed_device_commands_are_bound_to_the_current_handshake() {

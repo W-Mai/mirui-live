@@ -47,6 +47,11 @@ test('the bridge binds manifest queries, uploads and preview selection to the sa
     assert.deepEqual(ws.sent.at(-1), { type: 'select_preview', session: 2, index: 3 });
     welcome(2);
     assert.equal(events.length, 2);
+    const report = { type: 'render_status', session: 2, error: 'device diagnostic' };
+    ws.emit({ ...report, session: 1 });
+    ws.emit(report);
+    ws.emit({ ...report, error: null });
+    assert.deepEqual(events.slice(2), [report, { ...report, error: null }]);
     const bad = assert.rejects(link.queryCaps(), /incomplete/);
     ws.emit({ ...manifest, request: ws.sent.at(-1).request, error: 'incomplete' });
     await bad;
