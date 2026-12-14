@@ -169,6 +169,28 @@ export class MirvmPlayground {
         }
     }
     /**
+     * Each caller keeps its own revision. Reading the report for one
+     * transfer cannot consume it for another. Unchanged frames allocate nothing.
+     * @param {number} revision
+     * @returns {string | undefined}
+     */
+    drawing_features_since(revision) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            wasm.mirvmplayground_drawing_features_since(retptr, this.__wbg_ptr, revision);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            let v1;
+            if (r0 !== 0) {
+                v1 = getStringFromWasm0(r0, r1);
+                wasm.__wbindgen_export3(r0, r1 * 1, 1);
+            }
+            return v1;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
      * @returns {string}
      */
     frame_stats_json() {
@@ -1381,13 +1403,13 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 10456, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_41044);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 10460, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_41056);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 9141, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_35075);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 9145, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_35086);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0) {
@@ -1420,14 +1442,14 @@ function __wbg_get_imports() {
     };
 }
 
-function __wasm_bindgen_func_elem_35075(arg0, arg1, arg2) {
-    wasm.__wasm_bindgen_func_elem_35075(arg0, arg1, arg2);
+function __wasm_bindgen_func_elem_35086(arg0, arg1, arg2) {
+    wasm.__wasm_bindgen_func_elem_35086(arg0, arg1, arg2);
 }
 
-function __wasm_bindgen_func_elem_41044(arg0, arg1, arg2) {
+function __wasm_bindgen_func_elem_41056(arg0, arg1, arg2) {
     try {
         const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-        wasm.__wasm_bindgen_func_elem_41044(retptr, arg0, arg1, arg2);
+        wasm.__wasm_bindgen_func_elem_41056(retptr, arg0, arg1, arg2);
         var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
         var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
         if (r1) {
