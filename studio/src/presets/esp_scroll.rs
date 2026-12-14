@@ -18,28 +18,18 @@ pub struct Palette;
 #[model(export)]
 pub struct Lab {
     #[observe]
-    pub y: i32,
-    #[observe]
     pub ink: Color,
 }
 
 #[model]
 impl Lab {
     pub fn new() -> Self {
-        Self { y: 0, ink: MINT }
-    }
-
-    pub fn moved(&mut self, offset: Fixed) {
-        let y = offset.to_int();
-        if y / 16 != self.y / 16 {
-            info!(target: "scroll", "y = {} px", y);
-        }
-        self.y = y;
+        Self { ink: MINT }
     }
 
     pub fn pick(&mut self, name: &'static str, swatch: Color) {
         self.ink = swatch;
-        info!(target: "palette", "selected {} at {} px", name, self.y);
+        info!(target: "palette", "selected {}", name);
     }
 }
 
@@ -55,6 +45,9 @@ fn swatch(state: model!(Lab), name: &'static str, color: Color) -> Entity {
 
 #[compose(export)]
 pub fn palette(state: model!(Lab)) -> Entity {
+    // The color survives a reload. The offset belongs to this viewport.
+    let y = Signal::new(0);
+    let label = y.clone();
     ui! {
         Column (width: Dimension::FULL, height: Dimension::FULL,
                 padding: 7, gap: 5, bg_color: Color::rgb(15, 21, 31)) {
@@ -65,7 +58,7 @@ pub fn palette(state: model!(Lab)) -> Entity {
                       text_color: ${ state.ink() })
                 Text ("{} px", id: "position", font_size: 10,
                       text_color: Color::rgb(223, 232, 247),
-                      capacity: 10, ${ state.y() })
+                      capacity: 10, ${ label.get() })
             }
             Column (id: "palette", width: 114, height: 94, gap: 5)
                 [Palette] {
@@ -75,7 +68,13 @@ pub fn palette(state: model!(Lab)) -> Entity {
                 swatch(state, "Peach", PEACH)
                 swatch(state, "Honey", HONEY)
                 swatch(state, "Rose", ROSE)
-            } on ScrollChanged(|ev| { state.moved(ev.new.y); })
+            } on ScrollChanged(|ev| {
+                let next = ev.new.y.to_int();
+                if next / 16 != y.get() / 16 {
+                    info!(target: "scroll", "y = {} px", next);
+                }
+                y.set(next);
+            })
         }
     }
 }
