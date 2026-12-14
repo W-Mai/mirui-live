@@ -17,6 +17,7 @@ use esp_hal::{
     },
     time::{Instant, Rate},
 };
+use mirui::app::StepOutcome;
 use mirui::core::cache::MaxSize;
 use mirui::prelude::*;
 use mirui::render::font::{Font, FontManager, FontToken};
@@ -316,7 +317,7 @@ async fn main(spawner: Spawner) {
         let frame_t0 = esp_clock_ns();
         live.link_mut().set_ble_connection(ble::connection_id());
         let report = live.tick(&mut app, frame_t0);
-        if !report.transfer_active {
+        if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;
             if elapsed_us > 0 {
                 live.record_frame_us(elapsed_us);
@@ -368,7 +369,7 @@ fn main() -> ! {
     loop {
         let frame_t0 = esp_clock_ns();
         let report = live.tick(&mut app, frame_t0);
-        if !report.transfer_active {
+        if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;
             if elapsed_us > 0 {
                 live.record_frame_us(elapsed_us);
