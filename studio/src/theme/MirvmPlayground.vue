@@ -26,6 +26,8 @@ import ESP_POCKET_HUD from '../presets/esp_pocket_hud.rs?raw';
 import ESP_RADAR from '../presets/esp_radar.rs?raw';
 import ESP_WAVE from '../presets/esp_wave.rs?raw';
 import ESP_DIAL from '../presets/esp_dial.rs?raw';
+import ESP_SCROLL from '../presets/esp_scroll.rs?raw';
+import ESP_LOGS from '../presets/esp_logs.rs?raw';
 import TELEMETRY_HUD from '../presets/telemetry_hud.rs?raw';
 import TRACK_HUD from '../presets/track_hud.rs?raw';
 import MOTION_LAB from '../presets/motion_lab.rs?raw';
@@ -120,6 +122,8 @@ const sourceByName = Object.fromEntries(
     ESP_RADAR,
     ESP_WAVE,
     ESP_DIAL,
+    ESP_SCROLL,
+    ESP_LOGS,
     TELEMETRY_HUD,
     TRACK_HUD,
     MOTION_LAB,
@@ -305,6 +309,34 @@ const PRESETS = [
     challengeEn: 'Switch between Dark & Light preview variants on ESP32.',
     challengeZh: '切换 Dark / Light 两个预览变体查看 ESP32 实时换肤。',
     code: sourceByName.ESP_DIAL,
+  },
+  {
+    id: 'esp_scroll',
+    category: 'esp32-live',
+    theme: 'minimal',
+    en: 'Scroll Lab',
+    zh: '滚动实验室',
+    descEn: 'Drag a palette on a regular Column and tap a swatch to tint the title.',
+    descZh: '在普通 Column 上拖动色板，点选颜色改变标题色。',
+    tipEn: 'Watch the offset while dragging. The device log shows the selected color and position.',
+    tipZh: '拖动时看右上角的偏移量，点色块后在设备日志里查看色名和位置。',
+    challengeEn: 'Replace [Palette] with [ScrollConfig::default()] and try the same gestures.',
+    challengeZh: '把 [Palette] 换成 [ScrollConfig::default()]，再试试拖动和点选。',
+    code: sourceByName.ESP_SCROLL,
+  },
+  {
+    id: 'esp_logs',
+    category: 'esp32-live',
+    theme: 'minimal',
+    en: 'Log Lab',
+    zh: '日志实验室',
+    descEn: 'Follow the counter on the board and compare info and warning messages.',
+    descZh: '操作板上的计数器，对照普通日志和警告。',
+    tipEn: 'Open the device log. Tap +1 for an info message or +5 for a warning.',
+    tipZh: '展开设备日志，点 +1 查看普通日志，点 +5 查看警告。',
+    challengeEn: 'Tap Burst to send nine samples. Check the log for dropped records, then tap Reset.',
+    challengeZh: '点 Burst 连发 9 条样本，看看日志有没有丢弃提示，再点 Reset 归零。',
+    code: sourceByName.ESP_LOGS,
   },
   {
     id: 'telemetry',
