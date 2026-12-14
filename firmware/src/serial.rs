@@ -3,10 +3,8 @@ use esp_hal::time::Duration;
 use esp_hal::usb::usb_serial_jtag::{Config, TxConfig, UsbSerialJtag};
 use mirui_live::wire::ByteStream;
 
-/// Non-blocking [`ByteStream`] adapter over the ESP32-C3 built-in USB-Serial-JTAG CDC.
-///
-/// Swap this 35-line adapter for UART, BLE NUS, TCP, or SPI without touching any
-/// protocol or UI code.
+/// Buffered reads and bounded writes over the built-in USB-Serial-JTAG CDC.
+/// Report timeouts to the framing layer so it can discard partial packets.
 pub struct UsbSerialStream<'d> {
     usj: UsbSerialJtag<'d, Blocking>,
 }
@@ -28,18 +26,14 @@ impl ByteStream for UsbSerialStream<'_> {
     type Error = ();
 
     fn read_nonblocking(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
-        Ok(self.usj.read_buffered(buf).unwrap_or(0))
+        self.usj.read_buffered(buf).map_err(|_| ())
     }
 
     fn write_nonblocking(&mut self, data: &[u8]) -> Result<usize, ()> {
-        match self.usj.write(data) {
-            Ok(n) => Ok(n),
-            Err(_) => Ok(0),
-        }
+        self.usj.write(data).map_err(|_| ())
     }
 
     fn flush(&mut self) -> Result<(), ()> {
-        let _ = self.usj.flush();
-        Ok(())
+        self.usj.flush().map_err(|_| ())
     }
 }
