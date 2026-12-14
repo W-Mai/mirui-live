@@ -52,12 +52,18 @@ test('the bridge binds manifest queries, uploads and preview selection to the sa
     ws.emit(report);
     ws.emit({ ...report, error: null });
     assert.deepEqual(events.slice(2), [report, { ...report, error: null }]);
+    const record = { type: 'log', level: 2, msg: '[sensor] 温度过高', session: 2 };
+    ws.emit({ ...record, session: 1 });
+    ws.emit(record);
+    assert.deepEqual(events.filter(e => e.type === 'log'), [record]);
     const bad = assert.rejects(link.queryCaps(), /incomplete/);
     ws.emit({ ...manifest, request: ws.sent.at(-1).request, error: 'incomplete' });
     await bad;
     const closed = assert.rejects(link.queryCaps(), /changed/);
     ws.emit({ type: 'serial_status', connected: false });
     await closed;
+    ws.emit(record);
+    assert.deepEqual(events.filter(e => e.type === 'log'), [record]);
     await assert.rejects(link.queryCaps(), /unavailable/);
   } finally {
     await link.disconnect();

@@ -80,7 +80,7 @@ export const bridgeTransport = {
         } catch {
           return;
         }
-        if (msg?.type === 'render_status' && (!session || msg.session !== session)) return;
+        if ((msg?.type === 'render_status' || msg?.type === 'log') && (!session || msg.session !== session)) return;
         if (msg?.type === 'caps_manifest') return acceptPage(msg);
         if (msg?.type === 'serial_status' && !msg.connected) reset();
         if (msg?.type === 'welcome') {

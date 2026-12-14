@@ -203,6 +203,12 @@ Studio 会在发送前核对最终包长和设备实际装入的原生调用。�
 
 Bridge 在 `welcome` 中提供数值型 `session`。`query_caps` 携带当前会话和 `request` 编号，`caps_manifest` 原样返回两个编号，另附 `manifest_b64` 或 `error`。保留原始字节可避免 64 位指纹精度丢失。`upload_mirx` 与 `select_preview` 也要携带当前会话编号。
 
+### 查看设备日志
+
+在编辑器下方展开 **设备日志**。设备完成握手后，固件和动态模块的 `mirui::info!`、`mirui::warn!` 等日志会标出级别与目标。可筛选、清空或上翻查看，点击「最新」回到末尾。Studio 按当前会话保留最近 200 条，断开时清空。Bridge 的 `log` 消息包含 `session`、`level` 和 `msg`。
+
+应用可以单独使用 `app.with_log(sink)`。调用 `live.attach(&mut app)` 会额外监听进程日志，保留已有 Sink 与级别设置。使用可信客户端，日志中请勿记录凭据。每个主机暂存 4 条，优先传输模块。链路拥塞时可能丢弃记录，恢复后会报告数量。
+
 ---
 
 ## 仓库目录结构

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useData, withBase } from 'vitepress';
 import { toggleStudioAppearance } from '../vitepress-shim';
 import { mountPreviewFrame } from '../first-app/preview-frame.js';
+import MirvmDeviceLog from '@mirui-theme/MirvmDeviceLog.vue';
 import MirvmLiveLinkControl from '@mirui-theme/MirvmLiveLinkControl.vue';
 import { deviceDiagnostics } from '@mirui-theme/live/diagnostics.js';
 import {
@@ -3883,6 +3884,13 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </Transition>
+
+          <MirvmDeviceLog
+            v-if="isStudio && studioLiveLink.connected.value"
+            :zh="zh"
+            :records="studioLiveLink.logs.value"
+            @clear="studioLiveLink.clearLogs()"
+          />
 
           <!-- Diagnostics & MCU Budget Bar -->
           <div class="mv-status-bar" :class="{ err: !report.ok || editorDiagnostics.length > 0 }">

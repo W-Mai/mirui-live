@@ -204,6 +204,12 @@ Studio checks the final package length and installed native calls before each tr
 
 The bridge includes a numeric `session` in `welcome`. A `query_caps` command sends that number and a `request` ID. The `caps_manifest` reply echoes both with either `manifest_b64` or `error`. Keep the bytes intact to preserve 64-bit fingerprints. Include the current session in `upload_mirx` and `select_preview` commands.
 
+### View device logs
+
+Open **Device logs** below the editor. After the handshake, entries from firmware and dynamic modules using `mirui::info!`, `mirui::warn!`, and the other log macros show their level and target. Filter, clear, or scroll back to review messages. Choose **Latest** to follow new arrivals. Studio keeps the last 200 records for the current session and clears them on disconnect. The bridge's `log` messages contain `session`, `level`, and `msg`.
+
+Applications can use `app.with_log(sink)` independently. Calling `live.attach(&mut app)` adds a process-wide listener and preserves existing sinks and log levels. Use trusted clients and keep credentials out of logs. Each host queues four records and prioritizes module transfers. Congestion can drop entries. The device reports losses when traffic subsides.
+
 ---
 
 ## Repository Structure

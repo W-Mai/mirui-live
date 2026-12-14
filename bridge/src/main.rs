@@ -268,6 +268,7 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
         }),
         HostEvent::Log { level, msg } => json!({
             "type": "log",
+            "session": session,
             "level": level,
             "msg": msg,
         }),
@@ -845,6 +846,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_logs_keep_the_session_and_mirui_level() {
+        let (tx, rx) = mpsc::channel();
+        let clients = Arc::new(Mutex::new(vec![tx]));
+        let msg = "[sensor] 温度过高".to_string();
+        let expected = json!({"type":"log", "session": 37, "level": 2, "msg": msg});
+        forward_host_event(&clients, 37, HostEvent::Log { level: 2, msg });
+        let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(event, expected);
+    }
 
     #[test]
     fn render_errors_and_recovery_share_the_device_session() {
