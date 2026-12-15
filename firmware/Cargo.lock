@@ -2318,9 +2318,9 @@ dependencies = [
 
 [[package]]
 name = "xrune"
-version = "1.10.1"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c355b622f82128981c4abcac90314a31fce69264b1b638f66089c0d8bdffb26"
+checksum = "e489eb83c6877d60d518b26b2ff6ce703d106178bbef123e3701729cae73ef11"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2331,9 +2331,9 @@ dependencies = [
 
 [[package]]
 name = "xrune-incant"
-version = "1.10.1"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2ff37aae417592f1251b99e9f2f120e28f25e634b504a5d08afd947f3a893f1"
+checksum = "edb3aafa277142835035daff8c58b97437a26d6fb8d4c694ab9a57fa2370a538"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2343,9 +2343,9 @@ dependencies = [
 
 [[package]]
 name = "xrune-nexus"
-version = "1.10.1"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3657866c7e4d4765c0724b18d5eaefe1cc8ffdb1042b3a16c6c4900c7df44095"
+checksum = "22bce2f38a73c04a36ed4a659bb7061bf237d845b3bdfe50aa9d8d765b12fc57"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2355,9 +2355,9 @@ dependencies = [
 
 [[package]]
 name = "xrune-sigil"
-version = "1.10.1"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af01a10f5ea01a93ef4d9688d09153defa7555ec6914c7fa0172c4d5b68b4a9d"
+checksum = "42728879a91762e60703f75d118bb6a3501e28237e3976795c3dd1ceb2b97178"
 dependencies = [
  "proc-macro2",
  "quote",
