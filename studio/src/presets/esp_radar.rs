@@ -15,7 +15,11 @@ pub struct RadarState {
 #[model]
 impl RadarState {
     pub fn new() -> Self {
-        Self { angle: 0, speed: 5, running: true }
+        Self {
+            angle: 0,
+            speed: 5,
+            running: true,
+        }
     }
 
     pub fn tick(&mut self) {
@@ -98,11 +102,30 @@ pub fn radar_view(state: model!(RadarState)) -> Entity {
             gap: 5,
             bg_color: ColorToken::Surface
         ) {
-            Row (id: "radar_top", width: Dimension::FULL, justify: JustifyContent::SpaceBetween, align: AlignItems::Center) {
-                Text ("RADAR", id: "radar_title", font_size: 10, text_color: ColorToken::OnSurface)
-                Text ("{:03}d", id: "radar_deg", font_size: 10, capacity: 8, text_color: ColorToken::Primary, ${ state.angle() })
+            Row (
+                id: "radar_top",
+                width: Dimension::FULL,
+                justify: JustifyContent::SpaceBetween,
+                align: AlignItems::Center
+            ) {
+                Text (
+                    "RADAR",
+                    id: "radar_title",
+                    font_size: 10,
+                    text_color: ColorToken::OnSurface
+                )
+                Text (
+                    "{:03}d",
+                    id: "radar_deg",
+                    font_size: 10,
+                    capacity: 8,
+                    text_color: ColorToken::Primary,
+                    ${ state.angle() }
+                )
             }
-            Canvas (id: "radar_canvas", width: Dimension::FULL, grow: 1) [RadarScope]
+            Canvas (id: "radar_canvas", width: Dimension::FULL, grow: 1) [
+                RadarScope,
+            ]
             Row (id: "radar_bar", width: Dimension::FULL, gap: 4) {
                 Button (id: "btn_run", grow: 1, height: 22, "Run") on Tap { state.toggle(); }
                 Button (id: "btn_spd", grow: 1, height: 22, "Spd") on Tap { state.boost(); }
@@ -114,5 +137,7 @@ pub fn radar_view(state: model!(RadarState)) -> Entity {
 #[preview(name = "Radar · Dark", size = (156, 156), theme = "dark")]
 #[preview(name = "Radar · Light", size = (156, 156), theme = "light")]
 pub fn radar_preview(state: model!(RadarState)) -> Entity {
-    ui! { radar_view(state) }
+    ui! {
+        radar_view (state)
+    }
 }

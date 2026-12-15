@@ -12,7 +12,10 @@ pub struct HudState {
 #[model]
 impl HudState {
     pub fn new() -> Self {
-        Self { rpm: 4800, sport: true }
+        Self {
+            rpm: 4800,
+            sport: true,
+        }
     }
 
     pub fn rev_up(&mut self) {
@@ -46,7 +49,12 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                 justify: JustifyContent::SpaceBetween,
                 align: AlignItems::Center
             ) {
-                Text ("MIRUI HUD", id: "title", font_size: 10, text_color: ColorToken::OnSurfaceVariant)
+                Text (
+                    "MIRUI HUD",
+                    id: "title",
+                    font_size: 10,
+                    text_color: ColorToken::OnSurfaceVariant
+                )
                 View (
                     id: "mode_badge",
                     padding: Padding::hv(5, 2),
@@ -63,7 +71,6 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                     )
                 }
             }
-
             Column (id: "readout_box", gap: 3) {
                 Row (align: AlignItems::Center, gap: 4) {
                     Text (
@@ -74,7 +81,12 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                         text_color: ${ if state.rpm() >= 6400 { ColorToken::Error } else { ColorToken::OnSurface } },
                         ${ state.rpm() }
                     )
-                    Text ("RPM", id: "rpm_unit", font_size: 9, text_color: ColorToken::OnSurfaceVariant)
+                    Text (
+                        "RPM",
+                        id: "rpm_unit",
+                        font_size: 9,
+                        text_color: ColorToken::OnSurfaceVariant
+                    )
                 }
                 Row (id: "rpm_bar", width: Dimension::FULL, height: 10, gap: 2) {
                     View (
@@ -114,7 +126,6 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                     )
                 }
             }
-
             Row (id: "controls", width: Dimension::FULL, gap: 4) {
                 Button (id: "btn_dec", grow: 1, height: 24, "-") on Tap { state.rev_down(); }
                 Button (id: "btn_inc", grow: 1, height: 24, "+") on Tap { state.rev_up(); }
@@ -127,5 +138,7 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
 #[preview(name = "Dark · 128×128", size = (156, 156), theme = "dark")]
 #[preview(name = "Light · 128×128", size = (156, 156), theme = "light")]
 pub fn hud_preview(state: model!(HudState)) -> Entity {
-    ui! { hud_card(state) }
+    ui! {
+        hud_card (state)
+    }
 }

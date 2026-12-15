@@ -15,7 +15,11 @@ pub struct WaveState {
 #[model]
 impl WaveState {
     pub fn new() -> Self {
-        Self { phase: 0, dots: 9, running: true }
+        Self {
+            phase: 0,
+            dots: 9,
+            running: true,
+        }
     }
 
     pub fn step(&mut self) {
@@ -102,11 +106,25 @@ pub fn scope_panel(state: model!(WaveState)) -> Entity {
             gap: 5,
             bg_color: ColorToken::Surface
         ) {
-            Row (id: "scope_hdr", width: Dimension::FULL, justify: JustifyContent::SpaceBetween, align: AlignItems::Center) {
+            Row (
+                id: "scope_hdr",
+                width: Dimension::FULL,
+                justify: JustifyContent::SpaceBetween,
+                align: AlignItems::Center
+            ) {
                 Text ("WAVE", id: "scope_lbl", font_size: 10, text_color: ColorToken::OnSurface)
-                Text ("N={}", id: "scope_n", font_size: 10, capacity: 8, text_color: ColorToken::Success, ${ state.dots() })
+                Text (
+                    "N={}",
+                    id: "scope_n",
+                    font_size: 10,
+                    capacity: 8,
+                    text_color: ColorToken::Success,
+                    ${ state.dots() }
+                )
             }
-            Canvas (id: "scope_canvas", width: Dimension::FULL, grow: 1) [WavePlot]
+            Canvas (id: "scope_canvas", width: Dimension::FULL, grow: 1) [
+                WavePlot,
+            ]
             Row (id: "scope_btns", width: Dimension::FULL, gap: 4) {
                 Button (id: "btn_play", grow: 1, height: 22, "Play") on Tap { state.toggle(); }
                 Button (id: "btn_dots", grow: 1, height: 22, "Dots") on Tap { state.more(); }
@@ -117,5 +135,7 @@ pub fn scope_panel(state: model!(WaveState)) -> Entity {
 
 #[preview(name = "Scope · Dark", size = (156, 156), theme = "dark")]
 pub fn scope_preview(state: model!(WaveState)) -> Entity {
-    ui! { scope_panel(state) }
+    ui! {
+        scope_panel (state)
+    }
 }

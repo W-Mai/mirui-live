@@ -12,7 +12,10 @@ pub struct DialState {
 #[model]
 impl DialState {
     pub fn new() -> Self {
-        Self { temp: 22, eco: false }
+        Self {
+            temp: 22,
+            eco: false,
+        }
     }
 
     pub fn warmer(&mut self) {
@@ -41,8 +44,18 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
             justify: JustifyContent::SpaceBetween,
             bg_color: ColorToken::Surface
         ) {
-            Row (id: "dial_top", width: Dimension::FULL, justify: JustifyContent::SpaceBetween, align: AlignItems::Center) {
-                Text ("CLIMATE", id: "dial_title", font_size: 9, text_color: ColorToken::OnSurfaceVariant)
+            Row (
+                id: "dial_top",
+                width: Dimension::FULL,
+                justify: JustifyContent::SpaceBetween,
+                align: AlignItems::Center
+            ) {
+                Text (
+                    "CLIMATE",
+                    id: "dial_title",
+                    font_size: 9,
+                    text_color: ColorToken::OnSurfaceVariant
+                )
                 View (
                     id: "eco_pill",
                     padding: Padding::hv(5, 2),
@@ -60,7 +73,6 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
                     )
                 }
             }
-
             Column (
                 id: "temp_stage",
                 width: Dimension::FULL,
@@ -77,9 +89,13 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
                     text_color: ColorToken::OnSurface,
                     smooth_t.get()
                 )
-                Text ("Target", id: "temp_sub", font_size: 9, text_color: ColorToken::OnSurfaceVariant)
+                Text (
+                    "Target",
+                    id: "temp_sub",
+                    font_size: 9,
+                    text_color: ColorToken::OnSurfaceVariant
+                )
             }
-
             Row (id: "dial_btns", width: Dimension::FULL, gap: 4) {
                 Button (id: "btn_cold", grow: 1, height: 24, "-") on Tap { state.cooler(); }
                 Button (id: "btn_hot", grow: 1, height: 24, "+") on Tap { state.warmer(); }
@@ -92,5 +108,7 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
 #[preview(name = "Dial · Dark", size = (156, 156), theme = "dark")]
 #[preview(name = "Dial · Light", size = (156, 156), theme = "light")]
 pub fn dial_preview(state: model!(DialState)) -> Entity {
-    ui! { dial_card(state) }
+    ui! {
+        dial_card (state)
+    }
 }
