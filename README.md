@@ -121,7 +121,11 @@ Selecting the calls used by the four ESP examples saves **1,155,824 B** on the d
 | Radar Pulse | 5,192 B | 9 |
 | Wave Scope | 5,012 B | 9 |
 
-The dual transport and USB-only builds have 275 KiB and 252 KiB of heap respectively. The framebuffer uses 32 KiB. The font cache limits are 16 KiB and 24 KiB respectively. `VmLimits::mcu_standard()` allows 512 value stack slots and separate 8 KiB budgets for strings and vectors per module. Measure peak usage during a reload when the old module, receive buffer and new module can coexist.
+The dual transport and USB-only builds have 275 KiB and 252 KiB of heap respectively. The framebuffer uses 32 KiB. The font cache limits are 16 KiB and 24 KiB respectively. `VmLimits::mcu_standard()` allows 512 value stack slots and separate 8 KiB budgets for strings and vectors per module. The MCU loads modules with more than 2,048 instructions directly from the verified buffer.
+
+The device advertises a **48 KiB** limit per MIRX application. A fresh allocation also needs 24 KiB of free heap beyond the payload. The receiver can reuse one retired buffer on subsequent edits. Large applications still need enough memory for their UI and a contiguous allocation during reload.
+
+In Studio, open **Pace** and select **Pace Mini** for the 128 × 128 display. The large and small previews share one timer and training goal. Try Resume, change the goal under Tune, and switch between the two displays.
 
 At the first handshake after a cold boot, the four-example build reported 177,316 B of free heap over BLE on the dual transport image and 190,340 B on the USB-only image. These readings precede the first upload and cannot predict peak usage during reload.
 
