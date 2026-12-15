@@ -26,6 +26,7 @@ import ESP_POCKET_HUD from '../presets/esp_pocket_hud.rs?raw';
 import ESP_RADAR from '../presets/esp_radar.rs?raw';
 import ESP_WAVE from '../presets/esp_wave.rs?raw';
 import ESP_DIAL from '../presets/esp_dial.rs?raw';
+import ESP_RANGE from '../presets/esp_range.rs?raw';
 import ESP_SCROLL from '../presets/esp_scroll.rs?raw';
 import ESP_LOGS from '../presets/esp_logs.rs?raw';
 import TELEMETRY_HUD from '../presets/telemetry_hud.rs?raw';
@@ -122,6 +123,7 @@ const sourceByName = Object.fromEntries(
     ESP_RADAR,
     ESP_WAVE,
     ESP_DIAL,
+    ESP_RANGE,
     ESP_SCROLL,
     ESP_LOGS,
     TELEMETRY_HUD,
@@ -309,6 +311,20 @@ const PRESETS = [
     challengeEn: 'Switch between Dark & Light preview variants on ESP32.',
     challengeZh: '切换 Dark / Light 两个预览变体查看 ESP32 实时换肤。',
     code: sourceByName.ESP_DIAL,
+  },
+  {
+    id: 'esp_range',
+    category: 'esp32-live',
+    theme: 'minimal',
+    en: 'Range Lab',
+    zh: '范围实验室',
+    descEn: 'Change the slider range and tab count together. Tap either control to take over.',
+    descZh: '一起切换滑块区间和页签数量。点击滑块或页签即可接管当前值。',
+    tipEn: 'Tap Swap to change ranges. Tap Limit twice to narrow and restore the range.',
+    tipZh: '点 Swap 切换区间，连点两次 Limit 收窄再放宽，观察滑块和金色指示条。',
+    challengeEn: 'Tap Limit, select the first tab, then tap Limit again. The first tab stays selected.',
+    challengeZh: '点 Limit，点选金色指示条所在区域最左侧的页签，再点 Limit。选中项会留在第一页。',
+    code: sourceByName.ESP_RANGE,
   },
   {
     id: 'esp_scroll',
