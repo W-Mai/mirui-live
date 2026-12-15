@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useData, withBase } from 'vitepress';
 import { toggleStudioAppearance } from '../vitepress-shim';
 import { mountPreviewFrame } from '../first-app/preview-frame.js';
+import MirvmFormatButton from '@mirui-theme/MirvmFormatButton.vue';
 import MirvmDeviceLog from '@mirui-theme/MirvmDeviceLog.vue';
 import MirvmLiveLinkControl from '@mirui-theme/MirvmLiveLinkControl.vue';
 import { deviceDiagnostics } from '@mirui-theme/live/diagnostics.js';
@@ -598,6 +599,8 @@ const panes = ref(null);
 const previewFrame = ref(null);
 const canvas = ref(null);
 const cmHost = ref(null);
+const formatButton = ref(null);
+const formatSource = ref(null);
 const matrixCanvases = ref([]);
 const presetMenuBtn = ref(null);
 const presetSearchInput = ref(null);
@@ -2021,6 +2024,7 @@ async function boot() {
     const mod = await loadMirvmModule();
     wasmModule = mod;
     if (generation !== current || !canvas.value) return;
+    formatSource.value = mod.MirvmPlayground.format_ui_macros;
     if (typeof mod.MirvmPlayground.api_catalog_json === 'function') {
       apiCatalog.value = parseJsonSafe(mod.MirvmPlayground.api_catalog_json(), null);
     }
@@ -3183,7 +3187,8 @@ onMounted(() => {
         scheduleStudioPersist();
         scheduleAutoCompile(260);
       },
-              onCompile: () => compileNow(true),
+      onCompile: () => compileNow(true),
+      onFormat: () => formatButton.value?.run() ?? false,
       onScrub: () => {
         scheduleStudioPersist();
         scheduleAutoCompile(75);
@@ -4007,6 +4012,13 @@ onBeforeUnmount(() => {
                 {{ zh ? 'Tab 补全 · Alt+拖调值' : 'Tab snippets · Alt+Drag' }}
               </span>
             </template>
+            <MirvmFormatButton
+              v-if="activeTab === 'code' && activeFile.endsWith('.rs') && formatSource"
+              :key="activeFile"
+              ref="formatButton"
+              :zh="zh"
+              :format="() => cmEditor.format(formatSource)"
+            />
           </div>
         </div>
 
@@ -5591,7 +5603,7 @@ html.mv-lock-scroll {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.mv-editor-hint { margin-left: auto; color: var(--site-faint); white-space: nowrap; }
+.mv-editor-hint { margin-left: auto; color: var(--site-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mv-dot { flex: 0 0 auto; width: 7px; height: 7px; border-radius: 50%; }
 .mv-dot.ok { background: #2f9e44; }
 .mv-dot.ok.pulse { box-shadow: 0 0 0 3px rgba(47, 158, 68, 0.28); }
