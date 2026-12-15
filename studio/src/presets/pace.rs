@@ -1,8 +1,13 @@
+use mirui::anim::ease;
+use mirui::ecs::DeltaTimeMs;
 use mirui::info;
 use mirui::input::event::scroll::ScrollConfig;
 use mirui::prelude::*;
+use mirui::types::Transform;
 use mirui::ui::ComputedRect;
+use mirui::ui::widgets::page_view::{CreatePage, PageView};
 use mirui::ui::widgets::{Canvas, Icon, Slider, Switch, Text};
+use mirui::ui::widgets::{PageDirection, PageTransition, TransformOrigin, WidgetTransform};
 
 const NIGHT: Color = Color::rgb(12, 16, 22);
 const CARD: Color = Color::rgb(27, 33, 43);
@@ -33,6 +38,8 @@ pub struct Pace {
     pub easy: bool,
     #[observe]
     pub meters: i32,
+    #[observe]
+    pub back: bool,
 }
 
 #[model]
@@ -46,16 +53,18 @@ impl Pace {
             goal: 25,
             easy: false,
             meters: elapsed * 3,
+            back: false,
         }
     }
 
     pub fn show(&mut self, page: i32) {
+        self.back = page == RUN || (page == LOG && self.page >= DETAIL);
         self.page = page;
         info!(target: "pace", "page {}", page);
     }
 
     pub fn inspect(&mut self, row: i32) {
-        self.page = DETAIL + row;
+        self.show(DETAIL + row);
     }
 
     pub fn toggle(&mut self) {
@@ -91,7 +100,7 @@ impl Pace {
 
     pub fn use_goal(&mut self) {
         self.set_goal(minutes(self.page - DETAIL));
-        self.page = RUN;
+        self.show(RUN);
     }
 }
 
@@ -108,9 +117,27 @@ fn pulse(offset: i32, easy: bool) -> i32 {
 }
 
 #[component]
-struct Instrument {
-    page: i32,
-    stamp: i32,
+struct Dial {
+    elapsed: i32,
+    ticks: i32,
+    head: i32,
+    easy: bool,
+}
+
+#[component]
+struct Rhythm {
+    phase: i32,
+    painted: i32,
+}
+
+#[component]
+struct Heart;
+
+#[component]
+struct Profile {
+    index: i32,
+    elapsed: i32,
+    width: Fixed,
 }
 
 #[timer(every = 1000, export)]
@@ -119,68 +146,126 @@ fn second(p: model!(Pace)) {
 }
 
 #[system(order = Animation, export)]
-fn paint_instrument(p: model!(Pace), rows: query!(mut Canvas, ComputedRect, mut Instrument)) {
-    let seconds = p.seconds();
-    let goal = p.goal();
-    let selected = p.page() - DETAIL;
-    for (c, rect, instrument) in rows {
-        if instrument.page != p.page().min(DETAIL) || rect.0.w == Fixed::ZERO {
+fn sweep(p: model!(Pace), dt: res!(DeltaTimeMs), rows: query!(mut Canvas, ComputedRect, mut Dial)) {
+    for (c, rect, dial) in rows {
+        if p.page() != RUN || rect.0.w == Fixed::ZERO {
             continue;
         }
-        // At most one paint per change of session, goal or clock second.
-        let stamp = if instrument.page == DETAIL {
-            selected * 1000 + rect.0.w.to_int()
-        } else {
-            seconds * 128 + goal * 2 + if p.easy() { 1 } else { 0 }
-        };
-        if instrument.stamp == stamp {
+        dial.elapsed = (dial.elapsed + dt.0 as i32).min(580);
+        let left = Fixed::from_ratio(580 - dial.elapsed, 580);
+        let done = (p.seconds() * 36 / (p.goal() * 60)).min(36);
+        // The finish marker always shows actual progress, even in a still preview.
+        let head = ((Fixed::ONE - left * left) * done).to_int();
+        if dial.ticks == done && dial.head == head && dial.easy == p.easy() {
             continue;
         }
-        instrument.stamp = stamp;
+        dial.ticks = done;
+        dial.head = head;
+        dial.easy = p.easy();
         let cx = rect.0.w / 2;
         let cy = rect.0.h / 2;
         c.clear();
-        if p.page() == RUN {
-            let done = (seconds * 36 / (goal * 60)).min(36);
-            let accent = if p.easy() { SKY } else { CITRON };
-            for i in 0..36 {
-                let angle: Fixed = (130 + i * 8).into();
-                let x = Fixed::cos_deg(angle);
-                let y = Fixed::sin_deg(angle);
-                let r = if i % 3 == 0 { 91 } else { 96 };
-                let ink = if i < done { accent } else { TRACK };
-                c.line(cx + x * r, cy + y * r, cx + x * 104, cy + y * 104, 4, ink);
-            }
-            let angle: Fixed = (130 + done * 8).into();
-            c.fill_circle(
-                cx + Fixed::cos_deg(angle) * 100,
-                cy + Fixed::sin_deg(angle) * 100,
-                5,
+        let accent = if p.easy() { SKY } else { CITRON };
+        for i in 0..36 {
+            let angle: Fixed = (130 + i * 8).into();
+            let x = Fixed::cos_deg(angle);
+            let y = Fixed::sin_deg(angle);
+            let r = if i % 3 == 0 { 91 } else { 96 };
+            let ink = if i < done { accent } else { TRACK };
+            c.line(cx + x * r, cy + y * r, cx + x * 104, cy + y * 104, 4, ink);
+        }
+        if head > 0 && head < done {
+            let angle: Fixed = (130 + head * 8).into();
+            let x = Fixed::cos_deg(angle);
+            let y = Fixed::sin_deg(angle);
+            c.line(
+                cx + x * 85,
+                cy + y * 85,
+                cx + x * 104,
+                cy + y * 104,
+                4,
                 WHITE,
             );
-            for i in 0..17 {
-                let x = cx + Fixed::from_int(i * 5 - 40);
-                let phase: Fixed = ((seconds * 13 + i * 21) % 360).into();
-                let h = Fixed::sin_deg(phase) * 4 + Fixed::from_int(7);
-                c.line(
-                    x,
-                    cy + Fixed::from_int(40) - h,
-                    x,
-                    cy + Fixed::from_int(40) + h,
-                    2,
-                    SKY,
-                );
-            }
-        } else if p.page() >= DETAIL {
-            let step = rect.0.w / 30;
-            for i in 0..30 {
-                let a: Fixed = ((i * 18 + selected * 30) % 360).into();
-                let b: Fixed = ((i * 53 + 100) % 360).into();
-                let h = cy + Fixed::sin_deg(a) * 19 + Fixed::cos_deg(b) * 12;
-                let x = step * i;
-                let ink = if h > cy { CITRON } else { SKY };
-                c.fill_rounded_rect(x, rect.0.h - h, step - Fixed::from_int(3), h, 2, ink);
-            }
+        }
+        let angle: Fixed = (130 + done * 8).into();
+        c.fill_circle(
+            cx + Fixed::cos_deg(angle) * 100,
+            cy + Fixed::sin_deg(angle) * 100,
+            5,
+            WHITE,
+        );
+    }
+}
+
+#[system(order = Animation, export)]
+fn heartbeat(
+    p: model!(Pace),
+    dt: res!(DeltaTimeMs),
+    traces: query!(mut Canvas, mut Rhythm),
+    hearts: query!(mut WidgetTransform; with Heart;),
+) {
+    for (c, rhythm) in traces {
+        if p.page() != RUN {
+            continue;
+        }
+        // Integrate beats so a BPM change doesn't jump the trace.
+        let moving = p.moving();
+        if moving {
+            let bpm = pulse(p.seconds(), p.easy());
+            rhythm.phase = (rhythm.phase + (dt.0 as i32) * bpm) % 120000;
+        }
+        let phase = rhythm.phase / 4000;
+        let stamp = if moving { phase } else { -1 };
+        if rhythm.painted == stamp {
+            continue;
+        }
+        rhythm.painted = stamp;
+        let beat = Fixed::cos_deg(Fixed::from_int(phase * 24));
+        let scale = if moving {
+            Fixed::ONE + (beat + Fixed::ONE) / 8
+        } else {
+            Fixed::ONE
+        };
+        for heart in hearts {
+            heart.0 = Transform::scale(scale, scale);
+        }
+        c.clear();
+        let y = Fixed::from_int(23);
+        for i in 0..21 {
+            let x = Fixed::from_int(i * 5 + 5);
+            let wave = Fixed::sin_deg(Fixed::from_int(i * 19 - phase * 12));
+            let ripple = Fixed::cos_deg(Fixed::from_int(i * 43 + phase * 24 + 145));
+            let h = Fixed::from_int(8) + wave * 4 + ripple * 2;
+            let ink = if h > Fixed::from_int(12) { WHITE } else { SKY };
+            c.line(x, y - h, x, y + h, 2, ink);
+        }
+    }
+}
+
+#[system(order = Animation, export)]
+fn reveal(dt: res!(DeltaTimeMs), rows: query!(mut Canvas, ComputedRect, mut Profile)) {
+    for (c, rect, chart) in rows {
+        if rect.0.w == Fixed::ZERO {
+            continue;
+        }
+        let before = chart.elapsed / 20;
+        chart.elapsed = (chart.elapsed + dt.0 as i32).min(700);
+        if chart.elapsed / 20 == before && rect.0.w == chart.width {
+            continue;
+        }
+        chart.width = rect.0.w;
+        c.clear();
+        let step = rect.0.w / 30;
+        let cy = rect.0.h / 2;
+        for i in 0..30 {
+            let a: Fixed = ((i * 18 + chart.index * 30) % 360).into();
+            let b: Fixed = ((i * 53 + 100) % 360).into();
+            let peak = cy + Fixed::sin_deg(a) * 19 + Fixed::cos_deg(b) * 12;
+            let remaining = (410 + i * 10 - chart.elapsed).clamp(0, 300);
+            let left = Fixed::from_ratio(remaining, 300);
+            let h = peak * (Fixed::ONE - left * left);
+            let ink = if peak > cy { CITRON } else { SKY };
+            c.fill_rounded_rect(step * i, rect.0.h - h, step - Fixed::from_int(3), h, 2, ink);
         }
     }
 }
@@ -188,7 +273,38 @@ fn paint_instrument(p: model!(Pace), rows: query!(mut Canvas, ComputedRect, mut 
 #[install(export)]
 fn setup(app: &mut Setup<'_>, p: model!(Pace)) {
     app.add_timer(second::timer(p.clone()));
-    app.add_system(paint_instrument::system(p));
+    app.add_system(sweep::system(p.clone()));
+    app.add_system(heartbeat::system(p));
+    app.add_system(reveal::system());
+}
+
+#[compose]
+fn run_control(p: model!(Pace), mini: bool) -> Entity {
+    let held = Signal::new(false);
+    let height = if mini { 30 } else { 48 };
+    ui! {
+        Row (id: if mini { "play" } else { "start" }, grow: 1, height: height) {
+            Row (id: "action", width: Dimension::FULL, height: height,
+                 align: AlignItems::Center, justify: JustifyContent::Center,
+                 gap: if mini { 0 } else { 6 },
+                 border_radius: $ if p.moving() { if mini { 9 } else { 14 } } else { height / 2 },
+                 bg_color: $ if p.moving() { CORAL } else { CITRON },
+                 origin: TransformOrigin::CENTRE,
+                 scale: $ if held.get() { 0.88 } else { 1.0 },
+                 animate: (scale = SNAPPY, border_radius = SNAPPY, bg_color = INTERACTIVE)) {
+                Icon (path: $ if p.moving() { ICON_PAUSE } else { ICON_PLAY },
+                      frame: if mini { 20 } else { 24 }, color: NIGHT)
+                if !mini {
+                    Text ("{}", font_size: 17, text_color: NIGHT,
+                          ${ if p.moving() { "Pause" } else if p.seconds() >= p.goal() * 60 { "New run" } else { "Resume" } })
+                }
+            }
+        }
+        on Pressed { held.set(true); }
+        on Released { held.set(false); }
+        on PressCancelled { held.set(false); }
+        on Tap { p.toggle(); }
+    }
 }
 
 #[compose]
@@ -207,13 +323,13 @@ fn dashboard(p: model!(Pace)) -> Entity {
                 } on Tap { p.show(LOG); }
             }
             Stack (frame: 216) {
-                Canvas (id: "dial", frame: 216) [Instrument {page: RUN, stamp: -1}]
+                Canvas (id: "dial", frame: 216) [Dial { elapsed: 0, ticks: -1, head: 0, easy: false }]
                 Column (frame: 216, justify: JustifyContent::Center, align: AlignItems::Center) {
                     Text ("{}", font_size: 12, text_color: $ if p.easy() { SKY } else { CITRON },
                           ${ if p.easy() { "RECOVERY" } else { "OUTDOOR RUN" } })
                     Text ("{:02}:{:02}", id: "elapsed", font_size: 52, text_color: WHITE, capacity: 12,
                           ${ p.seconds() / 60 }, ${ p.seconds() % 60 })
-                    View (height: 42, width: 1)
+                    Canvas (id: "trace", frame: (110, 42)) [Rhythm { phase: 0, painted: -2 }]
                     Text ("{} MIN GOAL", font_size: 10, text_color: FOG, ${ p.goal() })
                 }
             }
@@ -226,19 +342,17 @@ fn dashboard(p: model!(Pace)) -> Entity {
                 View (width: 1, height: 29, bg_color: TRACK)
                 Column (width: 114, align: AlignItems::Center) {
                     Row (align: AlignItems::Center, gap: 6) {
-                        Icon (ICON_HEART, frame: 17, color: CORAL)
+                        Icon (ICON_HEART, id: "heart", frame: 17, color: CORAL)
+                            [Heart, WidgetTransform(Transform::IDENTITY), TransformOrigin::CENTRE]
                         Text ("{}", font_size: 23, text_color: WHITE, ${ pulse(p.seconds(), p.easy()) })
                     }
                     Text ("HEART · BPM", font_size: 10, text_color: FOG)
                 }
             }
             Row (width: Dimension::FULL, height: 48, gap: 10) {
-                Row (id: "start", grow: 1, height: 48, border_radius: 24, align: AlignItems::Center,
-                     justify: JustifyContent::Center, gap: 7, bg_color: $ if p.moving() { CORAL } else { CITRON }) {
-                    Icon (path: $ if p.moving() { ICON_PAUSE } else { ICON_PLAY }, frame: 20, color: NIGHT)
-                    Text ("{}", font_size: 17, text_color: NIGHT, ${ if p.moving() { "Pause" } else if p.seconds() >= p.goal() * 60 { "New run" } else { "Resume" } })
-                } on Tap { p.toggle(); }
-                Row (id: "settings", width: 88, height: 48, border_radius: 24, align: AlignItems::Center,
+                run_control(p, false)
+                Row (id: "settings", width: $ if p.moving() { 136 } else { 88 },
+                     animate: (width = SNAPPY), height: 48, border_radius: 24, align: AlignItems::Center,
                      justify: JustifyContent::Center, bg_color: CARD, gap: 6) {
                     Icon (path!("M2 6 H6 V3 H10 V6 H22 V9 H10 V12 H6 V9 H2 Z M2 15 H14 V12 H18 V15 H22 V18 H18 V21 H14 V18 H2 Z"), frame: 16, color: WHITE)
                     Text ("Tune", font_size: 14, text_color: WHITE)
@@ -327,7 +441,8 @@ fn detail(p: model!(Pace), index: i32) -> Entity {
                     Text ("PACE", font_size: 12, text_color: FOG)
                     Text ("{}:00 /km", font_size: 15, text_color: WHITE, ${ 5 + index % 3 })
                 }
-                Canvas (id: "chart", width: Dimension::FULL, height: 74) [Instrument { page: DETAIL, stamp: -1 }]
+                Canvas (id: "chart", width: Dimension::FULL, height: 74)
+                    [Profile { index: index, elapsed: 0, width: Fixed::ZERO }]
             }
             Row (id: "use", height: 48, width: Dimension::FULL, bg_color: CITRON,
                  border_radius: 24, align: AlignItems::Center, justify: JustifyContent::Center, gap: 8) {
@@ -381,18 +496,37 @@ fn settings(p: model!(Pace)) -> Entity {
     }
 }
 
+fn slide(back: bool, duration_ms: u16) -> PageTransition {
+    let direction = if back {
+        PageDirection::Backward
+    } else {
+        PageDirection::Forward
+    };
+    PageTransition::slide(Transition::tween(duration_ms, &ease::IN_OUT_CUBIC))
+        .with_direction(direction)
+}
+
 #[compose(export)]
 pub fn watch(p: model!(Pace)) -> Entity {
     ui! {
-        Column (id: "watch", width: Dimension::FULL, height: Dimension::FULL, padding: 16,
+        Column (id: "watch", width: Dimension::FULL, height: Dimension::FULL, padding: (4, 12),
                 bg_color: NIGHT, border_radius: 30) {
-            // Detail routes carry the index of the selected session.
-            match $ p.page() {
-                RUN => { dashboard(p) }
-                LOG => { activity(p) }
-                TUNE => { settings(p) }
-                route => { detail(p, route - DETAIL) }
-            }
+            PageView (id: "pages", width: Dimension::FULL, height: Dimension::FULL,
+                      page: $ p.page(),
+                      transition: $ slide(p.back(), 300))
+                on CreatePage(|ev: event!(CreatePage<i32>)| {
+                    let route = *ev.route();
+                    ui! {
+                        Column (width: Dimension::FULL, height: Dimension::FULL, padding: (12, 4)) {
+                            match route {
+                                RUN => { dashboard(p) }
+                                LOG => { activity(p) }
+                                TUNE => { settings(p) }
+                                selected => { detail(p, selected - DETAIL) }
+                            }
+                        }
+                    }
+                })
         }
     }
 }
@@ -406,7 +540,7 @@ pub fn preview(p: model!(Pace)) -> Entity {
 #[compose(export)]
 pub fn face(p: model!(Pace)) -> Entity {
     ui! {
-        Column (id: "pocket", width: Dimension::FULL, height: Dimension::FULL, padding: 6,
+        Column (id: "pocket", width: Dimension::FULL, height: Dimension::FULL, padding: (6, 4),
                 align: AlignItems::Center, justify: JustifyContent::SpaceBetween, bg_color: NIGHT) {
             Row (width: Dimension::FULL, height: 14, gap: 3, align: AlignItems::Center) {
                 Icon (ICON_HEART, frame: 12, color: $ if p.moving() { CORAL } else { CITRON })
@@ -414,34 +548,49 @@ pub fn face(p: model!(Pace)) -> Entity {
                 Spacer
                 Text ("{}m", font_size: 10, text_color: CITRON, ${ p.goal() })
             }
-            // Bind the route so only the visible controls are mounted on the small display.
-            match $ p.page() {
-                TUNE => {
-                    Text ("{} min", id: "minutes", font_size: 20, text_color: WHITE, ${ p.goal() })
-                    Slider (id: "goal", width: Dimension::FULL, height: 12, min: 20, max: 60, value: ${ Fixed::from_int(p.goal()) },
-                            thumb_color: WHITE, track_color: TRACK, fill_color: CITRON)
-                        on ValueChanged { p.set_goal(event.new.to_int()); }
-                    Row (id: "save", width: Dimension::FULL, height: 27, gap: 4, border_radius: 13,
-                         justify: JustifyContent::Center, align: AlignItems::Center, bg_color: CITRON) {
-                        Icon (ICON_CHECK, color: NIGHT, frame: 14)
-                        Text ("Done", font_size: 12, text_color: NIGHT)
-                    } on Tap { p.show(RUN); }
-                }
-                _page => {
-                    Text ("{:02}:{:02}", id: "elapsed", font_size: 27, capacity: 10, text_color: WHITE,
-                          ${ p.seconds() / 60 }, ${ p.seconds() % 60 })
-                    Row (width: Dimension::FULL, height: 30, gap: 5) {
-                        Row (id: "play", grow: 1, height: 30, border_radius: 15, align: AlignItems::Center,
-                             justify: JustifyContent::Center, bg_color: $ if p.moving() { CORAL } else { CITRON }) {
-                            Icon (frame: 17, color: NIGHT, path: $ if p.moving() { ICON_PAUSE } else { ICON_PLAY })
-                        } on Tap { p.toggle(); }
-                        Row (id: "tune", grow: 1, height: 30, border_radius: 15, align: AlignItems::Center,
-                             justify: JustifyContent::Center, bg_color: TRACK) {
-                            Text ("Goal", font_size: 12, text_color: WHITE)
-                        } on Tap { p.show(TUNE); }
+            PageView (id: "mini_pages", grow: 1, width: Dimension::FULL,
+                      page: $ if p.page() == TUNE { TUNE } else { RUN },
+                      transition: $ slide(p.back(), 210))
+                on CreatePage(|ev: event!(CreatePage<i32>)| {
+                    let route = *ev.route();
+                    ui! {
+                        Column (width: Dimension::FULL, height: Dimension::FULL, padding: (0, 2),
+                                align: AlignItems::Center, justify: JustifyContent::SpaceBetween) {
+                            match route {
+                                TUNE => {
+                                    Row (grow: 1, width: Dimension::FULL, justify: JustifyContent::Center,
+                                         align: AlignItems::Center) {
+                                        Text ("{} min", id: "minutes", font_size: 20, text_color: WHITE, ${ p.goal() })
+                                    }
+                                    Slider (id: "goal", width: Dimension::FULL, height: 14, min: 20, max: 60,
+                                            value: ${ Fixed::from_int(p.goal()) }, thumb_color: WHITE, track_color: TRACK, fill_color: CITRON)
+                                        on ValueChanged { p.set_goal(event.new.to_int()); }
+                                    View (height: 10)
+                                    Row (id: "save", width: Dimension::FULL, height: 27, gap: 4, border_radius: 13,
+                                         justify: JustifyContent::Center, align: AlignItems::Center, bg_color: CITRON) {
+                                        Icon (ICON_CHECK, color: NIGHT, frame: 14)
+                                        Text ("Done", font_size: 12, text_color: NIGHT)
+                                    } on Tap { p.show(RUN); }
+                                }
+                                _ => {
+                                    Row (grow: 1, width: Dimension::FULL,
+                                         justify: JustifyContent::Center, align: AlignItems::Center) {
+                                        Text ("{:02}:{:02}", id: "elapsed", font_size: 27, capacity: 10, text_color: WHITE,
+                                              ${ p.seconds() / 60 }, ${ p.seconds() % 60 })
+                                    }
+                                    Row (width: Dimension::FULL, height: 30, gap: 5) {
+                                        run_control(p, true)
+                                        Row (id: "tune", width: $ if p.moving() { Dimension::percent(54) } else { Dimension::percent(40) },
+                                             animate: (width = SNAPPY), height: 30, border_radius: 15, align: AlignItems::Center,
+                                             justify: JustifyContent::Center, bg_color: TRACK) {
+                                            Text ("Goal", font_size: 12, text_color: WHITE)
+                                        } on Tap { p.show(TUNE); }
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-            }
+                })
         }
     }
 }
