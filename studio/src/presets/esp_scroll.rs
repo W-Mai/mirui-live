@@ -11,8 +11,7 @@ const HONEY: Color = Color::rgb(255, 211, 103);
 const ROSE: Color = Color::rgb(251, 151, 184);
 
 // Mounting Palette supplies ScrollConfig, then ScrollOffset.
-#[component]
-#[requires(ScrollConfig)]
+#[component(requires(ScrollConfig))]
 pub struct Palette;
 
 #[model(export)]
