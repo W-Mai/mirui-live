@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useData, withBase } from 'vitepress';
 import { toggleStudioAppearance } from '../vitepress-shim';
-import { mountPreviewFrame } from '../first-app/preview-frame.js';
+import { mountPreviewFrame } from '@mirui-theme/preview-frame.js';
 import MirvmFormatButton from '@mirui-theme/MirvmFormatButton.vue';
 import MirvmDeviceLog from '@mirui-theme/MirvmDeviceLog.vue';
 import MirvmLiveLinkControl from '@mirui-theme/MirvmLiveLinkControl.vue';
@@ -1133,13 +1133,6 @@ function syncStageCanvasSize() {
   const rect = el.getBoundingClientRect();
   if (rect.width > 40 && rect.height > 40) {
     stageCanvasSize.value = { w: Math.round(rect.width), h: Math.round(rect.height) };
-  }
-}
-
-function onPreviewFramePointerDown(event) {
-  if (event.target?.closest?.('.device-grip') || event.target?.closest?.('.frame-dimensions')) {
-    userResized.value = true;
-    deviceFrame.value = 'free';
   }
 }
 
@@ -3225,7 +3218,14 @@ onMounted(() => {
   }
 
   if (previewFrame.value) {
-    detachFrame = mountPreviewFrame(previewFrame.value, zh.value);
+    detachFrame = mountPreviewFrame(previewFrame.value, zh.value, {
+      minWidth: 64,
+      minHeight: 64,
+      onResize(custom) {
+        userResized.value = custom;
+        deviceFrame.value = 'free';
+      },
+    });
   }
   document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('keydown', onGlobalKeydown);
@@ -4197,7 +4197,6 @@ onBeforeUnmount(() => {
               <div
                 ref="previewFrame"
                 class="preview-frame mv-canvas-shell"
-                @pointerdown="onPreviewFramePointerDown"
               >
                 <div class="mv-canvas-clip" :class="{ round: isRoundViewport }">
                   <canvas
