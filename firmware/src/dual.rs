@@ -1,8 +1,9 @@
-//! USB and BLE keep independent frame decoders. Only a complete Hello
+//! USB and BLE keep independent frame decoders. Only a successful handshake
 //! transfers the session, including the destination of asynchronous replies.
 
 use mirui_live::wire::{
-    ByteStream, CobsLink, DEFAULT_MAX_ENCODED_FRAME, Hello, LinkError, LiveLink, decode_message,
+    ByteStream, CobsLink, DEFAULT_MAX_ENCODED_FRAME, Hello, LinkError, LiveLink, Welcome,
+    WireMessage, decode_header,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub struct DualLink<U, B> {
     usb: Link<U>,
     ble: Link<B>,
     owner: Option<Port>,
+    handshake: Option<(Port, u16)>,
     ble_connection: u32,
 }
 
@@ -27,6 +29,7 @@ impl<U, B> DualLink<U, B> {
             ble: Link::new(ble),
             // Startup diagnostics go to the serial console.
             owner: Some(Port::Usb),
+            handshake: None,
             ble_connection: 0,
         }
     }
@@ -35,6 +38,7 @@ impl<U, B> DualLink<U, B> {
         if self.ble_connection != connection {
             self.ble_connection = connection;
             self.ble.reset_rx();
+            self.handshake = None;
             if self.owner == Some(Port::Ble) {
                 self.owner = None;
             }
@@ -46,6 +50,7 @@ impl<U: ByteStream<Error = ()>, B: ByteStream<Error = ()>> LiveLink for DualLink
     type Error = ();
 
     fn poll_frame<'a>(&mut self, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, LinkError<()>> {
+        self.handshake = None;
         // Give the other port a chance to connect even during a long upload.
         let order = if self.owner == Some(Port::Ble) {
             [Port::Usb, Port::Ble]
@@ -60,10 +65,10 @@ impl<U: ByteStream<Error = ()>, B: ByteStream<Error = ()>> LiveLink for DualLink
             };
             let Some(frame) = frame else { continue };
             if self.owner != Some(port) {
-                if decode_message::<Hello>(frame).is_none() {
+                if !Hello::accepts(frame) {
                     continue;
                 }
-                self.owner = Some(port);
+                self.handshake = decode_header(frame).map(|hdr| (port, hdr.seq));
             }
             let len = frame.len();
             return Ok(Some(&buf[..len]));
@@ -72,6 +77,16 @@ impl<U: ByteStream<Error = ()>, B: ByteStream<Error = ()>> LiveLink for DualLink
     }
 
     fn send_frame(&mut self, frame: &[u8]) -> Result<(), LinkError<()>> {
+        if let Some((port, seq)) = self.handshake.take()
+            && decode_header(frame).is_some_and(|h| h.msg_id == Welcome::ID && h.seq == seq)
+        {
+            match port {
+                Port::Usb => self.usb.send_frame(frame)?,
+                Port::Ble => self.ble.send_frame(frame)?,
+            }
+            self.owner = Some(port);
+            return Ok(());
+        }
         match self.owner {
             Some(Port::Usb) => self.usb.send_frame(frame),
             Some(Port::Ble) => self.ble.send_frame(frame),

@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use mirui_live::host::{BoxedLink, HostClient, HostEvent, OwnedWireVal, TransportRegistry};
 use mirui_live::wire::{
-    MAX_XRAY_BOXES, PointerEventKind, WireVal, XRAY_FLAG_ALL_BOXES, XRAY_FLAG_ENABLED,
-    XRAY_FLAG_SHOW_PADDING, XrayBox, XrayRect, XrayState, crc32,
+    MAX_XRAY_BOXES, PointerEventKind, SelectPreview, StatusCode, WireMessage, WireVal,
+    XRAY_FLAG_ALL_BOXES, XRAY_FLAG_ENABLED, XRAY_FLAG_SHOW_PADDING, XrayBox, XrayRect, XrayState,
+    crc32,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,7 +31,7 @@ enum ClientCmd {
         session: u32,
         mirx_b64: String,
         #[serde(default)]
-        preview_idx: u8,
+        preview_idx: u16,
         #[serde(default = "default_true")]
         dark: bool,
         #[serde(default)]
@@ -42,7 +43,7 @@ enum ClientCmd {
     },
     SelectPreview {
         session: u32,
-        index: u8,
+        index: u16,
     },
     SetTheme {
         dark: bool,
@@ -324,7 +325,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     let mut session = 0u32;
     let mut ping_ts: u32 = 0;
-    let mut loaded_sig: Option<(u32, usize, u8, bool, String, String)> = None;
+    let mut loaded_sig: Option<(u32, usize, u16, bool, String, String)> = None;
     let mut active_token_overrides: Vec<(String, [u8; 4])> = Vec::new();
     let mut event_buf: Vec<HostEvent> = Vec::new();
 
@@ -551,15 +552,37 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                     }
                 }
                 ClientCmd::SelectPreview { index, .. } => {
-                    if let Some(ref mut sig) = loaded_sig {
-                        sig.2 = index;
+                    let reply = hc.select_preview(index).and_then(|seq| {
+                        hc.wait_ack(seq, SelectPreview::ID, Duration::from_secs(4))
+                    });
+                    match reply {
+                        Ok((StatusCode::Ok, selected)) if selected == u32::from(index) => {
+                            if let Some(ref mut sig) = loaded_sig {
+                                sig.2 = index;
+                            }
+                            let _ = hc.query_layout();
+                            Ok(())
+                        }
+                        Err(mirui_live::host::HostError::Transport(err)) => Err(err.to_string()),
+                        other => {
+                            let reason = match other {
+                                Ok((status, _)) => format!("{status:?}"),
+                                Err(err) => {
+                                    loaded_sig = None;
+                                    err.to_string()
+                                }
+                            };
+                            broadcast(
+                                &clients,
+                                json!({
+                                    "type": "module_status", "ok": false,
+                                    "msg": format!("Preview {index} failed: {reason}"),
+                                })
+                                .to_string(),
+                            );
+                            Ok(())
+                        }
                     }
-                    let r = hc
-                        .select_preview(index)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string());
-                    let _ = hc.query_layout();
-                    r
                 }
                 ClientCmd::SetTheme { dark, theme } => {
                     active_token_overrides.clear();
