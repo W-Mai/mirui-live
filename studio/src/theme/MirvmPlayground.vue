@@ -47,6 +47,7 @@ import PACE_TUNE from '../presets/pace/tune.rs?raw';
 import PACE_COMPACT from '../presets/pace/compact.rs?raw';
 import ORBIT_CONSOLE from '../presets/orbit_console.rs?raw';
 import TABBAR_WIDGETS from '../presets/tabbar_widgets.rs?raw';
+import CHIMES from '../presets/chimes.rs?raw';
 import GLASS_THEME from '../presets/glass_theme.rs?raw';
 import THREE_BODY from '../presets/three_body.rs?raw';
 import FLIGHT_PID_TOML from '../presets/flight_pid/mirvm.toml?raw';
@@ -144,6 +145,7 @@ const sourceByName = Object.fromEntries(
     NEARBY,
     ORBIT_CONSOLE,
     TABBAR_WIDGETS,
+    CHIMES,
     GLASS_THEME,
     THREE_BODY,
   }).map(([name, code]) => [name, code.trimEnd()]),
@@ -492,6 +494,20 @@ const PRESETS = [
     challengeEn: 'Preview in Watch 240×240 circular frame.',
     challengeZh: '切换到「表盘」圆形画框观察构图。',
     code: sourceByName.ORBIT_CONSOLE,
+  },
+  {
+    id: 'chimes',
+    category: 'motion-ecs',
+    theme: 'minimal',
+    en: 'Chimes',
+    zh: '三音琴',
+    descEn: 'Play two overlapping tones from a single tap.',
+    descZh: '点按琴键，让两个音色错开响起。',
+    tipEn: 'Tap C, E or G to start audio. Hardware playback needs an audio output.',
+    tipZh: '点按 C、E 或 G 开始试听。实机播放需要音频输出。',
+    challengeEn: 'Change the octave interval or the delay of the second tone.',
+    challengeZh: '试着调整第二个音的音程或延迟。',
+    code: sourceByName.CHIMES,
   },
   {
     id: 'glass',
@@ -2408,6 +2424,7 @@ watch(
 let espPointerDown = false;
 let espPostClickSyncTimer = 0;
 function onCanvasEspPointerDown(ev) {
+  if (ev.isTrusted && ev.pointerType === 'mouse') playground?.notify_host_interaction();
   canvas.value?.focus();
   if (xrayEnabled.value || !canvas.value) return;
   espPointerDown = true;
@@ -2418,6 +2435,7 @@ function onCanvasEspPointerMove(ev) {
   espPointer('move', ev.clientX, ev.clientY, canvas.value, xrayNodes.value);
 }
 function onCanvasEspPointerUp(ev) {
+  if (ev.isTrusted && ev.type === 'pointerup' && ev.pointerType !== 'mouse') playground?.notify_host_interaction();
   if (!espPointerDown || !canvas.value) return;
   espPointerDown = false;
   espPointer('up', ev.clientX, ev.clientY, canvas.value, xrayNodes.value);
@@ -2827,6 +2845,7 @@ async function copyThemeOverridesRust() {
 }
 
 function onCanvasKeydown(e) {
+  if (e.isTrusted && !e.repeat) playground?.notify_host_interaction();
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', ' '].includes(e.key) || e.code === 'Space') {
     e.preventDefault();
   }
