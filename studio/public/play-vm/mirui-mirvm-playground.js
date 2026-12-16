@@ -1,5 +1,3 @@
-/* @ts-self-types="./mirui-mirvm-playground.d.ts" */
-
 export class MirvmPlayground {
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
