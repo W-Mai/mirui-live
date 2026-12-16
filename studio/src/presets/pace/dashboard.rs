@@ -4,13 +4,16 @@ use mirui::types::Transform;
 use mirui::ui::widgets::{Canvas, TransformOrigin, WidgetTransform};
 use mirui::ui::{ComputedRect, Hidden};
 
-use crate::controls::{CARD, CITRON, CORAL, FOG, SKY, TRACK, WHITE, run_control};
+use crate::controls::run_control;
 use crate::page;
 use crate::session::{Pace, Page};
 
 // A square this size fits the metrics between the clock and controls.
 // Shorter screens need enough width to place both rows side by side.
 const METRICS_EDGE: i32 = 96;
+
+// Between 156 and 240 px, give half of each extra pixel to the waveform.
+const TRACE_HEIGHT: i32 = 42;
 
 fn pulse(offset: i32, easy: bool) -> i32 {
     let base = if easy { 107 } else { 136 };
@@ -36,6 +39,7 @@ struct Dial {
 struct Rhythm {
     phase: i32,
     painted: i32,
+    height: Fixed,
 }
 
 #[component]
@@ -78,7 +82,11 @@ pub(crate) fn sweep(
         let rim = scale * 104;
         let stroke = Fixed::ONE + scale * 3;
         c.clear();
-        let accent = if easy { SKY } else { CITRON };
+        let accent = if easy {
+            ColorToken::Primary
+        } else {
+            ColorToken::Success
+        };
         // Leave an opening for the actions along the bottom of the watch.
         let step = if !dial.compact {
             8
@@ -101,11 +109,11 @@ pub(crate) fn sweep(
                 96
             };
             let ink = if sweeping {
-                WHITE
+                ColorToken::OnSurface
             } else if i < done {
                 accent
             } else {
-                TRACK
+                ColorToken::Outline
             };
             let r = scale * inner;
             c.line(
@@ -123,7 +131,7 @@ pub(crate) fn sweep(
             cx + Fixed::cos_deg(angle) * marker,
             cy + Fixed::sin_deg(angle) * marker,
             stroke + scale,
-            WHITE,
+            ColorToken::OnSurface,
         );
     }
 }
@@ -132,11 +140,19 @@ pub(crate) fn sweep(
 pub(crate) fn heartbeat(
     p: model!(Pace),
     dt: res!(DeltaTimeMs),
-    traces: query!(mut Canvas, mut Rhythm; with ComputedRect; without Hidden;),
+    traces: query!(mut Canvas, ComputedRect, mut Rhythm; without Hidden;),
     hearts: query!(mut WidgetTransform; with Heart;),
 ) {
     let mut scale = Fixed::ZERO;
-    for (c, rhythm) in traces {
+    for (c, rect, rhythm) in traces {
+        let height = rect.0.h;
+        if height <= Fixed::ZERO {
+            if rhythm.height > Fixed::ZERO {
+                c.clear();
+                rhythm.height = Fixed::ZERO;
+            }
+            continue;
+        }
         // Integrate beats so a BPM change doesn't jump the trace.
         let moving = p.moving();
         if moving {
@@ -145,25 +161,32 @@ pub(crate) fn heartbeat(
         }
         let phase = rhythm.phase / 4000;
         let stamp = if moving { phase } else { -1 };
-        if rhythm.painted == stamp {
+        if rhythm.painted == stamp && rhythm.height == height {
             continue;
         }
         rhythm.painted = stamp;
+        rhythm.height = height;
+        c.clear();
         let beat = Fixed::cos_deg(Fixed::from_int(phase * 24));
         scale = if moving {
             Fixed::ONE + (beat + Fixed::ONE) / 8
         } else {
             Fixed::ONE
         };
-        c.clear();
-        let y = Fixed::from_int(23);
+        let y = height / 2;
+        let gain = height / TRACE_HEIGHT;
         for i in 0..21 {
             let x = Fixed::from_int(i * 5 + 5);
             let wave = Fixed::sin_deg(Fixed::from_int(i * 19 - phase * 12));
             let ripple = Fixed::cos_deg(Fixed::from_int(i * 43 + phase * 24 + 145));
             let h = Fixed::from_int(8) + wave * 4 + ripple * 2;
-            let ink = if h > Fixed::from_int(12) { WHITE } else { SKY };
-            c.line(x, y - h, x, y + h, 2, ink);
+            let ink = if h > Fixed::from_int(12) {
+                ColorToken::OnSurface
+            } else {
+                ColorToken::Primary
+            };
+            let half = h * gain;
+            c.line(x, y - half, x, y + half, 2, ink);
         }
     }
     if scale > Fixed::ZERO {
@@ -200,24 +223,30 @@ pub(crate) fn dial(p: model!(Pace), compact: bool) -> Entity {
                 Text (
                     "{}",
                     visible: @(width, height) { width.min(height) >= 128 },
-                    text_color: ${ if p.easy() { SKY } else { CITRON } },
+                    text_color: ${ if p.easy() { ColorToken::Primary } else { ColorToken::Success } },
                     ${ if p.easy() { "RECOVERY" } else { "OUTDOOR RUN" } }
                 )
                 Text (
                     "{:02}:{:02}",
                     id: "elapsed",
                     font_size: @(width, height) { (width.min(height).to_int() / 4).clamp(12, 52) as u16 },
-                    text_color: WHITE,
                     capacity: 12,
                     ${ p.seconds() / 60 },
                     ${ p.seconds() % 60 }
                 )
                 Canvas (
                     id: "trace",
-                    frame: (110, 42),
-                    visible: @(width, height) { width.min(height) >= 240 }
+                    width: 110,
+                    height: @(width, height) {
+                        ((width.min(height) - Fixed::from_int(156)) / 2)
+                            .clamp(Fixed::ZERO, TRACE_HEIGHT.into())
+                    }
                 ) [
-                    Rhythm { phase: 0, painted: -2 },
+                    Rhythm {
+                        phase: 0,
+                        painted: -2,
+                        height: Fixed::ZERO,
+                    },
                 ]
                 if compact {
                     View (
@@ -234,12 +263,15 @@ pub(crate) fn dial(p: model!(Pace), compact: bool) -> Entity {
                         ) {
                             Text (
                                 "{}.{:02} km",
-                                text_color: SKY,
+                                text_color: ColorToken::Primary,
                                 ${ p.meters() / 1000 },
                                 ${ p.meters() / 10 % 100 }
                             )
-                            Icon (ICON_HEART, frame: 13, color: CORAL)
-                            Text ("{}", text_color: WHITE, ${ pulse(p.seconds(), p.easy()) })
+                            Icon (ICON_HEART, frame: 13, color: ColorToken::Error)
+                            Text (
+                                "{}",
+                                ${ pulse(p.seconds(), p.easy()) }
+                            )
                         }
                         Row (
                             width: @(width, height) {
@@ -258,18 +290,22 @@ pub(crate) fn dial(p: model!(Pace), compact: bool) -> Entity {
                                 border_radius: 15,
                                 align: AlignItems::Center,
                                 justify: JustifyContent::Center,
-                                bg_color: TRACK
+                                bg_color: ColorToken::Outline
                             ) {
                                 Text (
                                     "{}m",
-                                    text_color: WHITE,
                                     ${ p.goal() }
                                 )
                             } on Tap { p.show(Page::Tune); }
                         }
                     }
                 } else {
-                    Text ("{} MIN GOAL", font_size: 10, text_color: FOG, ${ p.goal() })
+                    Text (
+                        "{} MIN GOAL",
+                        font_size: 10,
+                        text_color: ColorToken::OnSurfaceVariant,
+                        ${ p.goal() }
+                    )
                 }
             }
         }
@@ -290,9 +326,9 @@ pub(crate) fn dashboard(p: model!(Pace)) -> Entity {
                 Icon (
                     path!("M1 19 L10 4 H16 L7 19 Z M10 19 L19 4 H24 L15 19 Z"),
                     frame: 23,
-                    color: CITRON
+                    color: ColorToken::Success
                 )
-                Text ("PACE", font_size: 17, text_color: WHITE)
+                Text ("PACE", font_size: 17)
                 Spacer ()
                 Row (
                     id: "history",
@@ -301,10 +337,10 @@ pub(crate) fn dashboard(p: model!(Pace)) -> Entity {
                     gap: 4,
                     align: AlignItems::Center,
                     border_radius: 17,
-                    bg_color: CARD
+                    bg_color: ColorToken::SurfaceVariant
                 ) {
-                    Text ("Activity", font_size: 13, text_color: WHITE)
-                    Icon (ICON_CHEVRON_RIGHT, frame: 15, color: FOG)
+                    Text ("Activity", font_size: 13)
+                    Icon (ICON_CHEVRON_RIGHT, frame: 15, color: ColorToken::OnSurfaceVariant)
                 } on Tap { p.show(Page::Activity); }
             }
             dial (p, false)
@@ -318,16 +354,19 @@ pub(crate) fn dashboard(p: model!(Pace)) -> Entity {
                     Text (
                         "{}.{:02}",
                         font_size: 23,
-                        text_color: WHITE,
                         ${ p.meters() / 1000 },
                         ${ p.meters() / 10 % 100 }
                     )
-                    Text ("DISTANCE · KM", font_size: 10, text_color: FOG)
+                    Text (
+                        "DISTANCE · KM",
+                        font_size: 10,
+                        text_color: ColorToken::OnSurfaceVariant
+                    )
                 }
-                View (width: 1, height: 29, bg_color: TRACK)
+                View (width: 1, height: 29, bg_color: ColorToken::Outline)
                 Column (width: 114, align: AlignItems::Center) {
                     Row (align: AlignItems::Center, gap: 6) {
-                        Icon (ICON_HEART, id: "heart", frame: 17, color: CORAL) [
+                        Icon (ICON_HEART, id: "heart", frame: 17, color: ColorToken::Error) [
                             Heart,
                             WidgetTransform(Transform::IDENTITY),
                             TransformOrigin::CENTRE,
@@ -335,11 +374,10 @@ pub(crate) fn dashboard(p: model!(Pace)) -> Entity {
                         Text (
                             "{}",
                             font_size: 23,
-                            text_color: WHITE,
                             ${ pulse(p.seconds(), p.easy()) }
                         )
                     }
-                    Text ("HEART · BPM", font_size: 10, text_color: FOG)
+                    Text ("HEART · BPM", font_size: 10, text_color: ColorToken::OnSurfaceVariant)
                 }
             }
             Row (width: Dimension::FULL, height: 48, gap: 10) {
@@ -352,24 +390,23 @@ pub(crate) fn dashboard(p: model!(Pace)) -> Entity {
                     border_radius: 24,
                     align: AlignItems::Center,
                     justify: JustifyContent::Center,
-                    bg_color: CARD,
+                    bg_color: ColorToken::SurfaceVariant,
                     gap: 6
                 ) {
                     Icon (
                         path!(
                             "M2 6 H6 V3 H10 V6 H22 V9 H10 V12 H6 V9 H2 Z M2 15 H14 V12 H18 V15 H22 V18 H18 V21 H14 V18 H2 Z"
                         ),
-                        frame: 16,
-                        color: WHITE
+                        frame: 16
                     )
-                    Text ("Tune", font_size: 14, text_color: WHITE)
+                    Text ("Tune", font_size: 14)
                 } on Tap { p.show(Page::Tune); }
             }
         }
     }
 }
 
-#[preview(name = "Run", size = (348, 436), theme = "dark")]
+#[preview(name = "Run", size = (348, 436))]
 pub fn dashboard_preview(p: model!(Pace)) -> Entity {
     ui! {
         page (p, Page::Run)

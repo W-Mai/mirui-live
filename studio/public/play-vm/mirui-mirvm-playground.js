@@ -461,11 +461,13 @@ export class MirvmPlayground {
      * first `#[preview]` into `[w_lo, w_hi, h_lo, h_hi, rgba...]`.
      * @param {string} files_json
      * @param {string} bundle_theme
+     * @param {boolean} dark
      * @returns {Uint8Array}
      */
-    static render_project_thumbnail(files_json, bundle_theme) {
+    static render_project_thumbnail(files_json, bundle_theme, dark) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            const val3 = +dark;
             let ptr0, len0, ptr1, len1;
             try {
                 ptr0 = passStringToWasm0(files_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
@@ -477,7 +479,7 @@ export class MirvmPlayground {
                 if (ptr0) { wasm.__wbindgen_export3(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            wasm.mirvmplayground_render_project_thumbnail(retptr, ptr0, len0, ptr1, len1);
+            wasm.mirvmplayground_render_project_thumbnail(retptr, ptr0, len0, ptr1, len1, val3);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
@@ -485,9 +487,9 @@ export class MirvmPlayground {
             if (r3) {
                 throw takeFromExternrefTable0(r2);
             }
-            var v3 = getArrayU8FromWasm0(r0, r1).slice();
+            var v4 = getArrayU8FromWasm0(r0, r1).slice();
             wasm.__wbindgen_export3(r0, r1 * 1, 1);
-            return v3;
+            return v4;
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
@@ -497,11 +499,13 @@ export class MirvmPlayground {
      * for real-pixel card thumbnails in the centered Studio Project & Example gallery modal.
      * @param {string} source
      * @param {string} bundle_theme
+     * @param {boolean} dark
      * @returns {Uint8Array}
      */
-    static render_source_thumbnail(source, bundle_theme) {
+    static render_source_thumbnail(source, bundle_theme, dark) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
+            const val3 = +dark;
             let ptr0, len0, ptr1, len1;
             try {
                 ptr0 = passStringToWasm0(source, wasm.__wbindgen_export, wasm.__wbindgen_export2);
@@ -513,7 +517,7 @@ export class MirvmPlayground {
                 if (ptr0) { wasm.__wbindgen_export3(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            wasm.mirvmplayground_render_source_thumbnail(retptr, ptr0, len0, ptr1, len1);
+            wasm.mirvmplayground_render_source_thumbnail(retptr, ptr0, len0, ptr1, len1, val3);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
@@ -521,9 +525,9 @@ export class MirvmPlayground {
             if (r3) {
                 throw takeFromExternrefTable0(r2);
             }
-            var v3 = getArrayU8FromWasm0(r0, r1).slice();
+            var v4 = getArrayU8FromWasm0(r0, r1).slice();
             wasm.__wbindgen_export3(r0, r1 * 1, 1);
-            return v3;
+            return v4;
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
