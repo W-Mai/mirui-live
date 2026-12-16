@@ -11,7 +11,6 @@ use mirui_live::host::{BoxedLink, HostClient, HostEvent, OwnedWireVal, Transport
 use mirui_live::wire::{
     MAX_XRAY_BOXES, PointerEventKind, SelectPreview, StatusCode, WireMessage, WireVal,
     XRAY_FLAG_ALL_BOXES, XRAY_FLAG_ENABLED, XRAY_FLAG_SHOW_PADDING, XrayBox, XrayRect, XrayState,
-    crc32,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,6 +28,7 @@ enum ClientCmd {
     },
     UploadMirx {
         session: u32,
+        request: u32,
         mirx_b64: String,
         #[serde(default)]
         preview_idx: u16,
@@ -43,6 +43,7 @@ enum ClientCmd {
     },
     SelectPreview {
         session: u32,
+        request: u32,
         index: u16,
     },
     SetTheme {
@@ -198,6 +199,29 @@ fn parse_typed_wire_val<'a>(kind: &str, raw: &'a str) -> WireVal<'a> {
     }
 }
 
+// Compare the actual bytes. The wire checksum detects corruption but
+// cannot identify which revision a browser asked to activate.
+#[derive(PartialEq, Eq)]
+struct Preview {
+    bytes: Vec<u8>,
+    index: u16,
+    dark: bool,
+    theme: String,
+    token: String,
+}
+
+fn activation_message(
+    session: u32,
+    request: u32,
+    index: u16,
+    mut payload: serde_json::Value,
+) -> String {
+    payload["session"] = session.into();
+    payload["request"] = request.into();
+    payload["preview_idx"] = index.into();
+    payload.to_string()
+}
+
 fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
     let payload = match event {
         HostEvent::Welcome(info) => json!({
@@ -232,20 +256,9 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "reloads": reloads,
             "xray_on": xray_on,
         }),
-        HostEvent::ModuleStatus {
-            ok,
-            load_ms,
-            free_heap,
-            preview_count,
-            msg,
-        } => json!({
-            "type": "module_status",
-            "ok": ok,
-            "load_ms": load_ms,
-            "free_heap": free_heap,
-            "preview_count": preview_count,
-            "msg": msg,
-        }),
+        // Only the command waiting for this receipt can associate it
+        // with a browser request. Ignore late unsolicited receipts.
+        HostEvent::ModuleStatus { .. } => return,
         HostEvent::Telemetry {
             free_heap,
             fps_x10,
@@ -325,7 +338,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
     let mut last_scan = Instant::now() - Duration::from_secs(10);
     let mut session = 0u32;
     let mut ping_ts: u32 = 0;
-    let mut loaded_sig: Option<(u32, usize, u16, bool, String, String)> = None;
+    let mut loaded: Option<Preview> = None;
     let mut active_token_overrides: Vec<(String, [u8; 4])> = Vec::new();
     let mut event_buf: Vec<HostEvent> = Vec::new();
 
@@ -371,7 +384,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                     ping_ts = ping_ts.wrapping_add(1);
                     let _ = hc.ping(ping_ts);
                     client = Some((hc, label));
-                    loaded_sig = None;
+                    loaded = None;
                 }
                 Err(err) => {
                     if err.kind() != std::io::ErrorKind::NotFound {
@@ -425,7 +438,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
             if matches!(cmd, ClientCmd::ReleasePort) {
                 paused_scan = true;
                 client = None;
-                loaded_sig = None;
+                loaded = None;
                 eprintln!("[bridge] released transport for direct browser mode");
                 emit_status(false, None, None);
                 continue;
@@ -433,14 +446,21 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
             if matches!(cmd, ClientCmd::RescanPort) {
                 paused_scan = false;
                 client = None;
-                loaded_sig = None;
+                loaded = None;
                 last_scan = Instant::now() - Duration::from_secs(10);
                 emit_status(false, None, None);
                 continue;
             }
             let Some((hc, label)) = client.as_mut() else {
                 if matches!(cmd, ClientCmd::Ping) {
-                    emit_status(false, None, Some("Device not connected".into()));
+                    // A new WebSocket subscriber can reclaim a released port.
+                    // An existing session stays open across page loads.
+                    if paused_scan && !transport_uri.eq_ignore_ascii_case("none") {
+                        paused_scan = false;
+                        last_scan = Instant::now() - Duration::from_secs(10);
+                    } else {
+                        emit_status(false, None, Some("Device not connected".into()));
+                    }
                 }
                 continue;
             };
@@ -467,6 +487,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                 }
                 ClientCmd::UploadMirx {
                     session: _,
+                    request,
                     mirx_b64,
                     preview_idx,
                     dark,
@@ -474,121 +495,130 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                     force,
                     token,
                 } => {
-                    let t0 = Instant::now();
-                    let tok = if token.is_empty() {
-                        String::from("playground")
-                    } else {
-                        token
+                    let reply = |payload| {
+                        broadcast(
+                            &clients,
+                            activation_message(session, request, preview_idx, payload),
+                        )
                     };
-                    match base64::engine::general_purpose::STANDARD.decode(&mirx_b64) {
+                    let bytes = match base64::engine::general_purpose::STANDARD.decode(&mirx_b64) {
+                        Ok(bytes) => bytes,
                         Err(err) => {
-                            eprintln!("[bridge] base64 decode error: {err}");
-                            Ok(())
-                        }
-                        Ok(bytes) => {
-                            if let Some(info) = hc.device_info()
-                                && bytes.len() > info.max_module_bytes as usize
-                            {
-                                broadcast(&clients, json!({
-                                    "type": "module_status", "ok": false,
-                                    "msg": format!("Module is {} B, device limit is {} B", bytes.len(), info.max_module_bytes),
-                                }).to_string());
-                                continue;
-                            }
-                            let checksum = crc32(&bytes);
-                            let sig = (
-                                checksum,
-                                bytes.len(),
-                                preview_idx,
-                                dark,
-                                theme.clone(),
-                                tok.clone(),
+                            reply(
+                                json!({"type":"module_status", "ok":false, "msg":err.to_string()}),
                             );
-                            if !force && loaded_sig.as_ref() == Some(&sig) {
-                                Ok(())
-                            } else {
-                                match hc.upload_module(&tok, &bytes, preview_idx, dark, &theme) {
-                                    Ok(status_ev) => {
-                                        let ok = matches!(
-                                            status_ev,
-                                            HostEvent::ModuleStatus { ok: true, .. }
-                                        );
-                                        forward_host_event(&clients, session, status_ev);
-                                        if ok {
-                                            loaded_sig = Some(sig);
-                                            for (name, rgba) in &active_token_overrides {
-                                                let _ = hc.set_color_token(name, *rgba);
-                                            }
-                                            let _ = hc.query_layout();
-                                        }
-                                        eprintln!(
-                                            "[bridge] uploaded {}B .mirx (total={}ms, ok={ok})",
-                                            bytes.len(),
-                                            t0.elapsed().as_millis()
-                                        );
-                                        Ok(())
-                                    }
-                                    Err(mirui_live::host::HostError::Transport(io_err)) => {
-                                        Err(io_err.to_string())
-                                    }
-                                    Err(err) => {
-                                        broadcast(
-                                            &clients,
-                                            json!({
-                                                "type": "module_status",
-                                                "ok": false,
-                                                "load_ms": 0,
-                                                "free_heap": 0,
-                                                "preview_count": 0,
-                                                "msg": err.to_string(),
-                                            })
-                                            .to_string(),
-                                        );
-                                        Ok(())
-                                    }
-                                }
-                            }
+                            continue;
                         }
+                    };
+                    if let Some(info) = hc.device_info()
+                        && bytes.len() > info.max_module_bytes as usize
+                    {
+                        reply(json!({
+                            "type": "module_status", "ok": false,
+                            "msg": format!("Module is {} B, device limit is {} B", bytes.len(), info.max_module_bytes),
+                        }));
+                        continue;
                     }
-                }
-                ClientCmd::SelectPreview { index, .. } => {
-                    let reply = hc.select_preview(index).and_then(|seq| {
-                        hc.wait_ack(seq, SelectPreview::ID, Duration::from_secs(4))
-                    });
-                    match reply {
-                        Ok((StatusCode::Ok, selected)) if selected == u32::from(index) => {
-                            if let Some(ref mut sig) = loaded_sig {
-                                sig.2 = index;
+                    let preview = Preview {
+                        bytes,
+                        index: preview_idx,
+                        dark,
+                        theme,
+                        token: if token.is_empty() {
+                            String::from("playground")
+                        } else {
+                            token
+                        },
+                    };
+                    if !force && loaded.as_ref() == Some(&preview) {
+                        reply(json!({"type":"module_status","ok":true,"load_ms":0}));
+                        continue;
+                    }
+                    let t0 = Instant::now();
+                    let result = hc.upload_module(
+                        &preview.token,
+                        &preview.bytes,
+                        preview_idx,
+                        dark,
+                        &preview.theme,
+                    );
+                    match result {
+                        Ok(HostEvent::ModuleStatus {
+                            ok,
+                            load_ms,
+                            free_heap,
+                            preview_count,
+                            msg,
+                        }) => {
+                            eprintln!(
+                                "[bridge] uploaded {}B .mirx (total={}ms, ok={ok})",
+                                preview.bytes.len(),
+                                t0.elapsed().as_millis()
+                            );
+                            if ok {
+                                loaded = Some(preview);
+                                for (name, rgba) in &active_token_overrides {
+                                    let _ = hc.set_color_token(name, *rgba);
+                                }
+                            } else {
+                                loaded = None;
                             }
-                            let _ = hc.query_layout();
+                            reply(json!({
+                                "type":"module_status", "ok":ok, "load_ms":load_ms,
+                                "free_heap":free_heap, "preview_count":preview_count, "msg":msg,
+                            }));
                             Ok(())
                         }
                         Err(mirui_live::host::HostError::Transport(err)) => Err(err.to_string()),
                         other => {
+                            loaded = None;
                             let reason = match other {
-                                Ok((status, _)) => format!("{status:?}"),
-                                Err(err) => {
-                                    loaded_sig = None;
-                                    err.to_string()
-                                }
+                                Err(err) => err.to_string(),
+                                Ok(_) => String::from("Missing module receipt"),
                             };
-                            broadcast(
-                                &clients,
-                                json!({
-                                    "type": "module_status", "ok": false,
-                                    "msg": format!("Preview {index} failed: {reason}"),
-                                })
-                                .to_string(),
-                            );
+                            reply(json!({"type":"module_status", "ok":false, "msg":reason}));
+                            Ok(())
+                        }
+                    }
+                }
+                ClientCmd::SelectPreview { request, index, .. } => {
+                    let result = hc.select_preview(index).and_then(|seq| {
+                        hc.wait_ack(seq, SelectPreview::ID, Duration::from_secs(4))
+                    });
+                    let reply = |payload| {
+                        broadcast(
+                            &clients,
+                            activation_message(session, request, index, payload),
+                        )
+                    };
+                    match result {
+                        Ok((StatusCode::Ok, selected)) if selected == u32::from(index) => {
+                            if let Some(preview) = &mut loaded {
+                                preview.index = index;
+                            }
+                            reply(json!({"type":"preview_status","ok":true}));
+                            Ok(())
+                        }
+                        Err(mirui_live::host::HostError::Transport(err)) => Err(err.to_string()),
+                        other => {
+                            loaded = None;
+                            let reason = match other {
+                                Ok((status, selected)) => format!("{status:?}, index={selected}"),
+                                Err(err) => err.to_string(),
+                            };
+                            reply(json!({
+                                "type": "preview_status", "ok": false,
+                                "msg": format!("Preview {index} failed: {reason}"),
+                            }));
                             Ok(())
                         }
                     }
                 }
                 ClientCmd::SetTheme { dark, theme } => {
                     active_token_overrides.clear();
-                    if let Some(ref mut sig) = loaded_sig {
-                        sig.3 = dark;
-                        sig.4 = theme.clone();
+                    if let Some(preview) = &mut loaded {
+                        preview.dark = dark;
+                        preview.theme = theme.clone();
                     }
                     hc.set_theme(dark, &theme)
                         .map(|_| ())
@@ -694,7 +724,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
         if let Some(err) = disconnect_err {
             eprintln!("[bridge] transport disconnected: {err}");
             client = None;
-            loaded_sig = None;
+            loaded = None;
             emit_status(false, None, Some(err));
         }
 
@@ -926,8 +956,8 @@ mod tests {
     fn delayed_device_commands_are_bound_to_the_current_handshake() {
         for payload in [
             json!({"type":"query_caps","session":42,"request":9}),
-            json!({"type":"upload_mirx","session":42,"mirx_b64":"AQID"}),
-            json!({"type":"select_preview","session":42,"index":0}),
+            json!({"type":"upload_mirx","session":42,"request":11,"mirx_b64":"AQID"}),
+            json!({"type":"select_preview","session":42,"request":12,"index":0}),
         ] {
             let cmd: ClientCmd = serde_json::from_value(payload).unwrap();
             assert!(cmd.matches_session(42));
@@ -938,6 +968,18 @@ mod tests {
             serde_json::from_value::<ClientCmd>(json!({"type":"upload_mirx","mirx_b64":"AA=="}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn activation_receipts_echo_the_requested_session_request_and_entry() {
+        for kind in ["module_status", "preview_status"] {
+            let msg = activation_message(51, 27, 500, json!({"type":kind,"ok":false,"msg":"busy"}));
+            let got: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(
+                got,
+                json!({"type":kind,"ok":false,"msg":"busy","session":51,"request":27,"preview_idx":500})
+            );
+        }
     }
 
     #[test]

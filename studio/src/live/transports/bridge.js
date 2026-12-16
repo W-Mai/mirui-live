@@ -26,10 +26,12 @@ export const bridgeTransport = {
     let closed = false;
     let session = 0;
     let pending = null;
+    let activation = null;
     let request = crypto.getRandomValues(new Uint32Array(1))[0];
 
     function reset() {
       session = 0;
+      activation = null;
       if (pending) {
         clearTimeout(pending.timer);
         pending.reject(new Error('Device session changed'));
@@ -60,6 +62,13 @@ export const bridgeTransport = {
       }
     };
 
+    function activate(command, valid) {
+      if (!session || ws?.readyState !== WebSocket.OPEN || (valid && !valid())) return;
+      request = (request + 1) >>> 0;
+      activation = { request, valid };
+      sendJson({ ...command, session, request });
+    }
+
     // A standalone preview has no bridge. Only the bridge's own HTTP
     // server advertises a WebSocket port. An explicit selection can still
     // connect from a separate development server.
@@ -83,8 +92,8 @@ export const bridgeTransport = {
       ws.onopen = () => {
         if (socket !== ws) return;
         opened = true;
-        sendJson({ type: 'rescan_port' });
-        sendJson({ type: 'ping' });
+        // The bridge announces its current session as soon as we attach.
+        // Only an explicit reconnect should reopen the device.
       };
 
       ws.onmessage = (ev) => {
@@ -97,6 +106,12 @@ export const bridgeTransport = {
         }
         if ((msg?.type === 'render_status' || msg?.type === 'log') && (!session || msg.session !== session)) return;
         if (msg?.type === 'caps_manifest') return acceptPage(msg);
+        if (msg?.type === 'module_status' || msg?.type === 'preview_status') {
+          if (!activation || msg.session !== session || msg.request !== activation.request) return;
+          const { valid } = activation;
+          activation = null;
+          if (valid && !valid()) return;
+        }
         if (msg?.type === 'serial_status' && !msg.connected) reset();
         if (msg?.type === 'welcome') {
           if (session && msg.session === session) return;
@@ -157,17 +172,17 @@ export const bridgeTransport = {
       }),
       uploadMirx: (bytes, opts = {}) => {
         if (!session || session !== opts.session || !opts.beforeBegin?.()) return;
-        sendJson({
+        activate({
           type: 'upload_mirx',
-          session,
+          token: opts.token,
           mirx_b64: bytesToBase64(bytes),
           preview_idx: opts.previewIdx ?? 0,
           dark: Boolean(opts.dark ?? true),
           theme: opts.themeId || 'studio',
           force: Boolean(opts.force),
-        });
+        }, opts.valid);
       },
-      selectPreview: (index) => sendJson({ type: 'select_preview', index, session }),
+      selectPreview: (index, valid) => activate({ type: 'select_preview', index }, valid),
       setTheme: (dark, theme) => sendJson({ type: 'set_theme', dark: Boolean(dark), theme: theme || 'studio' }),
       setColorToken: (name, r, g, b, a = 255) => sendJson({ type: 'set_color_token', name, r, g, b, a }),
       resetColorTokens: () => sendJson({ type: 'reset_color_tokens' }),

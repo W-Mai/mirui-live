@@ -40,11 +40,12 @@ test('the bridge binds manifest queries, uploads and preview selection to the sa
     link.uploadMirx(bytes, { session: 1, beforeBegin: () => true });
     link.uploadMirx(bytes, { session: 2, beforeBegin: () => false });
     assert.equal(ws.sent.at(-1).type, 'query_caps');
-    link.uploadMirx(bytes, { session: 2, beforeBegin: () => true });
+    link.uploadMirx(bytes, { session: 2, token: 'preset:pace', beforeBegin: () => true });
+    assert.equal(ws.sent.at(-1).token, 'preset:pace');
     assert.equal(ws.sent.at(-1).mirx_b64, 'AAH+/w==');
     assert.equal(ws.sent.at(-1).session, 2);
     link.selectPreview(3);
-    assert.deepEqual(ws.sent.at(-1), { type: 'select_preview', session: 2, index: 3 });
+    assert.deepEqual(ws.sent.at(-1), { type: 'select_preview', session: 2, index: 3, request: (request + 2) >>> 0 });
     welcome(2);
     assert.equal(events.length, 2);
     const report = { type: 'render_status', session: 2, error: 'device diagnostic' };
@@ -71,12 +72,12 @@ test('the bridge binds manifest queries, uploads and preview selection to the sa
   }
 });
 
-function setupBridge(t) {
+function setupBridge(t, emit = () => {}) {
   const previous = { window: globalThis.window, WebSocket: globalThis.WebSocket };
   Socket.last = null;
   globalThis.window = { location: { hostname: '127.0.0.1' } };
   globalThis.WebSocket = Socket;
-  const link = bridgeTransport.create(() => {});
+  const link = bridgeTransport.create(emit);
   t.after(async () => {
     await link.disconnect();
     Object.assign(globalThis, previous);
@@ -110,6 +111,9 @@ test('a bridge-served Studio uses the advertised port and retries a dropped conn
   const first = Socket.last;
   assert.equal(first.url, 'ws://127.0.0.1:4321');
   first.onopen();
+  assert.deepEqual(first.sent, [], 'attaching a tab must not tear down the session just announced');
+  await link.reconnect();
+  assert.deepEqual(first.sent, [{ type: 'rescan_port' }]);
   first.close();
   first.onclose();
   assert.equal(schedule.mock.callCount(), 1);
@@ -131,4 +135,32 @@ test('late discovery cannot reopen a bridge after switching transports', async t
   resolve(new Response(null, { headers: { 'Mirui-Live-Bridge': '4174' } }));
   await starting;
   assert.equal(Socket.last, null);
+});
+
+test('only the current activation in this tab can acknowledge a module or preview', async t => {
+  const events = [];
+  const link = setupBridge(t, msg => events.push(msg));
+  await link.connect();
+  const ws = Socket.last;
+  const session = 5;
+  ws.emit({ type: 'welcome', session });
+  const upload = token => {
+    link.uploadMirx(Uint8Array.of(7), { session, token, beforeBegin: () => true });
+    return { type: 'module_status', session, request: ws.sent.at(-1).request, ok: true, preview_idx: 0 };
+  };
+  const old = upload('preset:pace');
+  const latest = upload('project:today');
+  ws.emit(old);
+  ws.emit({ ...latest, session: 4 });
+  ws.emit(latest);
+  ws.emit(latest);
+  assert.deepEqual(events.slice(1), [latest]);
+  let current = true;
+  link.selectPreview(3, () => current);
+  current = false;
+  ws.emit({ type: 'preview_status', session, request: ws.sent.at(-1).request, ok: true, preview_idx: 3 });
+  link.selectPreview(1);
+  const fail = { type: 'preview_status', session, request: ws.sent.at(-1).request, ok: false, preview_idx: 1 };
+  ws.emit(fail);
+  assert.deepEqual(events.slice(1), [latest, fail]);
 });
