@@ -102,7 +102,7 @@
 
 ## ESP32-C3 上的固件与模块体积
 
-参考板使用 128×128 RGB565 屏，无 PSRAM。下表记录 Rust 1.100.1、`riscv32imc-unknown-none-elf`、`opt-level = "z"` 和 `lto = "fat"` 下由 espflash 4.7.0 生成的应用镜像。所有版本都保留完整软件绘制。链接路径和工具链可能造成小幅差异。
+参考板使用 128×128 RGB565 屏，无 PSRAM。下表是接入 Flash 暂存之前的基线，记录 Rust 1.100.1、`riscv32imc-unknown-none-elf`、`opt-level = "z"` 和 `lto = "fat"` 下由 espflash 4.7.0 生成的应用镜像。所有版本都保留完整软件绘制。链接路径和工具链可能造成小幅差异。
 
 | 固件中可用的原生调用 | USB + BLE | 纯 USB |
 | --- | ---: | ---: |
@@ -120,9 +120,11 @@
 | Radar Pulse | 5,192 B | 9 |
 | Wave Scope | 5,012 B | 9 |
 
-双链路和纯 USB 固件的堆分别为 275 KiB 和 252 KiB。帧缓冲占 32 KiB，字体缓存上限分别为 16 KiB 和 24 KiB。`VmLimits::mcu_standard()` 允许 512 个值栈槽，每个模块的字符串和向量各有 8 KiB 预算。超过 2,048 条指令的模块直接从已校验的缓冲区执行。
+双链路和纯 USB 固件的堆分别为 272 KiB 和 252 KiB。帧缓冲占 32 KiB，字体缓存上限分别为 16 KiB 和 24 KiB。`VmLimits::mcu_standard()` 允许 512 个值栈槽，每个模块的字符串和向量各有 8 KiB 预算。超过 2,048 条指令的模块直接从已校验的缓冲区执行。
 
-设备握手时公布的单个 MIRX 应用上限为 **64 KiB**。新分配接收缓冲时，除包体外还要有 24 KiB 的可用堆余量。包体达到 32 KiB 时，接收端会在堆空间允许时尝试预留完整的 64 KiB。后续版本变大时，预览可以暂停并借出这块缓冲，传输失败时恢复原应用。实际能否载入还取决于界面占用和连续内存大小。
+参考板识别到随固件提供的分区表并成功打开存储后，握手上报单个 MIRX 应用上限 **128 KiB**。16 KiB 以内的包优先用 RAM，较大的包直接分块写入空闲 Flash 槽。VM 从映射的字节执行，旧版本保留至候选预览成功出帧。Flash 用于热更新的暂存，重启后设备回到等待连接界面。
+
+存储不可用时，设备只接收 RAM 包，握手上限为 **64 KiB**。两种路径都需要给界面和运行时留出足够堆空间。单个函数最多 2,048 条指令，整包最多 32,768 条，控制流校验临时空间最多 12 KiB。
 
 在 Studio 打开 **Pace**，128 × 128 屏幕可选 **Pace Mini**。点计时器上方的 **Activity**，打开第二条记录 **Hill repeats**，再点 **Use 41m** 就能把目标设为 41 分钟。宽屏左侧保留码表和控制按钮，右侧可查看列表、训练详情和编辑目标。两个预览共享同一次跑步的数据。
 
@@ -137,11 +139,10 @@ mircc native-profile dist/*.mirx --out firmware/src/device.rs
 mircc inspect firmware/src/device.rs
 ```
 
-在 [firmware/src/main.rs](firmware/src/main.rs) 中用下列调用替换原有的 `live.attach` 调用链，再按快速开始中的步骤构建固件。
+在 [firmware/src/main.rs](firmware/src/main.rs) 中用下列调用替换 `let vm = live.attach(&mut app);`，保留下方的校验和 VM 预算，再按快速开始中的步骤构建固件。
 
 ```rust
-live.attach_with_profile(&mut app, include!("device.rs"))
-    .set_vm_limits(VmLimits::mcu_standard());
+let vm = live.attach_with_profile(&mut app, include!("device.rs"));
 ```
 
 原有编号和命名空间指纹保持不变。只用到已选调用的新模块可以直接加载。增加调用或更新接口定义后，重新生成选表并构建固件。连接后 Studio 会读取实际安装的调用，遇到缺失调用时仍可在浏览器本地预览。
@@ -191,9 +192,11 @@ espflash flash --partition-table partitions.csv --target-app-partition factory t
 
 4 MiB 参考板使用随附的分区表。NVS 和 PHY 位置保持不变，`0x10000..0x3b0000` 留给固件，尾部划出元数据区和两个 128 KiB 数据槽。其他板子更换分区前，请核对原布局并备份相应区域中的数据。
 
+合并镜像只用于空白板。更新已有设备时用上面的 ELF 命令，整段写入合并镜像会覆盖引导区与应用之间的数据。
+
 默认固件同时支持 USB 和 BLE。只用 USB 时，在 `firmware` 目录执行 `cargo build --release --no-default-features`。
 
-USB 和蓝牙独立解码。完整的 `Hello` 会将控制权交给发起握手的端口，丢弃未传完的模块，保留正在运行的预览。切回另一端口或断线重连时，先重新握手。双链路固件分配 275 KiB 堆，给主栈预留至少 32 KiB。纯 USB 版使用 252 KiB 堆。
+USB 和蓝牙独立解码。完整的 `Hello` 会将控制权交给发起握手的端口，丢弃未传完的模块，保留正在运行的预览。切回另一端口或断线重连时，先重新握手。双链路固件分配 272 KiB 堆，给主栈预留至少 32 KiB。纯 USB 版使用 252 KiB 堆。
 
 #### 可选 I²S 音频
 

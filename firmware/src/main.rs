@@ -27,7 +27,7 @@ use mirui::ui::layout::{AlignItems, JustifyContent};
 use mirui_live::device::{LiveHost, LiveLimits, LivePollReport, LivePreview};
 #[cfg(not(feature = "ble"))]
 use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME};
-use mirvm::VmLimits;
+use mirvm::{VerifyLimits, VmLimits};
 
 #[cfg(feature = "audio")]
 mod audio;
@@ -211,6 +211,27 @@ fn init_display(
     lcd
 }
 
+/// Keep frequent small edits in RAM. With two mapped slots the running
+/// program need not share its receive buffer with the next upload.
+fn device_host<L: mirui_live::wire::LiveLink>(
+    link: L,
+    flash: esp_hal::peripherals::FLASH<'static>,
+    window_size: u8,
+) -> LiveHost<L> {
+    const RAM_UPLOAD: usize = 16 * 1024;
+    let mut limits = LiveLimits::mcu_256k();
+    limits.window_size = window_size;
+    let mut live = LiveHost::new(link)
+        .with_device_name(DEVICE_NAME)
+        .with_free_heap_fn(|| esp_alloc::HEAP.free())
+        .with_theme_resolver(palette::studio);
+    if let Ok(storage) = mirui_live_esp32c3::open(flash) {
+        limits.max_module_bytes = mirui_live_esp32c3::CAPACITY;
+        live = live.with_module_storage(storage, RAM_UPLOAD);
+    }
+    live.with_limits(limits)
+}
+
 fn build_preview<L, F>(
     live: &mut LiveHost<L>,
     surface: FramebufSurface<F>,
@@ -239,8 +260,15 @@ where
     app.with_default_systems();
 
     app.add_resource(MonoClock::manual(0));
-    live.attach(&mut app)
-        .set_vm_limits(VmLimits::mcu_standard());
+    let vm = live.attach(&mut app);
+    // The control-flow verifier uses at most six bytes per instruction
+    // of the largest function. Keep that temporary buffer within 12 KiB.
+    vm.limits = VerifyLimits {
+        max_function_instructions: 2048,
+        max_instructions: 32768,
+        ..VerifyLimits::default()
+    };
+    vm.set_vm_limits(VmLimits::mcu_standard());
 
     app
 }
@@ -304,7 +332,7 @@ async fn main(spawner: Spawner) {
     // Module mounting and radio interrupts share the main stack. Leave
     // at least 32 KiB even with the optional MIRX API linked.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 211 * 1024);
+    esp_alloc::heap_allocator!(size: 208 * 1024);
 
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
@@ -320,15 +348,7 @@ async fn main(spawner: Spawner) {
     );
     let link = dual::DualLink::new(usb_stream, ble::BleNusStream::new());
 
-    let mut limits = LiveLimits::mcu_256k();
-    limits.window_size = 6;
-
-    let mut live = LiveHost::new(link)
-        .with_device_name(DEVICE_NAME)
-        .with_token("playground")
-        .with_limits(limits)
-        .with_free_heap_fn(|| esp_alloc::HEAP.free())
-        .with_theme_resolver(palette::studio);
+    let mut live = device_host(link, peripherals.FLASH, 6);
 
     let lcd = init_display(
         peripherals.SPI2,
@@ -396,12 +416,7 @@ fn main() -> ! {
     );
     let link = CobsLink::<_, DEFAULT_MAX_ENCODED_FRAME>::new(usb_stream);
 
-    let mut live = LiveHost::new(link)
-        .with_device_name(DEVICE_NAME)
-        .with_token("playground")
-        .with_limits(LiveLimits::mcu_256k())
-        .with_free_heap_fn(|| esp_alloc::HEAP.free())
-        .with_theme_resolver(palette::studio);
+    let mut live = device_host(link, peripherals.FLASH, 4);
 
     let lcd = init_display(
         peripherals.SPI2,

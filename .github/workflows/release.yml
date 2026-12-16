@@ -90,7 +90,10 @@ jobs:
           mkdir -p ../dist
           ELF="target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3"
           cp "$ELF" "../dist/mirui-live-esp32c3-${TAG}.elf"
-          espflash save-image --chip esp32c3 --merge "$ELF" "../dist/mirui-live-esp32c3-${TAG}-merged.bin"
+          cp partitions.csv "../dist/mirui-live-esp32c3-${TAG}-partitions.csv"
+          espflash save-image --chip esp32c3 --merge --skip-padding \
+            --partition-table partitions.csv --target-app-partition factory \
+            "$ELF" "../dist/mirui-live-esp32c3-${TAG}-merged.bin"
 
       - uses: actions/upload-artifact@v4
         with:

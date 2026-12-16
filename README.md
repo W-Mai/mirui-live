@@ -108,7 +108,7 @@ Bluetooth advertisement and Live handshake use this name. Keep it within 29 UTF-
 with Bluetooth enabled, or 48 bytes for USB alone. Studio discovers Bluetooth devices by
 service UUID and displays the name reported by the current connection.
 
-The reference board has a 128×128 RGB565 display and no PSRAM. These application images came from espflash 4.7.0 with Rust 1.100.1 targeting `riscv32imc-unknown-none-elf`, `opt-level = "z"` and `lto = "fat"`. All four builds use the full software renderer. Build paths and toolchain versions can change the exact sizes.
+The reference board has a 128×128 RGB565 display and no PSRAM. These baseline images predate flash staging and came from espflash 4.7.0 with Rust 1.100.1 targeting `riscv32imc-unknown-none-elf`, `opt-level = "z"` and `lto = "fat"`. All four builds use the full software renderer. Build paths and toolchain versions can change the exact sizes.
 
 | Native calls installed in the firmware | USB + BLE | USB only |
 | --- | ---: | ---: |
@@ -126,9 +126,11 @@ Selecting the calls used by the four ESP examples saves **1,155,824 B** on the d
 | Radar Pulse | 5,192 B | 9 |
 | Wave Scope | 5,012 B | 9 |
 
-The dual transport and USB-only builds have 275 KiB and 252 KiB of heap respectively. The framebuffer uses 32 KiB. The font cache limits are 16 KiB and 24 KiB respectively. `VmLimits::mcu_standard()` allows 512 value stack slots and separate 8 KiB budgets for strings and vectors per module. The MCU loads modules with more than 2,048 instructions directly from the verified buffer.
+The dual transport and USB-only builds have 272 KiB and 252 KiB of heap respectively. The framebuffer uses 32 KiB. The font cache limits are 16 KiB and 24 KiB respectively. `VmLimits::mcu_standard()` allows 512 value stack slots and separate 8 KiB budgets for strings and vectors per module. The MCU loads modules with more than 2,048 instructions directly from the verified buffer.
 
-The device advertises a **64 KiB** limit per MIRX application. A fresh allocation also needs 24 KiB of free heap beyond the payload. For packages of 32 KiB or more, the receiver tries to reserve the full 64 KiB when the heap has room. A suspended preview can lend this allocation to a larger edit and restore the previous package if the upload fails. Large applications still need enough memory for their UI and a contiguous allocation during reload.
+With the supplied partition table and working storage, the device advertises **128 KiB** per MIRX application. Packages up to 16 KiB prefer RAM. Larger packages stream into a free flash slot. The VM runs from mapped bytes and keeps the previous revision until the candidate preview presents a frame. Flash holds staging data. After reboot the board waits for a new connection.
+
+If storage cannot open, the device advertises **64 KiB** and accepts uploads in RAM only. Both paths need heap for the UI and runtime. The verifier limits each function to 2,048 instructions and the module to 32,768 instructions, bounding control-flow scratch space at 12 KiB.
 
 Open **Pace** in Studio. Select **Pace Mini** for the 128 × 128 display. Tap **Activity** above the timer, open a run and tap **Use 41m** on Hill repeats to set a new goal. In landscape, the timer and controls stay on the left while the list, run details and goal editor share the right pane. Both previews share the same run.
 
@@ -143,11 +145,10 @@ mircc native-profile dist/*.mirx --out firmware/src/device.rs
 mircc inspect firmware/src/device.rs
 ```
 
-In [firmware/src/main.rs](firmware/src/main.rs), replace the existing `live.attach` chain with the following call and build the firmware as shown in the quick start.
+In [firmware/src/main.rs](firmware/src/main.rs), replace `let vm = live.attach(&mut app);` with the call below, keep the verification and VM limits and build the firmware as shown in the quick start.
 
 ```rust
-live.attach_with_profile(&mut app, include!("device.rs"))
-    .set_vm_limits(VmLimits::mcu_standard());
+let vm = live.attach_with_profile(&mut app, include!("device.rs"));
 ```
 
 The profile preserves local IDs and namespace fingerprints. New modules that use a subset of those calls can load immediately. Regenerate the profile and rebuild the firmware after adding calls or changing API declarations. Studio reads the installed selection on connection and keeps the browser preview available when a call is missing.
@@ -197,9 +198,11 @@ espflash flash --partition-table partitions.csv --target-app-partition factory t
 
 Use the supplied partition table on the 4 MiB reference board. It keeps NVS and PHY in their original locations, reserves `0x10000..0x3b0000` for the firmware and provides a metadata region and two 128 KiB data slots. Verify the existing layout and back up any data in that range before changing partitions on another board.
 
+Use the merged image only on a blank board. For an existing board, use the ELF command above. A contiguous merged image overwrites the data between the bootloader and application.
+
 The default build supports USB and BLE. For USB only, use `cargo build --release --no-default-features`.
 
-Each port has its own frame decoder. A complete `Hello` switches control to that port and cancels any unfinished upload. The running preview stays visible. Send a fresh `Hello` when switching back or reconnecting. The dual build allocates 275 KiB of heap and reserves at least 32 KiB for the main stack. The USB-only build uses a 252 KiB heap.
+Each port has its own frame decoder. A complete `Hello` switches control to that port and cancels any unfinished upload. The running preview stays visible. Send a fresh `Hello` when switching back or reconnecting. The dual build allocates 272 KiB of heap and reserves at least 32 KiB for the main stack. The USB-only build uses a 252 KiB heap.
 
 #### Optional I²S audio
 
