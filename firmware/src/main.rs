@@ -37,7 +37,7 @@ mod dual;
 mod palette;
 mod serial;
 
-use board::{H, St7735, W};
+use board::{DEVICE_NAME, H, St7735, W};
 use serial::UsbSerialStream;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -131,7 +131,7 @@ fn esp_clock_ns() -> u64 {
 #[compose]
 fn splash_view() -> Entity {
     #[cfg(feature = "ble")]
-    let subtitle = "USB + BLE mirui-c3";
+    let subtitle = "USB + BLE";
     #[cfg(not(feature = "ble"))]
     let subtitle = "Waiting Host...";
 
@@ -151,7 +151,7 @@ fn splash_view() -> Entity {
                 text_color: ColorToken::Primary
             )
             Text (
-                "ESP32-C3 mirvm",
+                DEVICE_NAME,
                 font_size: 12,
                 text_color: ColorToken::OnSurface
             )
@@ -299,7 +299,7 @@ async fn main(spawner: Spawner) {
     limits.window_size = 6;
 
     let mut live = LiveHost::new(link)
-        .with_device_name("ESP32-C3 BLE")
+        .with_device_name(DEVICE_NAME)
         .with_token("playground")
         .with_limits(limits)
         .with_free_heap_fn(|| esp_alloc::HEAP.free())
@@ -320,7 +320,7 @@ async fn main(spawner: Spawner) {
     live.send_log(
         0,
         &alloc::format!(
-            "ESP32-C3 ready (USB+BLE) reset={reason:?} free={}",
+            "{DEVICE_NAME} ready (USB+BLE) reset={reason:?} free={}",
             esp_alloc::HEAP.free()
         ),
     );
@@ -359,7 +359,7 @@ fn main() -> ! {
     let link = CobsLink::<_, DEFAULT_MAX_ENCODED_FRAME>::new(usb_stream);
 
     let mut live = LiveHost::new(link)
-        .with_device_name("ESP32-C3")
+        .with_device_name(DEVICE_NAME)
         .with_token("playground")
         .with_limits(LiveLimits::mcu_256k())
         .with_free_heap_fn(|| esp_alloc::HEAP.free())
@@ -376,7 +376,7 @@ fn main() -> ! {
     );
     let mut preview = LivePreview::new(setup_app(lcd, &mut live), build_preview);
 
-    live.send_log(0, "ESP32-C3 mirui-live host ready");
+    live.send_log(0, "mirui-live host ready");
 
     loop {
         let frame_t0 = esp_clock_ns();

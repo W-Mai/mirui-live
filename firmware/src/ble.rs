@@ -18,8 +18,10 @@ use esp_radio::ble::controller::BleConnector;
 use mirui_live::wire::ByteStream;
 use trouble_host::prelude::*;
 
-/// Advertising / GAP device name (matches Studio's `{ namePrefix: 'mirui' }` filter).
-pub const BLE_DEVICE_NAME: &str = "mirui-c3";
+use crate::board::DEVICE_NAME;
+
+// A complete name occupies one scan response with a length and type byte.
+const _: () = assert!(DEVICE_NAME.len() <= 29);
 
 /// Nordic UART Service 128-bit UUID (`6e400001-b5a3-f393-e0a9-e50e24dcca9e`) in BLE little-endian order.
 const NUS_SERVICE_UUID_LE: [u8; 16] = [
@@ -156,7 +158,7 @@ pub async fn ble_task(bt: BT<'static>) {
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
 
-    let server = match MiruiGattServer::new_default(BLE_DEVICE_NAME) {
+    let server = match MiruiGattServer::new_default(DEVICE_NAME) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -173,7 +175,7 @@ pub async fn ble_task(bt: BT<'static>) {
 
     let mut scan_data = [0u8; 31];
     let scan_len = AdStructure::encode_slice(
-        &[AdStructure::CompleteLocalName(BLE_DEVICE_NAME.as_bytes())],
+        &[AdStructure::CompleteLocalName(DEVICE_NAME.as_bytes())],
         &mut scan_data,
     )
     .unwrap_or(0);

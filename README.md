@@ -103,6 +103,11 @@ Click the preview below to watch the full unedited hardware sync walkthrough on 
 
 ## ESP32-C3 firmware and module sizes
 
+Set `DEVICE_NAME` in [board.rs](firmware/src/board.rs) to name your board. The boot screen,
+Bluetooth advertisement and Live handshake use this name. Keep it within 29 UTF-8 bytes
+with Bluetooth enabled, or 48 bytes for USB alone. Studio discovers Bluetooth devices by
+service UUID and displays the name reported by the current connection.
+
 The reference board has a 128×128 RGB565 display and no PSRAM. These application images came from espflash 4.7.0 with Rust 1.100.1 targeting `riscv32imc-unknown-none-elf`, `opt-level = "z"` and `lto = "fat"`. All four builds use the full software renderer. Build paths and toolchain versions can change the exact sizes.
 
 | Native calls installed in the firmware | USB + BLE | USB only |

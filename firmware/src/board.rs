@@ -3,6 +3,10 @@ use esp_hal::gpio::Output;
 use mirui::prelude::PhysicalRect;
 use mirui_live::wire::{XrayRect, XrayState};
 
+/// Displayed at boot and reported to Studio on every transport.
+pub const DEVICE_NAME: &str = "ESP32-C3";
+const _: () = assert!(!DEVICE_NAME.is_empty() && DEVICE_NAME.len() <= 48);
+
 pub const W: u16 = 128;
 pub const H: u16 = 128;
 
