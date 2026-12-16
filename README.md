@@ -130,7 +130,7 @@ The dual transport and USB-only builds have 275 KiB and 252 KiB of heap respecti
 
 The device advertises a **64 KiB** limit per MIRX application. A fresh allocation also needs 24 KiB of free heap beyond the payload. For packages of 32 KiB or more, the receiver tries to reserve the full 64 KiB when the heap has room. A suspended preview can lend this allocation to a larger edit and restore the previous package if the upload fails. Large applications still need enough memory for their UI and a contiguous allocation during reload.
 
-In Studio, open **Pace** and select **Pace Mini** for the 128 × 128 display. The large and small previews share one timer and training goal. Try Resume, change the goal under Tune, and switch between the two displays.
+Open **Pace** in Studio. Select **Pace Mini** for the 128 × 128 display. Tap **Activity** above the timer, open a run and tap **Use 41m** on Hill repeats to set a new goal. In landscape, the timer and controls stay on the left while the list, run details and goal editor share the right pane. Both previews share the same run.
 
 At the first handshake after a cold boot, the four-example build reported 177,316 B of free heap over BLE on the dual transport image and 190,340 B on the USB-only image. These readings precede the first upload and cannot predict peak usage during reload.
 

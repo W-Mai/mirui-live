@@ -1,39 +1,30 @@
 use mirui::prelude::*;
-use mirui::ui::widgets::page_view::CreatePage;
 
-use crate::controls::slide;
-use crate::dashboard::dial;
-use crate::session::{Pace, Page};
+use crate::session::Pace;
 use crate::tune::{done, goal_slider};
 
-// The compact watch has two screens. A history selection belongs to the full watch.
-fn mini_route(page: Page) -> Page {
-    match page {
-        Page::Tune => Page::Tune,
-        _ => Page::Run,
-    }
-}
-
-#[event]
-fn mini_page(ev: event!(CreatePage<Page>), p: model!(Pace)) -> Entity {
-    match *ev.route() {
-        Page::Tune => ui! {
-            edit_goal (p)
-        },
-        _ => ui! {
-            dial (p, true)
-        },
-    }
+// Leave room for the curved edge of a round display.
+pub(crate) fn panel_inset(width: Fixed, height: Fixed) -> Padding {
+    let inset = ((width.min(height).to_int() - 104) / 4).clamp(2, 40);
+    Padding::hv(inset, if width > height { inset / 2 } else { inset })
 }
 
 #[compose]
-fn edit_goal(p: model!(Pace)) -> Entity {
+pub(crate) fn edit_goal(p: model!(Pace)) -> Entity {
     ui! {
         Column (
             frame: Dimension::FULL,
-            gap: 4,
-            padding: @(width, height) { Padding::all(((width.min(height).to_int() - 64) / 7).clamp(2, 42)) }
+            enter: SNAPPY.slide_px(0, 10).fade(),
+            align: AlignItems::Center,
+            row_gap: @height { (height / 18).clamp(3.into(), 16.into()) },
+            padding: @(width, height) { panel_inset(width, height) }
         ) {
+            Text (
+                "TIME GOAL",
+                visible: @height { height >= 142 },
+                text_color: ColorToken::OnSurfaceVariant,
+                font_size: 11
+            )
             Row (
                 grow: 1,
                 width: Dimension::FULL,
@@ -43,44 +34,31 @@ fn edit_goal(p: model!(Pace)) -> Entity {
                 Text (
                     "{} min",
                     id: "minutes",
-                    font_size: @height { if height < 88 { 11_u16 } else { 20_u16 } },
+                    font_size: @(width, height) { (width.min(height).to_int() / 6).clamp(11, 38) as u16 },
                     ${ p.goal() }
                 )
             }
             goal_slider (p, true)
+            Row (
+                visible: @height { height >= 190 },
+                width: Dimension::FULL,
+                justify: JustifyContent::SpaceBetween,
+                font_size: 10,
+                text_color: ColorToken::OnSurfaceVariant
+            ) {
+                Text ("20 MIN")
+                Text ("60 MIN")
+            }
             done (p, true)
         }
     }
 }
 
-#[compose(export)]
-pub fn face(p: model!(Pace)) -> Entity {
+#[preview(name = "Goal", size = (128, 128))]
+pub fn goal_preview(p: model!(Pace)) -> Entity {
     ui! {
-        PageView (
-            id: "pocket",
-            container: true,
-            bg_color: ColorToken::Surface,
-            page: $mini_route(p.page()),
-            transition: $slide(p.back(), 210)
-        ) on CreatePage(mini_page::callback(p))
-    }
-}
-
-#[preview(name = "Mini face", size = (128, 128))]
-pub fn face_preview(p: model!(Pace)) -> Entity {
-    ui! {
-        face (p)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mini_keeps_settings_but_returns_from_history_to_the_run() {
-        assert_eq!(mini_route(Page::Tune), Page::Tune);
-        assert_eq!(mini_route(Page::Session(1)), Page::Run);
-        assert_eq!(mini_route(Page::Activity), Page::Run);
+        Column (frame: Dimension::FULL, container: true, bg_color: ColorToken::Surface) {
+            edit_goal (p)
+        }
     }
 }
