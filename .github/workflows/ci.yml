@@ -70,6 +70,10 @@ jobs:
         with:
           workspaces: firmware -> target
 
+      - name: Test flash snapshots and interrupted writes on the host
+        working-directory: firmware
+        run: cargo test --locked --lib --no-default-features --target "$(rustc -vV | sed -n 's/^host: //p')"
+
       - name: Build both BLE configurations and check main stack space
         working-directory: firmware
         run: |

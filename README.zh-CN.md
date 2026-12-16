@@ -186,8 +186,10 @@ bun run build
 bash scripts/init-mirui-submodule.sh --rust
 cd firmware
 cargo build --release
-espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
+espflash flash --partition-table partitions.csv --target-app-partition factory target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 ```
+
+4 MiB 参考板使用随附的分区表。NVS 和 PHY 位置保持不变，`0x10000..0x3b0000` 留给固件，尾部划出元数据区和两个 128 KiB 数据槽。其他板子更换分区前，请核对原布局并备份相应区域中的数据。
 
 默认固件同时支持 USB 和 BLE。只用 USB 时，在 `firmware` 目录执行 `cargo build --release --no-default-features`。
 

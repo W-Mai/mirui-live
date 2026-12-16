@@ -1456,6 +1456,7 @@ dependencies = [
  "esp-hal",
  "esp-radio",
  "esp-rtos",
+ "esp32c3",
  "mirui",
  "mirui-live",
  "mirvm",

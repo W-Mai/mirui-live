@@ -192,8 +192,10 @@ Run each block from the repository root. The bridge and firmware use the same re
 bash scripts/init-mirui-submodule.sh --rust
 cd firmware
 cargo build --release
-espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
+espflash flash --partition-table partitions.csv --target-app-partition factory target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 ```
+
+Use the supplied partition table on the 4 MiB reference board. It keeps NVS and PHY in their original locations, reserves `0x10000..0x3b0000` for the firmware and provides a metadata region and two 128 KiB data slots. Verify the existing layout and back up any data in that range before changing partitions on another board.
 
 The default build supports USB and BLE. For USB only, use `cargo build --release --no-default-features`.
 
