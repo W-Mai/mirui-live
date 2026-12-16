@@ -587,7 +587,7 @@ pub fn probe_preview(state: model!(Probe)) -> Entity {
 
 const DEVICE_FRAMES = [
   { id: 'free', en: 'Free', zh: '自由', w: null, h: null, round: false },
-  { id: 'esp32', en: 'ESP32 128×128', zh: 'ESP32 128×128', w: 156, h: 156, round: false },
+  { id: 'esp32', en: 'ESP32 128×128', zh: 'ESP32 128×128', w: 128, h: 128, round: false },
   { id: 'watch', en: 'Watch', zh: '表盘', w: 240, h: 240, round: true },
   { id: 'handheld', en: '320×240', zh: '掌机', w: 320, h: 240, round: false },
   { id: 'bar', en: '480×160', zh: '条屏', w: 480, h: 160, round: false },
@@ -2408,8 +2408,8 @@ function pushEspXrayState(force = false) {
       nodes: xrayNodes.value,
       hovered: xrayHovered.value,
       selected: xraySelectedNode.value,
-      canvasW: canvas.value?.clientWidth || 156,
-      canvasH: canvas.value?.clientHeight || 156,
+      canvasW: canvas.value?.clientWidth || stageCanvasSize.value.w,
+      canvasH: canvas.value?.clientHeight || stageCanvasSize.value.h,
     },
     force,
   );

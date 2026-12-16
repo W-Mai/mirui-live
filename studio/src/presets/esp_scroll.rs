@@ -101,7 +101,7 @@ pub fn palette(state: model!(Lab)) -> Entity {
     }
 }
 
-#[preview(name = "Scroll Lab", size = (156, 156), theme = "dark")]
+#[preview(name = "Scroll Lab", size = (128, 128), theme = "dark")]
 pub fn preview(state: model!(Lab)) -> Entity {
     ui! {
         palette (state)

@@ -8,7 +8,7 @@
     "prebuild": "bash ../scripts/init-mirui-submodule.sh",
     "build": "vite build",
     "pretest": "bash ../scripts/init-mirui-submodule.sh",
-    "test": "node --test ../vendor/mirui/docs/.vitepress/theme/live/wire.test.mjs ../vendor/mirui/docs/.vitepress/theme/live/diagnostics.test.mjs src/live/transports/bridge.test.mjs"
+    "test": "node --test ../vendor/mirui/docs/.vitepress/theme/live/wire.test.mjs ../vendor/mirui/docs/.vitepress/theme/live/diagnostics.test.mjs src/live/transports/bridge.test.mjs tests/*.test.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",

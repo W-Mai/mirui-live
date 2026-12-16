@@ -126,7 +126,7 @@ pub fn lab(state: model!(LogLab)) -> Entity {
     }
 }
 
-#[preview(name = "Log Lab", size = (156, 156), theme = "dark")]
+#[preview(name = "Log Lab", size = (128, 128), theme = "dark")]
 pub fn preview(state: model!(LogLab)) -> Entity {
     ui! {
         lab (state)

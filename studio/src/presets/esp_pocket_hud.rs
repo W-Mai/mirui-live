@@ -135,8 +135,8 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
     }
 }
 
-#[preview(name = "Dark · 128×128", size = (156, 156), theme = "dark")]
-#[preview(name = "Light · 128×128", size = (156, 156), theme = "light")]
+#[preview(name = "Dark · 128×128", size = (128, 128), theme = "dark")]
+#[preview(name = "Light · 128×128", size = (128, 128), theme = "light")]
 pub fn hud_preview(state: model!(HudState)) -> Entity {
     ui! {
         hud_card (state)

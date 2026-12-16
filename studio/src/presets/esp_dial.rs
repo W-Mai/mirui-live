@@ -105,8 +105,8 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
     }
 }
 
-#[preview(name = "Dial · Dark", size = (156, 156), theme = "dark")]
-#[preview(name = "Dial · Light", size = (156, 156), theme = "light")]
+#[preview(name = "Dial · Dark", size = (128, 128), theme = "dark")]
+#[preview(name = "Dial · Light", size = (128, 128), theme = "light")]
 pub fn dial_preview(state: model!(DialState)) -> Entity {
     ui! {
         dial_card (state)

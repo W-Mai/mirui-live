@@ -134,8 +134,8 @@ pub fn radar_view(state: model!(RadarState)) -> Entity {
     }
 }
 
-#[preview(name = "Radar · Dark", size = (156, 156), theme = "dark")]
-#[preview(name = "Radar · Light", size = (156, 156), theme = "light")]
+#[preview(name = "Radar · Dark", size = (128, 128), theme = "dark")]
+#[preview(name = "Radar · Light", size = (128, 128), theme = "light")]
 pub fn radar_preview(state: model!(RadarState)) -> Entity {
     ui! {
         radar_view (state)
