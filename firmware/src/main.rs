@@ -24,11 +24,13 @@ use mirui::render::font::{Font, FontManager, FontToken};
 use mirui::render::texture::ColorFormat;
 use mirui::surface::framebuf::FramebufSurface;
 use mirui::ui::layout::{AlignItems, JustifyContent};
-use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
+use mirui_live::device::{LiveHost, LiveLimits, LivePollReport, LivePreview};
 #[cfg(not(feature = "ble"))]
 use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME};
 use mirvm::VmLimits;
 
+#[cfg(feature = "audio")]
+mod audio;
 #[cfg(feature = "ble")]
 mod ble;
 mod board;
@@ -243,16 +245,16 @@ where
     app
 }
 
-fn setup_app<L>(
+fn display_surface<L>(
     mut lcd: Display,
-    live: &mut LiveHost<L>,
-) -> App<FramebufSurface<impl FnMut(&[u8], PhysicalRect) + use<L>>>
+    live: &LiveHost<L>,
+) -> FramebufSurface<impl FnMut(&[u8], PhysicalRect) + use<L>>
 where
     L: mirui_live::wire::LiveLink,
 {
     mirui::core::time::set_clock(esp_clock_ns);
     let xray_for_flush = live.xray_shared();
-    let surface = FramebufSurface::with_format(
+    FramebufSurface::with_format(
         W,
         H,
         ColorFormat::RGB565Swapped,
@@ -260,17 +262,40 @@ where
             let xray = xray_for_flush.borrow();
             lcd.push_region_with_xray(buf, W, area, &xray);
         },
-    );
+    )
+}
 
+fn start_preview<L, F>(
+    surface: FramebufSurface<F>,
+    live: &mut LiveHost<L>,
+    #[cfg(feature = "audio")] speaker: audio::Speaker,
+) -> impl FnMut(&mut LiveHost<L>, u64) -> LivePollReport + use<L, F>
+where
+    L: mirui_live::wire::LiveLink,
+    F: FnMut(&[u8], PhysicalRect),
+{
+    #[cfg(feature = "audio")]
+    let output = speaker.clone();
+    #[cfg(feature = "audio")]
+    let build_preview = move |host: &mut LiveHost<L>, surface| {
+        let mut app = build_preview(host, surface);
+        app.add_plugin(output.plugin());
+        app
+    };
     let mut app = build_preview(live, surface);
-
     let root = app.spawn_root().id();
     app.compose(root, splash_view());
     let _ = app.prepare_text_layout();
     app.step();
     let _ = app.render();
 
-    app
+    let mut preview = LivePreview::new(app, build_preview);
+    move |live, now| {
+        let report = preview.tick(live, now);
+        #[cfg(feature = "audio")]
+        speaker.pump();
+        report
+    }
 }
 
 #[cfg(feature = "ble")]
@@ -314,7 +339,20 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO3,
         peripherals.GPIO2,
     );
-    let mut preview = LivePreview::new(setup_app(lcd, &mut live), build_preview);
+    #[cfg(feature = "audio")]
+    let speaker = audio::Speaker::new(
+        peripherals.I2S0,
+        peripherals.DMA_CH0,
+        peripherals.GPIO0,
+        peripherals.GPIO1,
+        peripherals.GPIO10,
+    );
+    let mut tick = start_preview(
+        display_surface(lcd, &live),
+        &mut live,
+        #[cfg(feature = "audio")]
+        speaker,
+    );
 
     let reason = esp_hal::system::reset_reason();
     live.send_log(
@@ -328,7 +366,7 @@ async fn main(spawner: Spawner) {
     loop {
         let frame_t0 = esp_clock_ns();
         live.link_mut().set_ble_connection(ble::connection_id());
-        let report = preview.tick(&mut live, frame_t0);
+        let report = tick(&mut live, frame_t0);
         if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;
             if elapsed_us > 0 {
@@ -374,13 +412,26 @@ fn main() -> ! {
         peripherals.GPIO3,
         peripherals.GPIO2,
     );
-    let mut preview = LivePreview::new(setup_app(lcd, &mut live), build_preview);
+    #[cfg(feature = "audio")]
+    let speaker = audio::Speaker::new(
+        peripherals.I2S0,
+        peripherals.DMA_CH0,
+        peripherals.GPIO0,
+        peripherals.GPIO1,
+        peripherals.GPIO10,
+    );
+    let mut tick = start_preview(
+        display_surface(lcd, &live),
+        &mut live,
+        #[cfg(feature = "audio")]
+        speaker,
+    );
 
     live.send_log(0, "mirui-live host ready");
 
     loop {
         let frame_t0 = esp_clock_ns();
-        let report = preview.tick(&mut live, frame_t0);
+        let report = tick(&mut live, frame_t0);
         if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;
             if elapsed_us > 0 {

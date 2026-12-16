@@ -193,6 +193,14 @@ espflash flash target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 
 USB 和蓝牙独立解码。完整的 `Hello` 会将控制权交给发起握手的端口，丢弃未传完的模块，保留正在运行的预览。切回另一端口或断线重连时，先重新握手。双链路固件分配 275 KiB 堆，给主栈预留至少 32 KiB。纯 USB 版使用 252 KiB 堆。
 
+#### 可选 I²S 音频
+
+在 Studio 打开「三音琴」，点按 C、E 或 G 即可解锁浏览器音频并试听。第二个音比第一个晚 80 毫秒响起。
+
+默认固件不占用音频引脚。要在实机播放同一示例，先确认板卡引脚分配和音频模块供电要求，再把外接 Philips I²S DAC 或功放的 BCLK、WS、DIN 分别接到 GPIO0、GPIO1、GPIO10 并共地。在 `firmware/` 下执行 `cargo build --release --features audio`，仅用 USB 时加 `--no-default-features`。
+
+开启后设备会提供 `mirui_audio`。后端以 16 kHz 混合 4 个声部，左右声道输出相同的 16 位有符号采样。2 KiB DMA 缓冲区可容纳 32 毫秒音频。示例直接调用 `AudioHandle::tone`，音效库默认为空。按编号播放音效时，在 `firmware/src/audio.rs` 的 `BANK` 中定义音效。
+
 ### 3. 启动桥接服务并打开 Studio
 
 ```bash

@@ -5,6 +5,7 @@ edition = "2024"
 
 [features]
 default = ["ble"]
+audio = ["mirvm/audio"]
 ble = [
     "dep:esp-rtos",
     "dep:esp-radio",

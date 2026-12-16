@@ -199,6 +199,23 @@ The default build supports USB and BLE. For USB only, use `cargo build --release
 
 Each port has its own frame decoder. A complete `Hello` switches control to that port and cancels any unfinished upload. The running preview stays visible. Send a fresh `Hello` when switching back or reconnecting. The dual build allocates 275 KiB of heap and reserves at least 32 KiB for the main stack. The USB-only build uses a 252 KiB heap.
 
+#### Optional I²S audio
+
+Open **Chimes** in Studio and tap C, E or G to hear the browser preview. The first
+gesture unlocks Web Audio. A second voice enters 80 ms after the first.
+
+The reference firmware leaves the audio pins unused by default. To play the same
+demo through an external Philips I²S DAC or amplifier, connect BCLK to GPIO0,
+WS to GPIO1, DIN to GPIO10 and share ground. Check the board pinout and the
+output module's supply requirements before connecting it. Build from `firmware/`
+with `cargo build --release --features audio`. USB-only builds can add
+`--no-default-features`.
+
+This enables `mirui_audio` on the device. The output mixes four voices at 16 kHz
+and sends identical signed 16-bit samples to both channels. A 2 KiB DMA buffer
+holds 32 ms of audio. The example uses `AudioHandle::tone` and an empty cue bank.
+For named cues, populate `BANK` in `firmware/src/audio.rs`.
+
 ### 3. Run the Host Bridge & Open Studio
 
 ```bash
