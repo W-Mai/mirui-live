@@ -737,6 +737,8 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
+const WS_PORT: u16 = 4174;
+
 fn handle_http(mut stream: TcpStream, web_root: &Path) {
     let mut req = [0u8; 2048];
     let n = match stream.read(&mut req) {
@@ -766,11 +768,13 @@ fn handle_http(mut stream: TcpStream, web_root: &Path) {
         Ok(body) => {
             let ct = content_type(&file_path);
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nMirui-Live-Bridge: {WS_PORT}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = stream.write_all(header.as_bytes());
-            let _ = stream.write_all(&body);
+            if !req_str.starts_with("HEAD ") {
+                let _ = stream.write_all(&body);
+            }
         }
         Err(_) => {
             let _ =
@@ -818,7 +822,7 @@ fn main() {
     let worker_uri = transport_uri.clone();
     thread::spawn(move || transport_worker(cmd_rx, worker_clients, worker_uri));
 
-    let ws_listener = TcpListener::bind("127.0.0.1:4174").expect("bind WS 127.0.0.1:4174");
+    let ws_listener = TcpListener::bind(("127.0.0.1", WS_PORT)).expect("bind local WebSocket");
     let ws_clients = Arc::clone(&clients);
     thread::spawn(move || {
         for incoming in ws_listener.incoming().flatten() {
@@ -832,7 +836,7 @@ fn main() {
     eprintln!("========================================================");
     eprintln!("  mirui-live Studio Bridge (v0.2 · mirui-live extension)");
     eprintln!("  Web UI    : http://127.0.0.1:4173");
-    eprintln!("  WS API    : ws://127.0.0.1:4174");
+    eprintln!("  WS API    : ws://127.0.0.1:{WS_PORT}");
     eprintln!("  Transport : {transport_uri}");
     eprintln!("  Static    : {}", web_root.display());
     eprintln!("========================================================");
@@ -846,6 +850,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_can_discover_the_websocket_port_without_downloading_the_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_http(stream, Path::new("../studio"));
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        server.join().unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            headers
+                .lines()
+                .any(|line| line == format!("Mirui-Live-Bridge: {WS_PORT}"))
+        );
+        assert!(body.is_empty());
+    }
 
     #[test]
     fn device_logs_keep_the_session_and_mirui_level() {

@@ -204,6 +204,8 @@ cargo run --release
 
 Open **`http://127.0.0.1:4173`** in your browser. As soon as an ESP32-C3 running `mirui-live-esp32c3` is plugged in via USB, the bridge auto-connects and starts live syncing!
 
+Studio checks the response to `HEAD /` for the `Mirui-Live-Bridge` port before connecting automatically. When serving Studio separately, choose **Device → Local Bridge (WS)** to connect to the bridge on port 4174.
+
 Studio checks the final package length and installed native calls before each transfer. An incompatible package stays in the local preview. The connection menu shows the missing IDs and lets you retry a failed query. On devices without native manifests, only a manual size-checked transfer is available.
 
 The bridge includes a numeric `session` in `welcome`. A `query_caps` command sends that number and a `request` ID. The `caps_manifest` reply echoes both with either `manifest_b64` or `error`. Keep the bytes intact to preserve 64-bit fingerprints. Include the current session in `upload_mirx` and `select_preview` commands.

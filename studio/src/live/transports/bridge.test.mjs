@@ -8,7 +8,7 @@ class Socket {
   static last;
   sent = [];
   readyState = Socket.OPEN;
-  constructor() { Socket.last = this; }
+  constructor(url) { this.url = url; Socket.last = this; }
   send(json) { this.sent.push(JSON.parse(json)); }
   emit(data) { this.onmessage({ data: JSON.stringify(data) }); }
   close() { this.readyState = 3; }
@@ -69,4 +69,66 @@ test('the bridge binds manifest queries, uploads and preview selection to the sa
     await link.disconnect();
     Object.assign(globalThis, prev);
   }
+});
+
+function setupBridge(t) {
+  const previous = { window: globalThis.window, WebSocket: globalThis.WebSocket };
+  Socket.last = null;
+  globalThis.window = { location: { hostname: '127.0.0.1' } };
+  globalThis.WebSocket = Socket;
+  const link = bridgeTransport.create(() => {});
+  t.after(async () => {
+    await link.disconnect();
+    Object.assign(globalThis, previous);
+  });
+  return link;
+}
+
+test('a standalone preview stays offline until the user selects the bridge', async t => {
+  const link = setupBridge(t);
+  t.mock.method(globalThis, 'fetch', async () => new Response(null));
+  const schedule = t.mock.method(globalThis, 'setTimeout', () => 1);
+  await link.connect({ interactive: false });
+  assert.equal(Socket.last, null);
+  await link.connect({ interactive: true });
+  const first = Socket.last;
+  assert.equal(first.url, 'ws://127.0.0.1:4174');
+  first.close();
+  first.onclose();
+  assert.equal(schedule.mock.callCount(), 0, 'a refused connection must not start a retry loop');
+  await link.reconnect();
+  assert.notEqual(Socket.last, first);
+});
+
+test('a bridge-served Studio uses the advertised port and retries a dropped connection once', async t => {
+  const link = setupBridge(t);
+  const fetch = t.mock.method(globalThis, 'fetch', async () =>
+    new Response(null, { headers: { 'Mirui-Live-Bridge': '4321' } }));
+  const schedule = t.mock.method(globalThis, 'setTimeout', () => 1);
+  await link.connect({ interactive: false });
+  assert.equal(fetch.mock.calls[0].arguments[1].method, 'HEAD');
+  const first = Socket.last;
+  assert.equal(first.url, 'ws://127.0.0.1:4321');
+  first.onopen();
+  first.close();
+  first.onclose();
+  assert.equal(schedule.mock.callCount(), 1);
+  await schedule.mock.calls[0].arguments[0]();
+  const second = Socket.last;
+  assert.notEqual(first, second);
+  assert.equal(second.url, first.url);
+  second.close();
+  second.onclose();
+  assert.equal(schedule.mock.callCount(), 1);
+});
+
+test('late discovery cannot reopen a bridge after switching transports', async t => {
+  const link = setupBridge(t);
+  const { promise, resolve } = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', () => promise);
+  const starting = link.connect({ interactive: false });
+  await link.disconnect();
+  resolve(new Response(null, { headers: { 'Mirui-Live-Bridge': '4174' } }));
+  await starting;
+  assert.equal(Socket.last, null);
 });

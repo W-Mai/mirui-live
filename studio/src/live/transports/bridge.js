@@ -21,6 +21,7 @@ export const bridgeTransport = {
 
   create(onEvent) {
     let ws = null;
+    let port = 4174;
     let reconnectTimer = null;
     let closed = false;
     let session = 0;
@@ -59,15 +60,29 @@ export const bridgeTransport = {
       }
     };
 
-    const connect = async () => {
-      if (closed || typeof window === 'undefined') return;
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-
-      const url = `ws://${window.location.hostname || '127.0.0.1'}:4174`;
-      const socket = new WebSocket(url);
+    // A standalone preview has no bridge. Only the bridge's own HTTP
+    // server advertises a WebSocket port. An explicit selection can still
+    // connect from a separate development server.
+    async function connect({ interactive = true } = {}) {
+      if (closed || ws || typeof window === 'undefined') return;
+      if (!interactive) {
+        let response;
+        try {
+          response = await fetch('/', { method: 'HEAD', cache: 'no-store' });
+        } catch {
+          return;
+        }
+        const advertised = Number(response.headers.get('Mirui-Live-Bridge'));
+        if (closed || ws || !response.ok || !Number.isInteger(advertised) || advertised < 1 || advertised > 65535) return;
+        port = advertised;
+      }
+      clearTimeout(reconnectTimer);
+      const socket = new WebSocket(`ws://${window.location.hostname || '127.0.0.1'}:${port}`);
       ws = socket;
+      let opened = false;
       ws.onopen = () => {
         if (socket !== ws) return;
+        opened = true;
         sendJson({ type: 'rescan_port' });
         sendJson({ type: 'ping' });
       };
@@ -93,6 +108,7 @@ export const bridgeTransport = {
 
       ws.onclose = () => {
         if (socket !== ws) return;
+        ws = null;
         reset();
         onEvent({
           type: 'serial_status',
@@ -101,16 +117,14 @@ export const bridgeTransport = {
           error: '',
           offlineLabel: 'Bridge 离线',
         });
-        if (!closed) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = setTimeout(connect, 1500);
-        }
+        if (opened && !closed) reconnectTimer = setTimeout(connect, 1500);
       };
-    };
+    }
 
     return {
       connect,
       reconnect: () => {
+        if (!ws) return connect();
         reset();
         sendJson({ type: 'rescan_port' });
       },
