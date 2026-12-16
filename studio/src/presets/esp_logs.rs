@@ -11,6 +11,7 @@ pub struct LogLab {
 #[model]
 impl LogLab {
     pub fn new() -> Self {
+        info!(target: "lab", "Ready. Tap +1, +5, Burst or Reset.");
         Self { value: 0 }
     }
 
@@ -37,90 +38,92 @@ impl LogLab {
     }
 }
 
-fn welcome() -> i32 {
-    info!(target: "lab", "Ready. Tap +1, +5, Burst or Reset.");
-    9
+fn panel_padding(edge: Fixed) -> Padding {
+    // Leave room for the corners of a round watch display.
+    Padding::all(((edge - Fixed::from_int(96)) / 4).clamp(3.into(), 36.into()))
 }
+
+const ACTION: StylePreset = style! {
+    grow: 1,
+    height: Dimension::FULL,
+    padding: 0,
+    border_radius: 5,
+};
 
 #[compose(export)]
 pub fn lab(state: model!(LogLab)) -> Entity {
-    let badge_size = welcome();
     ui! {
         Column (
-            width: Dimension::FULL,
-            height: Dimension::FULL,
-            padding: 7,
-            gap: 4,
-            bg_color: Color::rgb(15, 21, 31),
-            justify: JustifyContent::SpaceBetween
+            container: true,
+            frame: Dimension::FULL,
+            align: AlignItems::Center,
+            justify: JustifyContent::Center,
+            bg_color: Color::rgb(15, 21, 31)
         ) {
-            Row (
-                width: Dimension::FULL,
-                justify: JustifyContent::SpaceBetween,
-                align: AlignItems::Center
+            Column (
+                frame: Dimension::FULL,
+                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
+                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(width, height) { panel_padding(width.min(height)) },
+                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
             ) {
+                Row (
+                    visible: @height { height >= 88 },
+                    width: Dimension::FULL,
+                    justify: JustifyContent::SpaceBetween,
+                    align: AlignItems::Center
+                ) {
+                    Text (
+                        "LOG LAB",
+                        text_color: Color::rgb(179, 198, 221)
+                    )
+                    Text (
+                        "LIVE",
+                        visible: @width { width >= 88 },
+                        text_color: Color::rgb(102, 233, 186)
+                    )
+                }
                 Text (
-                    "LOG LAB",
-                    font_size: 10,
-                    text_color: Color::rgb(179, 198, 221)
+                    "{}",
+                    id: "total",
+                    font_size: @(width, height) { (width.min(height).to_int() / 6).clamp(10, 48) as u16 },
+                    text_color: Color::rgb(248, 251, 255),
+                    capacity: 12,
+                    ${ state.value() }
                 )
-                Text (
-                    "LIVE",
-                    font_size: badge_size,
-                    text_color: Color::rgb(102, 233, 186)
-                )
-            }
-            Text (
-                "{}",
-                id: "total",
-                font_size: 26,
-                text_color: Color::rgb(248, 251, 255),
-                capacity: 12,
-                ${ state.value() }
-            )
-            Row (width: Dimension::FULL, gap: 4) {
-                Button (
-                    "+1",
-                    id: "step",
-                    width: 55,
-                    height: 25,
-                    normal_color: Color::rgb(45, 92, 195),
-                    text_color: Color::rgb(255, 255, 255),
-                    font_size: 12,
-                    border_radius: 6
-                ) on Tap { state.step(); }
-                Button (
-                    "+5",
-                    id: "jump",
-                    width: 55,
-                    height: 25,
-                    normal_color: Color::rgb(255, 191, 96),
-                    text_color: Color::rgb(46, 28, 4),
-                    font_size: 12,
-                    border_radius: 6
-                ) on Tap { state.jump(); }
-            }
-            Row (width: Dimension::FULL, gap: 4) {
-                Button (
-                    "Burst",
-                    id: "burst",
-                    width: 55,
-                    height: 25,
-                    normal_color: Color::rgb(43, 55, 74),
-                    text_color: Color::rgb(234, 240, 250),
-                    font_size: 11,
-                    border_radius: 6
-                ) on Tap { state.burst(); }
-                Button (
-                    "Reset",
-                    id: "reset",
-                    width: 55,
-                    height: 25,
-                    normal_color: Color::rgb(43, 55, 74),
-                    text_color: Color::rgb(234, 240, 250),
-                    font_size: 11,
-                    border_radius: 6
-                ) on Tap { state.reset(); }
+                Row (width: Dimension::FULL, gap: 3, grow: 1) {
+                    Button (
+                        "+1",
+                        id: "step",
+                        style: ACTION,
+                        normal_color: Color::rgb(45, 92, 195),
+                        text_color: Color::rgb(255, 255, 255)
+                    ) on Tap { state.step(); }
+                    Button (
+                        "+5",
+                        id: "jump",
+                        style: ACTION,
+                        normal_color: Color::rgb(255, 191, 96),
+                        text_color: Color::rgb(46, 28, 4)
+                    ) on Tap { state.jump(); }
+                }
+                Row (width: Dimension::FULL, gap: 3, grow: 1) {
+                    Button (
+                        "Burst",
+                        id: "burst",
+                        style: ACTION,
+                        normal_color: Color::rgb(43, 55, 74),
+                        text_color: Color::rgb(234, 240, 250)
+                    ) on Tap { state.burst(); }
+                    Button (
+                        "Reset",
+                        id: "reset",
+                        style: ACTION,
+                        normal_color: Color::rgb(43, 55, 74),
+                        text_color: Color::rgb(234, 240, 250)
+                    ) on Tap { state.reset(); }
+                }
             }
         }
     }

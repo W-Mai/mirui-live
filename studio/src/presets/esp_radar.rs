@@ -62,7 +62,8 @@ fn paint_radar(
         let h = rect.0.h;
         let cx = w / 2;
         let cy = h / 2;
-        let r = (w.min(h) / 2) - Fixed::from_int(6);
+        let dot = (w.min(h) / 12).clamp(1.into(), 4.into());
+        let r = (w.min(h) / 2 - dot - Fixed::ONE).max(Fixed::ZERO);
 
         canvas.clear();
         canvas.fill_rounded_rect(0, 0, w, h, 8, surface);
@@ -75,13 +76,13 @@ fn paint_radar(
         let tx = cx + Fixed::cos_deg(deg) * r;
         let ty = cy + Fixed::sin_deg(deg) * r;
         canvas.line(cx, cy, tx, ty, 2, primary);
-        canvas.fill_circle(tx, ty, 4, primary);
+        canvas.fill_circle(tx, ty, dot, primary);
 
         let b_deg: Fixed = ((state.angle() * 2 + 120) % 360).into();
         let bx = cx + Fixed::cos_deg(b_deg) * ((r * 2) / 3);
         let by = cy + Fixed::sin_deg(b_deg) * ((r * 2) / 3);
-        canvas.fill_circle(bx, by, 3, success);
-        canvas.fill_circle(cx, cy, 2, success);
+        canvas.fill_circle(bx, by, dot.min(3.into()), success);
+        canvas.fill_circle(cx, cy, dot.min(2.into()), success);
     }
 }
 
@@ -91,44 +92,68 @@ fn setup(app: &mut Setup<'_>, state: model!(RadarState)) {
     app.add_system(paint_radar::system(state));
 }
 
+fn panel_padding(edge: Fixed) -> Padding {
+    // Leave room for the corners of a round watch display.
+    Padding::all(((edge - Fixed::from_int(96)) / 4).clamp(3.into(), 36.into()))
+}
+
+const ACTION: StylePreset = style! {
+    grow: 1,
+    height: Dimension::FULL,
+    padding: 0,
+    border_radius: 5,
+};
+
 #[compose(export)]
 pub fn radar_view(state: model!(RadarState)) -> Entity {
     ui! {
         Column (
-            id: "radar_root",
-            width: Dimension::FULL,
-            height: Dimension::FULL,
-            padding: 6,
-            gap: 5,
+            container: true,
+            frame: Dimension::FULL,
+            align: AlignItems::Center,
+            justify: JustifyContent::Center,
             bg_color: ColorToken::Surface
         ) {
-            Row (
-                id: "radar_top",
-                width: Dimension::FULL,
-                justify: JustifyContent::SpaceBetween,
-                align: AlignItems::Center
+            Column (
+                id: "radar_root",
+                frame: Dimension::FULL,
+                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
+                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(width, height) { panel_padding(width.min(height)) },
+                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
             ) {
-                Text (
-                    "RADAR",
-                    id: "radar_title",
-                    font_size: 10,
-                    text_color: ColorToken::OnSurface
-                )
-                Text (
-                    "{:03}d",
-                    id: "radar_deg",
-                    font_size: 10,
-                    capacity: 8,
-                    text_color: ColorToken::Primary,
-                    ${ state.angle() }
-                )
-            }
-            Canvas (id: "radar_canvas", width: Dimension::FULL, grow: 1) [
-                RadarScope,
-            ]
-            Row (id: "radar_bar", width: Dimension::FULL, gap: 4) {
-                Button (id: "btn_run", grow: 1, height: 22, "Run") on Tap { state.toggle(); }
-                Button (id: "btn_spd", grow: 1, height: 22, "Spd") on Tap { state.boost(); }
+                Row (
+                    id: "radar_top",
+                    width: Dimension::FULL,
+                    justify: JustifyContent::SpaceBetween,
+                    align: AlignItems::Center
+                ) {
+                    Text (
+                        "RADAR",
+                        id: "radar_title",
+                        text_color: ColorToken::OnSurface
+                    )
+                    Text (
+                        "{:03}d",
+                        id: "radar_deg",
+                        capacity: 8,
+                        text_color: ColorToken::Primary,
+                        ${ state.angle() }
+                    )
+                }
+                Canvas (id: "radar_canvas", width: Dimension::FULL, grow: 1) [
+                    RadarScope,
+                ]
+                Row (
+                    id: "radar_bar",
+                    width: Dimension::FULL,
+                    height: @(width, height) { (width.min(height) / 5).clamp(16.into(), 42.into()) },
+                    gap: 4
+                ) {
+                    Button (id: "btn_run", style: ACTION, "Run") on Tap { state.toggle(); }
+                    Button (id: "btn_spd", style: ACTION, "Spd") on Tap { state.boost(); }
+                }
             }
         }
     }

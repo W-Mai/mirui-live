@@ -37,15 +37,20 @@ fn swatch(state: model!(Lab), name: &'static str, color: Color) -> Entity {
     ui! {
         Button (
             name,
-            width: 114,
-            height: 28,
+            width: Dimension::FULL,
+            height: @height { ((height - Fixed::from_int(10)) / 3).clamp(18.into(), 64.into()) },
+            padding: 0,
             shrink: 0.0,
             border_radius: 6,
-            font_size: 12,
             normal_color: color,
             text_color: Color::rgb(21, 29, 42)
         ) on Tap { state.pick(name, color); }
     }
+}
+
+fn panel_padding(edge: Fixed) -> Padding {
+    // Leave room for the corners of a round watch display.
+    Padding::all(((edge - Fixed::from_int(96)) / 4).clamp(3.into(), 36.into()))
 }
 
 #[compose(export)]
@@ -55,48 +60,55 @@ pub fn palette(state: model!(Lab)) -> Entity {
     let label = y.clone();
     ui! {
         Column (
-            width: Dimension::FULL,
-            height: Dimension::FULL,
-            padding: 7,
-            gap: 5,
+            container: true,
+            frame: Dimension::FULL,
+            align: AlignItems::Center,
+            justify: JustifyContent::Center,
             bg_color: Color::rgb(15, 21, 31)
         ) {
-            Row (
-                width: Dimension::FULL,
-                height: 15,
-                justify: JustifyContent::SpaceBetween,
-                align: AlignItems::Center
+            Column (
+                frame: Dimension::FULL,
+                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
+                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(width, height) { panel_padding(width.min(height)) },
+                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
             ) {
-                Text (
-                    "DRAG + TAP",
-                    font_size: 10,
-                    text_color: ${ state.ink() }
-                )
-                Text (
-                    "{} px",
-                    id: "position",
-                    font_size: 10,
-                    text_color: Color::rgb(223, 232, 247),
-                    capacity: 10,
-                    ${ label.get() }
-                )
-            }
-            Column (id: "palette", width: 114, height: 94, gap: 5) [
-                Palette,
-            ] {
-                swatch (state, "Mint", MINT)
-                swatch (state, "Sky", SKY)
-                swatch (state, "Lilac", LILAC)
-                swatch (state, "Peach", PEACH)
-                swatch (state, "Honey", HONEY)
-                swatch (state, "Rose", ROSE)
-            } on ScrollChanged(|ev| {
-                let next = ev.new.y.to_int();
-                if next / 16 != y.get() / 16 {
-                    info!(target : "scroll", "y = {} px", next);
+                Row (
+                    width: Dimension::FULL,
+                    justify: JustifyContent::SpaceBetween,
+                    align: AlignItems::Center
+                ) {
+                    Text (
+                        "DRAG + TAP",
+                        visible: @width { width >= 96 },
+                        text_color: ${ state.ink() }
+                    )
+                    Text (
+                        "{} px",
+                        id: "position",
+                        text_color: Color::rgb(223, 232, 247),
+                        capacity: 10,
+                        ${ label.get() }
+                    )
                 }
-                y.set(next);
-            })
+                Column (id: "palette", container: true, width: Dimension::FULL, grow: 1, gap: 5) [
+                    Palette,
+                ] {
+                    swatch (state, "Mint", MINT)
+                    swatch (state, "Sky", SKY)
+                    swatch (state, "Lilac", LILAC)
+                    swatch (state, "Peach", PEACH)
+                    swatch (state, "Honey", HONEY)
+                    swatch (state, "Rose", ROSE)
+                } on ScrollChanged(|ev| {
+                    let next = ev.new.y.to_int();
+                    if next / 16 != y.get() / 16 {
+                        info!(target : "scroll", "y = {} px", next);
+                    }
+                    y.set(next);
+                })
+            }
         }
     }
 }

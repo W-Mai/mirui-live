@@ -16,35 +16,30 @@ function render(source) {
   return { width, height, pixels };
 }
 
-test('ESP32 examples open at the display resolution without an extra border', () => {
-  for (const file of readdirSync(presets).filter(name => /^esp_.*\.rs$/.test(name))) {
-    const { width, height } = render(readFileSync(new URL(file, presets), 'utf8'));
-    assert.deepEqual([width, height], [128, 128], file);
-  }
-});
+const examples = readdirSync(presets)
+  .filter(file => /^esp_.*\.rs$/.test(file))
+  .map(file => [file, readFileSync(new URL(file, presets), 'utf8')]);
 
-const rangeLab = readFileSync(new URL('esp_range.rs', presets), 'utf8');
-
-function rangeAt(width, height) {
-  const frame = render(`
-    #[preview(size = (${width}, ${height}))]
-    pub fn probe(m: model!(RangeLab)) -> Entity { ui! { panel(m) } }
-    ${rangeLab}
-  `);
+function renderAt(source, width, height) {
+  const resized = source.replace(/size = \(\d+, \d+\)/, `size = (${width}, ${height})`);
+  const frame = render(resized);
   assert.deepEqual([frame.width, frame.height], [width, height]);
-
   return frame;
 }
 
-test('Range Lab keeps all controls inside the round watch face', () => {
-  const { width, pixels } = rangeAt(240, 240);
-  const radius = width / 2;
-  pixels.forEach((pixel, i) => {
-    if (pixel === pixels[0]) return;
-    const x = i % width;
-    const y = Math.floor(i / width);
-    assert.ok(Math.hypot(x + 0.5 - radius, y + 0.5 - radius) <= radius, `clipped at ${x},${y}`);
-  });
+test('ESP32 examples open at display resolution and fit the round watch face', () => {
+  for (const [file, source] of examples) {
+    const original = render(source);
+    assert.deepEqual([original.width, original.height], [128, 128], file);
+    const { width, pixels } = renderAt(source, 240, 240);
+    const radius = width / 2;
+    pixels.forEach((pixel, i) => {
+      if (pixel === pixels[0]) return;
+      const x = i % width;
+      const y = Math.floor(i / width);
+      assert.ok(Math.hypot(x + 0.5 - radius, y + 0.5 - radius) <= radius, `${file} clipped at ${x},${y}`);
+    });
+  }
 });
 
 function controlRows({ width, height, pixels }) {
@@ -66,12 +61,37 @@ function controlRows({ width, height, pixels }) {
   return rows;
 }
 
+test('small displays keep complete action rows and landscape displays expand the panel', () => {
+  for (const [file, source] of examples) {
+    let compactWidth;
+    for (const [w, h] of [[64, 64], [96, 96], [128, 128], [228, 72], [320, 240]]) {
+      const size = `${file} ${w}×${h}`;
+      const rows = controlRows(renderAt(source, w, h));
+      const last = rows.at(-1);
+      assert.ok(last && last.bottom < h - 1, size);
+      assert.ok(last.left > 0 && Math.abs(last.left - last.right) <= 1, size);
+      if (file === 'esp_scroll.rs') {
+        // A partial next swatch is fine, but the first two must fit.
+        assert.ok(rows.length >= 2 && rows[1].bottom - rows[1].top >= 14, size);
+      } else {
+        const controls = file === 'esp_logs.rs' ? 2 : 1;
+        assert.equal(rows.slice(-controls).filter(row => row.bottom - row.top >= 12).length, controls, size);
+      }
+      const panelWidth = w - last.left - last.right;
+      if (w === 128) compactWidth = panelWidth;
+      if (w === 320) assert.ok(panelWidth > compactWidth, size);
+    }
+  }
+});
+
+const rangeLab = readFileSync(new URL('esp_range.rs', presets), 'utf8');
+
 test('Range Lab aligns controls and divides the action row on compact and landscape displays', () => {
   for (const [w, h, split] of [
     [64, 64, false], [96, 112, false], [128, 128, false], [175, 240, false],
     [240, 240, false], [320, 240, false], [228, 72, true], [480, 160, true],
   ]) {
-    const rows = controlRows(rangeAt(w, h));
+    const rows = controlRows(renderAt(rangeLab, w, h));
     const size = `${w}×${h}`;
     assert.equal(rows.length, split ? 2 : 3, size);
     for (const row of rows) {

@@ -31,75 +31,101 @@ impl DialState {
     }
 }
 
+fn panel_padding(edge: Fixed) -> Padding {
+    // Leave room for the corners of a round watch display.
+    Padding::all(((edge - Fixed::from_int(96)) / 4).clamp(3.into(), 36.into()))
+}
+
+const ACTION: StylePreset = style! {
+    grow: 1,
+    height: Dimension::FULL,
+    padding: 0,
+    border_radius: 5,
+};
+
 #[compose(export)]
 pub fn dial_card(state: model!(DialState)) -> Entity {
     let smooth_t = animated!(SMOOTH, state.temp());
     ui! {
         Column (
-            id: "dial_root",
-            width: Dimension::FULL,
-            height: Dimension::FULL,
-            padding: 8,
-            gap: 6,
-            justify: JustifyContent::SpaceBetween,
+            container: true,
+            frame: Dimension::FULL,
+            align: AlignItems::Center,
+            justify: JustifyContent::Center,
             bg_color: ColorToken::Surface
         ) {
-            Row (
-                id: "dial_top",
-                width: Dimension::FULL,
-                justify: JustifyContent::SpaceBetween,
-                align: AlignItems::Center
+            Column (
+                id: "dial_root",
+                frame: Dimension::FULL,
+                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
+                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(width, height) { panel_padding(width.min(height)) },
+                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
             ) {
-                Text (
-                    "CLIMATE",
-                    id: "dial_title",
-                    font_size: 9,
-                    text_color: ColorToken::OnSurfaceVariant
-                )
-                View (
-                    id: "eco_pill",
-                    padding: Padding::hv(5, 2),
-                    border_radius: ${ if state.eco() { 8 } else { 4 } },
-                    bg_color: ${ if state.eco() { ColorToken::Success } else { ColorToken::Primary } },
-                    animate: (bg_color = SNAPPY, border_radius = SMOOTH)
+                Row (
+                    id: "dial_top",
+                    width: Dimension::FULL,
+                    justify: JustifyContent::SpaceBetween,
+                    align: AlignItems::Center
                 ) {
                     Text (
-                        "{}",
-                        id: "eco_txt",
-                        font_size: 8,
-                        capacity: 6,
-                        text_color: ColorToken::OnPrimary,
-                        ${ if state.eco() { "ECO" } else { "HEAT" } }
+                        "CLIMATE",
+                        id: "dial_title",
+                        visible: @width { width >= 88 },
+                        text_color: ColorToken::OnSurfaceVariant
+                    )
+                    View (
+                        id: "eco_pill",
+                        padding: Padding::hv(4, 1),
+                        border_radius: ${ if state.eco() { 8 } else { 4 } },
+                        bg_color: ${ if state.eco() { ColorToken::Success } else { ColorToken::Primary } },
+                        animate: (bg_color = SNAPPY, border_radius = SMOOTH)
+                    ) {
+                        Text (
+                            "{}",
+                            id: "eco_txt",
+                            capacity: 6,
+                            text_color: ColorToken::OnPrimary,
+                            ${ if state.eco() { "ECO" } else { "HEAT" } }
+                        )
+                    }
+                }
+                Column (
+                    id: "temp_stage",
+                    width: Dimension::FULL,
+                    grow: 1,
+                    container: true,
+                    justify: JustifyContent::Center,
+                    border_radius: 10,
+                    align: AlignItems::Center,
+                    bg_color: ColorToken::SurfaceVariant
+                ) {
+                    Text (
+                        "{}C",
+                        id: "temp_val",
+                        font_size: @(width, height) { (width.min(height).to_int() / 2).clamp(12, 64) as u16 },
+                        capacity: 8,
+                        text_color: ColorToken::OnSurface,
+                        smooth_t.get()
+                    )
+                    Text (
+                        "Target",
+                        id: "temp_sub",
+                        visible: @height { height >= 48 },
+                        text_color: ColorToken::OnSurfaceVariant
                     )
                 }
-            }
-            Column (
-                id: "temp_stage",
-                width: Dimension::FULL,
-                padding: Padding::hv(8, 8),
-                border_radius: 10,
-                align: AlignItems::Center,
-                bg_color: ColorToken::SurfaceVariant
-            ) {
-                Text (
-                    "{}C",
-                    id: "temp_val",
-                    font_size: 28,
-                    capacity: 8,
-                    text_color: ColorToken::OnSurface,
-                    smooth_t.get()
-                )
-                Text (
-                    "Target",
-                    id: "temp_sub",
-                    font_size: 9,
-                    text_color: ColorToken::OnSurfaceVariant
-                )
-            }
-            Row (id: "dial_btns", width: Dimension::FULL, gap: 4) {
-                Button (id: "btn_cold", grow: 1, height: 24, "-") on Tap { state.cooler(); }
-                Button (id: "btn_hot", grow: 1, height: 24, "+") on Tap { state.warmer(); }
-                Button (id: "btn_eco", grow: 1, height: 24, "Eco") on Tap { state.toggle_eco(); }
+                Row (
+                    id: "dial_btns",
+                    width: Dimension::FULL,
+                    height: @(width, height) { (width.min(height) / 5).clamp(16.into(), 42.into()) },
+                    gap: 4
+                ) {
+                    Button (id: "btn_cold", style: ACTION, "-") on Tap { state.cooler(); }
+                    Button (id: "btn_hot", style: ACTION, "+") on Tap { state.warmer(); }
+                    Button (id: "btn_eco", style: ACTION, "Eco") on Tap { state.toggle_eco(); }
+                }
             }
         }
     }

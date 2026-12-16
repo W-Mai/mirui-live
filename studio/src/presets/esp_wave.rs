@@ -62,7 +62,7 @@ fn paint_wave(
         let w = rect.0.w;
         let h = rect.0.h;
         let cy = h / 2;
-        let amp = (h / 3).max(12.into());
+        let amp = h / 3;
         let step_x = w / (count + 1);
         let margin = Fixed::from_int(6);
 
@@ -95,39 +95,64 @@ fn setup(app: &mut Setup<'_>, state: model!(WaveState)) {
     app.add_system(paint_wave::system(state));
 }
 
+fn panel_padding(edge: Fixed) -> Padding {
+    // Leave room for the corners of a round watch display.
+    Padding::all(((edge - Fixed::from_int(96)) / 4).clamp(3.into(), 36.into()))
+}
+
+const ACTION: StylePreset = style! {
+    grow: 1,
+    height: Dimension::FULL,
+    padding: 0,
+    border_radius: 5,
+};
+
 #[compose(export)]
 pub fn scope_panel(state: model!(WaveState)) -> Entity {
     ui! {
         Column (
-            id: "scope_root",
-            width: Dimension::FULL,
-            height: Dimension::FULL,
-            padding: 6,
-            gap: 5,
+            container: true,
+            frame: Dimension::FULL,
+            align: AlignItems::Center,
+            justify: JustifyContent::Center,
             bg_color: ColorToken::Surface
         ) {
-            Row (
-                id: "scope_hdr",
-                width: Dimension::FULL,
-                justify: JustifyContent::SpaceBetween,
-                align: AlignItems::Center
+            Column (
+                id: "scope_root",
+                frame: Dimension::FULL,
+                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
+                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(width, height) { panel_padding(width.min(height)) },
+                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
             ) {
-                Text ("WAVE", id: "scope_lbl", font_size: 10, text_color: ColorToken::OnSurface)
-                Text (
-                    "N={}",
-                    id: "scope_n",
-                    font_size: 10,
-                    capacity: 8,
-                    text_color: ColorToken::Success,
-                    ${ state.dots() }
-                )
-            }
-            Canvas (id: "scope_canvas", width: Dimension::FULL, grow: 1) [
-                WavePlot,
-            ]
-            Row (id: "scope_btns", width: Dimension::FULL, gap: 4) {
-                Button (id: "btn_play", grow: 1, height: 22, "Play") on Tap { state.toggle(); }
-                Button (id: "btn_dots", grow: 1, height: 22, "Dots") on Tap { state.more(); }
+                Row (
+                    id: "scope_hdr",
+                    width: Dimension::FULL,
+                    justify: JustifyContent::SpaceBetween,
+                    align: AlignItems::Center
+                ) {
+                    Text ("WAVE", id: "scope_lbl", text_color: ColorToken::OnSurface)
+                    Text (
+                        "N={}",
+                        id: "scope_n",
+                        capacity: 8,
+                        text_color: ColorToken::Success,
+                        ${ state.dots() }
+                    )
+                }
+                Canvas (id: "scope_canvas", width: Dimension::FULL, grow: 1) [
+                    WavePlot,
+                ]
+                Row (
+                    id: "scope_btns",
+                    width: Dimension::FULL,
+                    height: @(width, height) { (width.min(height) / 5).clamp(16.into(), 42.into()) },
+                    gap: 4
+                ) {
+                    Button (id: "btn_play", style: ACTION, "Play") on Tap { state.toggle(); }
+                    Button (id: "btn_dots", style: ACTION, "Dots") on Tap { state.more(); }
+                }
             }
         }
     }
