@@ -24,7 +24,7 @@ use mirui::render::font::{Font, FontManager, FontToken};
 use mirui::render::texture::ColorFormat;
 use mirui::surface::framebuf::FramebufSurface;
 use mirui::ui::layout::{AlignItems, JustifyContent};
-use mirui_live::device::{LiveHost, LiveLimits};
+use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
 #[cfg(not(feature = "ble"))]
 use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME};
 use mirvm::VmLimits;
@@ -209,24 +209,14 @@ fn init_display(
     lcd
 }
 
-fn setup_app<L>(
-    mut lcd: Display,
+fn build_preview<L, F>(
     live: &mut LiveHost<L>,
-) -> App<FramebufSurface<impl FnMut(&[u8], PhysicalRect) + use<L>>>
+    surface: FramebufSurface<F>,
+) -> App<FramebufSurface<F>>
 where
     L: mirui_live::wire::LiveLink,
+    F: FnMut(&[u8], PhysicalRect),
 {
-    let xray_for_flush = live.xray_shared();
-    let surface = FramebufSurface::with_format(
-        W,
-        H,
-        ColorFormat::RGB565Swapped,
-        move |buf: &[u8], area: PhysicalRect| {
-            let xray = xray_for_flush.borrow();
-            lcd.push_region_with_xray(buf, W, area, &xray);
-        },
-    );
-
     let mut builder = App::builder(surface).with_config(AppConfig::mcu_standard());
 
     // Zero-copy static Geist 12px font borrowed straight from Flash.
@@ -246,10 +236,33 @@ where
     app.with_theme(palette::studio(true));
     app.with_default_systems();
 
-    mirui::core::time::set_clock(esp_clock_ns);
     app.add_resource(MonoClock::manual(0));
     live.attach(&mut app)
         .set_vm_limits(VmLimits::mcu_standard());
+
+    app
+}
+
+fn setup_app<L>(
+    mut lcd: Display,
+    live: &mut LiveHost<L>,
+) -> App<FramebufSurface<impl FnMut(&[u8], PhysicalRect) + use<L>>>
+where
+    L: mirui_live::wire::LiveLink,
+{
+    mirui::core::time::set_clock(esp_clock_ns);
+    let xray_for_flush = live.xray_shared();
+    let surface = FramebufSurface::with_format(
+        W,
+        H,
+        ColorFormat::RGB565Swapped,
+        move |buf: &[u8], area: PhysicalRect| {
+            let xray = xray_for_flush.borrow();
+            lcd.push_region_with_xray(buf, W, area, &xray);
+        },
+    );
+
+    let mut app = build_preview(live, surface);
 
     let root = app.spawn_root().id();
     app.compose(root, splash_view());
@@ -301,7 +314,7 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO3,
         peripherals.GPIO2,
     );
-    let mut app = setup_app(lcd, &mut live);
+    let mut preview = LivePreview::new(setup_app(lcd, &mut live), build_preview);
 
     let reason = esp_hal::system::reset_reason();
     live.send_log(
@@ -315,7 +328,7 @@ async fn main(spawner: Spawner) {
     loop {
         let frame_t0 = esp_clock_ns();
         live.link_mut().set_ble_connection(ble::connection_id());
-        let report = live.tick(&mut app, frame_t0);
+        let report = preview.tick(&mut live, frame_t0);
         if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;
             if elapsed_us > 0 {
@@ -361,13 +374,13 @@ fn main() -> ! {
         peripherals.GPIO3,
         peripherals.GPIO2,
     );
-    let mut app = setup_app(lcd, &mut live);
+    let mut preview = LivePreview::new(setup_app(lcd, &mut live), build_preview);
 
     live.send_log(0, "ESP32-C3 mirui-live host ready");
 
     loop {
         let frame_t0 = esp_clock_ns();
-        let report = live.tick(&mut app, frame_t0);
+        let report = preview.tick(&mut live, frame_t0);
         if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;
             if elapsed_us > 0 {
