@@ -102,6 +102,8 @@
 
 ## ESP32-C3 上的固件与模块体积
 
+在 [board.rs](firmware/src/board.rs) 中设置 `DEVICE_NAME` 可自定义开发板名称；启动画面、蓝牙广播和 Live 握手均使用该名称。开启蓝牙时请控制在 29 字节 UTF-8 以内，纯 USB 模式上限为 48 字节。Studio 通过服务 UUID 发现蓝牙设备，并显示当前连接上报的名称。
+
 参考板使用 128×128 RGB565 屏，无 PSRAM。下表是接入 Flash 暂存之前的基线，记录 Rust 1.100.1、`riscv32imc-unknown-none-elf`、`opt-level = "z"` 和 `lto = "fat"` 下由 espflash 4.7.0 生成的应用镜像。所有版本都保留完整软件绘制。链接路径和工具链可能造成小幅差异。
 
 | 固件中可用的原生调用 | USB + BLE | 纯 USB |
@@ -154,7 +156,7 @@ let vm = live.attach_with_profile(&mut app, include!("device.rs"));
 ## 适配其他芯片或平台
 
 1. 使用 `mirui::surface::framebuf::FramebufSurface` 连接显示驱动。参考板在提交显示区域时叠加 X-Ray 布局框，复用一行像素的缓冲。
-2. 对字节流实现 `mirui_live::wire::ByteStream` 并用 `CobsLink` 封装。将链路交给 `mirui_live::device::LiveHost`，在主循环调用 `live.tick(&mut app, now_ms)`。双链路需要为每个端口维护独立的解码状态。
+2. 对字节流实现 `mirui_live::wire::ByteStream` 并用 `CobsLink` 封装。将链路交给 `mirui_live::device::LiveHost`，在主循环调用 `live.tick(&mut app, now_ns)`（专用预览宿主可调用 `LivePreview::tick(&mut live, now_ns)`）。双链路需要为每个端口维护独立的解码状态。
 
 参见 [应用入口](firmware/src/main.rs)、[双链路](firmware/src/dual.rs)、[BLE](firmware/src/ble.rs) 和 [显示驱动](firmware/src/board.rs)。
 
@@ -164,7 +166,7 @@ let vm = live.attach_with_profile(&mut app, include!("device.rs"));
 
 ### 环境准备
 
-- Rust 工具链（编译 ESP32-C3 固件需 `rustup target add riscv32imc-unknown-none-elf`）
+- Rust 工具链（编译 ESP32-C3 固件需 `rustup target add riscv32imc-unknown-none-elf`；未设 `MIRUI_WASM_DIR` 需现场编译 Playground WASM 时另需 `wasm32-unknown-unknown` 与 [`trunk`](https://trunkrs.dev/)）
 - [`espflash`](https://github.com/esp-rs/espflash)（仅烧录 ESP32 硬件时需要）
 - [`bun`](https://bun.sh/)（或 Node.js / npm）用于构建 `studio/`
 
@@ -232,7 +234,7 @@ Bridge 在 `welcome` 中提供数值型 `session`。`query_caps` 携带当前会
 
 在编辑器下方展开 **设备日志**。设备完成握手后，固件和动态模块的 `mirui::info!`、`mirui::warn!` 等日志会标出级别与目标。可筛选、清空或上翻查看，点击「最新」回到末尾。Studio 按当前会话保留最近 200 条，断开时清空。Bridge 的 `log` 消息包含 `session`、`level` 和 `msg`。
 
-应用可以单独使用 `app.with_log(sink)`。调用 `live.attach(&mut app)` 会额外监听进程日志，保留已有 Sink 与级别设置。使用可信客户端，日志中请勿记录凭据。每个主机暂存 4 条，优先传输模块。链路拥塞时可能丢弃记录，恢复后会报告数量。
+应用可以单独使用 `app.with_log(sink)`。调用 `live.attach(&mut app)` 会额外监听进程日志，保留已有 Sink 与级别设置。使用可信客户端，日志中请勿记录凭据。每个主机预留 728 字节日志缓冲（可存 4 条 180 字节满长消息或更多短消息）并优先传输模块；链路拥塞时优先保留最新记录、写失败延后 250 ms 重试，恢复后汇报丢弃数量。
 
 ---
 
@@ -244,7 +246,7 @@ mirui-live/
 ├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm 工作台（WS / Web Serial / WebHID / BLE）
 ├── firmware/          # ESP32-C3 + ST7735 参考固件（USB-Serial-JTAG + BLE 5.0 NUS，mirui-live device）
 ├── vendor/mirui/      # W-Mai/mirui 浅克隆稀疏子模块（共享主题和 Rust 运行时）
-├── scripts/           # 稀疏子模块初始化与更新脚本
+├── scripts/           # 稀疏子模块初始化脚本与 Playground WASM 按需构建脚本
 ├── docs/assets/       # 架构 SVG 图与实机联调截图
 └── .github/workflows/ # CI 自动化检查与多平台 Release 发布流水线
 ```

@@ -160,7 +160,7 @@ Reading a `.mirx` package does not require the `mirx` script API. To expose that
 ## Porting to another platform or MCU
 
 1. Connect the display driver with `mirui::surface::framebuf::FramebufSurface`. The reference board overlays X-Ray bounds in a reusable row buffer during display updates.
-2. For a byte stream, implement `mirui_live::wire::ByteStream` and wrap it in `CobsLink`. Pass the link to `mirui_live::device::LiveHost` and call `live.tick(&mut app, now_ms)` in the main loop. Keep separate decoder state for each port when using multiple transports.
+2. For a byte stream, implement `mirui_live::wire::ByteStream` and wrap it in `CobsLink`. Pass the link to `mirui_live::device::LiveHost` and call `live.tick(&mut app, now_ns)` in the main loop (or `LivePreview::tick(&mut live, now_ns)` when using a dedicated preview host). Keep separate decoder state for each port when using multiple transports.
 
 See the [application](firmware/src/main.rs), [dual transport](firmware/src/dual.rs), [BLE](firmware/src/ble.rs) and [display driver](firmware/src/board.rs).
 
@@ -170,7 +170,7 @@ See the [application](firmware/src/main.rs), [dual transport](firmware/src/dual.
 
 ### Prerequisites
 
-- Rust toolchain (`rustup target add riscv32imc-unknown-none-elf` for ESP32-C3 firmware)
+- Rust toolchain (`rustup target add riscv32imc-unknown-none-elf` for ESP32-C3 firmware; `wasm32-unknown-unknown` + [`trunk`](https://trunkrs.dev/) when building the Playground WASM locally without `MIRUI_WASM_DIR`)
 - [`espflash`](https://github.com/esp-rs/espflash) (only needed when flashing ESP32 hardware)
 - [`bun`](https://bun.sh/) (or Node.js / npm) to build `studio/`
 
@@ -247,7 +247,7 @@ The bridge includes a numeric `session` in `welcome`. A `query_caps` command sen
 
 Open **Device logs** below the editor. After the handshake, entries from firmware and dynamic modules using `mirui::info!`, `mirui::warn!`, and the other log macros show their level and target. Filter, clear, or scroll back to review messages. Choose **Latest** to follow new arrivals. Studio keeps the last 200 records for the current session and clears them on disconnect. The bridge's `log` messages contain `session`, `level`, and `msg`.
 
-Applications can use `app.with_log(sink)` independently. Calling `live.attach(&mut app)` adds a process-wide listener and preserves existing sinks and log levels. Use trusted clients and keep credentials out of logs. Each host queues four records and prioritizes module transfers. Congestion can drop entries. The device reports losses when traffic subsides.
+Applications can use `app.with_log(sink)` independently. Calling `live.attach(&mut app)` adds a process-wide listener and preserves existing sinks and log levels. Use trusted clients and keep credentials out of logs. Each host reserves a 728-byte log buffer (four max-length 180-byte lines or more short messages) and prioritizes module transfers. Congestion can evict older entries; failed writes retry after 250 ms and the device reports losses when traffic subsides.
 
 ---
 
@@ -259,7 +259,7 @@ mirui-live/
 ├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm Studio (WS / Web Serial / WebHID / BLE)
 ├── firmware/          # Reference ESP32-C3 + ST7735 firmware (USB-Serial-JTAG + BLE 5.0 NUS, mirui-live device)
 ├── vendor/mirui/      # Shallow sparse-checkout submodule of W-Mai/mirui (shared theme and Rust runtime)
-├── scripts/           # Sparse submodule init/update helper
+├── scripts/           # Sparse submodule helper & on-demand Playground WASM build script
 ├── docs/assets/       # Architecture SVGs and real hardware screenshots
 └── .github/workflows/ # CI verification & automated multi-target releases
 ```
