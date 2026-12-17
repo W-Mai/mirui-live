@@ -176,7 +176,7 @@ See the [application](firmware/src/main.rs), [dual transport](firmware/src/dual.
 
 ### 1. Build the Web Studio (`studio/` → `web/`)
 
-`bun run build` automatically initializes the shallow sparse submodule `vendor/mirui` (`docs/.vitepress/theme` only) via `scripts/init-mirui-submodule.sh`:
+`bun run build` automatically initializes the shallow sparse submodule `vendor/mirui` (`docs/.vitepress/theme` + shared presets) via `scripts/init-mirui-submodule.sh` and prepares the matching `mirui-mirvm-playground` WASM bundle via `scripts/prepare-playground-wasm.sh` (set `MIRUI_WASM_DIR=/path/to/play-vm` to reuse a prebuilt bundle, or install [`trunk`](https://trunkrs.dev/) with `wasm32-unknown-unknown` to build it automatically from `vendor/mirui`):
 
 ```bash
 cd studio
@@ -184,6 +184,12 @@ bun install
 bun run test
 bun run build
 ```
+
+Optional build-time feature flags (static tree-shaking in `studio/vite.config.js`):
+
+- `VITE_LIVE_BRIDGE=1|0` — include or omit the Local Bridge (WS) transport (default `1`)
+- `VITE_LIVE_COMPACT_PRESETS=1|0` — include or omit the 7 compact `128×128` presets (default `1`)
+- `VITE_LIVE_INITIAL_PRESET=<id>` — override the initial preset (default `compact_hud`, or `telemetry` when compact presets are disabled)
 
 ### 2. Flash the ESP32-C3 Reference Firmware (optional — Studio also works standalone!)
 

@@ -170,7 +170,7 @@ let vm = live.attach_with_profile(&mut app, include!("device.rs"));
 
 ### 1. 构建 Web Studio（输出到 `web/`）
 
-`bun run build` 会通过 `scripts/init-mirui-submodule.sh` 自动拉取浅克隆稀疏子模块 `vendor/mirui`（仅 `docs/.vitepress/theme` 目录）：
+`bun run build` 会自动通过 `scripts/init-mirui-submodule.sh` 拉取 `vendor/mirui` 稀疏子模块（共享 `docs/.vitepress/theme` 与通用预设），并通过 `scripts/prepare-playground-wasm.sh` 准备同版本 `mirui-mirvm-playground` WASM（可设置 `MIRUI_WASM_DIR=/path/to/play-vm` 复用本地产物，或安装 [`trunk`](https://trunkrs.dev/) + `wasm32-unknown-unknown` 由脚本从 `vendor/mirui` 自动编译）：
 
 ```bash
 cd studio
@@ -178,6 +178,12 @@ bun install
 bun run test
 bun run build
 ```
+
+可选构建期参数（在 `studio/vite.config.js` 中静态裁剪，关闭项自动 tree-shake）：
+
+- `VITE_LIVE_BRIDGE=1|0`：是否打入本地 Bridge (WS) 传输（默认 `1`）
+- `VITE_LIVE_COMPACT_PRESETS=1|0`：是否打入 7 个紧凑 `128×128` 预设（默认 `1`）
+- `VITE_LIVE_INITIAL_PRESET=<id>`：覆盖默认打开的预设（默认 `compact_hud`，关闭紧凑预设时默认 `telemetry`）
 
 ### 2. 烧录 ESP32-C3 参考固件（可选，不插板子也可独立在浏览器体验）
 

@@ -3,11 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "predev": "bash ../scripts/init-mirui-submodule.sh",
+    "predev": "bash ../scripts/init-mirui-submodule.sh && bash ../scripts/prepare-playground-wasm.sh",
     "dev": "vite --port 5175",
-    "prebuild": "bash ../scripts/init-mirui-submodule.sh",
+    "prebuild": "bash ../scripts/init-mirui-submodule.sh && bash ../scripts/prepare-playground-wasm.sh",
     "build": "vite build",
-    "pretest": "bash ../scripts/init-mirui-submodule.sh",
+    "pretest": "bash ../scripts/init-mirui-submodule.sh && bash ../scripts/prepare-playground-wasm.sh",
     "test": "node --test ../vendor/mirui/docs/.vitepress/theme/live/wire.test.mjs ../vendor/mirui/docs/.vitepress/theme/live/diagnostics.test.mjs src/live/transports/bridge.test.mjs tests/*.test.mjs"
   },
   "dependencies": {

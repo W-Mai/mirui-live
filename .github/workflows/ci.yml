@@ -35,23 +35,42 @@ jobs:
           cargo build --release
 
   studio:
-    name: Web Studio (Vue + Vite)
+    name: Web Studio (WASM + Vue + Vite)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: oven-sh/setup-bun@v2
 
-      - name: Initialize mirui sparse submodule (docs/.vitepress/theme)
-        run: bash scripts/init-mirui-submodule.sh
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          targets: wasm32-unknown-unknown
 
-      - name: Install, test & build Studio
+      - name: Check out shared Playground workspace
+        run: bash scripts/init-mirui-submodule.sh --wasm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vendor/mirui -> target
+
+      - name: Install Trunk
+        uses: jetli/trunk-action@1346cc09eace4beb84e403e199a471346d4684c9 # v0.5.1
+        with:
+          version: v0.21.14
+
+      - name: Build Playground WASM bundle
+        run: bash scripts/prepare-playground-wasm.sh
+
+      - name: Install, test & build Studio (full + browser-only matrix)
         working-directory: studio
         run: |
           bun install --frozen-lockfile
           bun run test
+          VITE_LIVE_BRIDGE=0 VITE_LIVE_COMPACT_PRESETS=0 bun run build
+          test -f ../web/index.html
           bun run build
           test -f ../web/index.html
+          test -s ../web/play-vm/mirui-mirvm-playground_bg.wasm
 
   firmware-esp32c3:
     name: Firmware (ESP32-C3 riscv32imc)
@@ -89,6 +108,7 @@ jobs:
           check_stack
           cargo build --locked --release --features mirvm/mirx-api
           check_stack
+          cargo check --locked --release --features audio
 
       - name: Cross-compile USB-only ESP32-C3 firmware
         working-directory: firmware

@@ -2,8 +2,9 @@
 target/
 **/target/
 
-# Studio dependencies & Vite build output (built from studio/ -> web/)
+# Studio dependencies, generated WASM playground bundle & Vite build output
 studio/node_modules/
+studio/public/play-vm/
 web/
 dist/
 
