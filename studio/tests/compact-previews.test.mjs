@@ -17,7 +17,7 @@ function render(source) {
 }
 
 const examples = readdirSync(presets)
-  .filter(file => /^esp_.*\.rs$/.test(file))
+  .filter(file => /^compact_.*\.rs$/.test(file))
   .map(file => [file, readFileSync(new URL(file, presets), 'utf8')]);
 
 function renderAt(source, width, height) {
@@ -27,7 +27,8 @@ function renderAt(source, width, height) {
   return frame;
 }
 
-test('ESP32 examples open at display resolution and fit the round watch face', () => {
+test('compact examples open at display resolution and fit the round watch face', () => {
+  assert.equal(examples.length, 7);
   for (const [file, source] of examples) {
     const original = render(source);
     assert.deepEqual([original.width, original.height], [128, 128], file);
@@ -70,11 +71,11 @@ test('small displays keep complete action rows and landscape displays expand the
       const last = rows.at(-1);
       assert.ok(last && last.bottom < h - 1, size);
       assert.ok(last.left > 0 && Math.abs(last.left - last.right) <= 1, size);
-      if (file === 'esp_scroll.rs') {
+      if (file === 'compact_scroll.rs') {
         // A partial next swatch is fine, but the first two must fit.
         assert.ok(rows.length >= 2 && rows[1].bottom - rows[1].top >= 14, size);
       } else {
-        const controls = file === 'esp_logs.rs' ? 2 : 1;
+        const controls = file === 'compact_logs.rs' ? 2 : 1;
         assert.equal(rows.slice(-controls).filter(row => row.bottom - row.top >= 12).length, controls, size);
       }
       const panelWidth = w - last.left - last.right;
@@ -84,7 +85,7 @@ test('small displays keep complete action rows and landscape displays expand the
   }
 });
 
-const rangeLab = readFileSync(new URL('esp_range.rs', presets), 'utf8');
+const rangeLab = readFileSync(new URL('compact_range.rs', presets), 'utf8');
 
 test('Range Lab aligns controls and divides the action row on compact and landscape displays', () => {
   for (const [w, h, split] of [
