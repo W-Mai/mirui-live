@@ -236,10 +236,15 @@ impl Co5300 {
         let out = &mut dst.as_mut_slice()[..chunk_bytes];
         let src_off = y_start * row_bytes;
         let src = &fb[src_off..src_off + chunk_bytes];
-        for (src_w, dst_w) in src.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-            let w = u32::from_ne_bytes([src_w[0], src_w[1], src_w[2], src_w[3]]);
+        for (src_w, dst_w) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let w = u32::from_ne_bytes(*src_w);
             let swapped = ((w & 0x00FF_00FF) << 8) | ((w >> 8) & 0x00FF_00FF);
-            dst_w.copy_from_slice(&swapped.to_ne_bytes());
+            *dst_w = swapped.to_ne_bytes();
         }
         if let Some(xray) = xray
             && xray.enabled()
@@ -622,7 +627,7 @@ impl Cst9220 {
     /// steady level-held line, and the controller holds each report until `0xAB`
     /// ACK is written. We therefore poll `0xD000` unconditionally (throttled to
     /// ~5 ms while idle, bypassed immediately if `INT` happens to be low or a
-    /// finger is down) — matching `esp-mosaico-bsp`'s polled LVGL touch path.
+    /// finger is down) — matching `esp-mosaico-bsp`'s polled touch path.
     pub fn poll_event(&mut self) -> Option<InputEvent> {
         if !self.ready {
             return None;
@@ -820,7 +825,7 @@ impl SideButton {
         if !low && self.was_low {
             self.was_low = false;
             let held = now.saturating_sub(self.pressed_since_ms);
-            if held >= 35 && held < 1500 && now.saturating_sub(self.last_edge_ms) > 180 {
+            if (35..1500).contains(&held) && now.saturating_sub(self.last_edge_ms) > 180 {
                 self.last_edge_ms = now;
                 return ButtonAction::ShortClick;
             }

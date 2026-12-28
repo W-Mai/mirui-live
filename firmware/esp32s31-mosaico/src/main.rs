@@ -57,8 +57,7 @@ use board::{
     clock_ns, enable_vcc_3v3_soft_start, init_co5300, init_i2c0, init_touch_on_i2c, now_ms, now_us,
 };
 use ppa_renderer::{
-    EspPpaBlitter, PPA_BLEND_CALLS, PPA_BLEND_PX, PPA_FILL_CALLS, PPA_FILL_PX, PPA_SRM_CALLS,
-    PPA_SRM_PX, PpaEngine,
+    EspPpaBlitter, PPA_FILL_CALLS, PPA_FILL_PX, PPA_SRM_CALLS, PPA_SRM_PX, PpaEngine,
 };
 use usb_stream::{clear_download_boot_flag, reboot_to_bootloader, start_usb_live_stream};
 
@@ -148,7 +147,7 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
         }
         let area = frame.bounding_rect();
         if !area.is_empty() {
-            let xray = self.xray.borrow().clone();
+            let xray = *self.xray.borrow();
             let ptr = buf.as_ptr();
             let len = buf.len();
             // SAFETY: `busy == false` guarantees Core 1 is idle. `Core1Transfer` retains
@@ -344,16 +343,12 @@ fn main() -> ! {
     let fb_b: &'static mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(psram_ptr.add(fb_stride_aligned), FB_BYTES) };
 
-    // Hardware ESP32-S31 PPA 2D Fill & Blend engine shared across `LivePreview::rebuild`.
-    // Verify DMA2D in-place BG==OUT aliasing on PSRAM before clearing framebuffers.
-    let mut ppa_engine = PpaEngine::new(
+    // Hardware ESP32-S31 PPA 2D Fill & SRM engine shared across `LivePreview::rebuild`.
+    let ppa_engine = Rc::new(RefCell::new(PpaEngine::new(
         peripherals.PPA,
         peripherals.DMA2D_TX_CH0,
-        peripherals.DMA2D_TX_CH1,
         peripherals.DMA2D_RX_CH0,
-    );
-    let ppa_blend_ok = ppa_engine.verify_inplace_blend(fb_a, fb_b);
-    let ppa_engine = Rc::new(RefCell::new(ppa_engine));
+    )));
 
     fb_a.fill(0);
     fb_b.fill(0);
@@ -417,11 +412,7 @@ fn main() -> ! {
                     // `Core1Transfer` until we clear `busy` with `Release`.
                     let (fb, area, xray) = unsafe {
                         let r = &*FLUSH_Q.job.get();
-                        (
-                            core::slice::from_raw_parts(r.ptr, r.len),
-                            r.area,
-                            r.xray.clone(),
-                        )
+                        (core::slice::from_raw_parts(r.ptr, r.len), r.area, r.xray)
                     };
                     let t0 = now_us();
                     lcd.flush_region_with_xray(fb, area, &xray);
@@ -572,9 +563,8 @@ fn main() -> ! {
     live.send_log(
         0,
         &alloc::format!(
-            "{DEVICE_NAME} {} Dual-Core ready (80M QSPI + PPA Fill/Blend={} + 96K SDF + SpriteStack + ES8311 0x{:04x} ready={}, CST9220 0x{:04x} ready={}, free={} KiB)",
+            "{DEVICE_NAME} {} Dual-Core ready (80M QSPI + PPA Fill/SRM + 96K SDF + SpriteStack + ES8311 0x{:04x} ready={}, CST9220 0x{:04x} ready={}, free={} KiB)",
             variant.label(),
-            ppa_blend_ok,
             speaker.codec_id(),
             speaker.is_ready(),
             touch.chip_id(),
@@ -646,8 +636,6 @@ fn main() -> ! {
             let px = FLUSH_Q.last_dirty_px.load(Ordering::Relaxed);
             let ppa_calls = PPA_FILL_CALLS.swap(0, Ordering::Relaxed);
             let ppa_px = PPA_FILL_PX.swap(0, Ordering::Relaxed);
-            let bl_calls = PPA_BLEND_CALLS.swap(0, Ordering::Relaxed);
-            let bl_px = PPA_BLEND_PX.swap(0, Ordering::Relaxed);
             let srm_calls = PPA_SRM_CALLS.swap(0, Ordering::Relaxed);
             let srm_px = PPA_SRM_PX.swap(0, Ordering::Relaxed);
             let t = last_presented_timings;
@@ -655,7 +643,7 @@ fn main() -> ! {
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={} flsh={} seed={}] wait_c1={wait_us}us c1_qspi80={c1_us}us px={px} ppa_f={ppa_calls}/{ppa_px} ppa_b={bl_calls}/{bl_px} ppa_s={srm_calls}/{srm_px} touch=0x{:04x}/{}",
+                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={} flsh={} seed={}] wait_c1={wait_us}us c1_qspi80={c1_us}us px={px} ppa_f={ppa_calls}/{ppa_px} ppa_s={srm_calls}/{srm_px} touch=0x{:04x}/{}",
                     us(t.input_ns()),
                     us(t.systems_ns()),
                     us(t.layout_ns()),
