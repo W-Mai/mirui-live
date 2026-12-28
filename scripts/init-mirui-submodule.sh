@@ -44,7 +44,7 @@ if [[ $wasm == 1 ]]; then
   fi
 elif [[ $rust == 1 ]]; then
   git -C "$SUBMODULE" sparse-checkout set --cone "$theme" "$presets" docs/en src extensions/live/src \
-    miril/src mirui-macros/src mirui-schema/src mirvm/src mirx/src mirx/docs
+    extensions/sprite-stack/src miril/src mirui-macros/src mirui-schema/src mirvm/src mirx/src mirx/docs
 elif [[ ! -f "$SUBMODULE/$theme/live/client.js" || ! -f "$SUBMODULE/$presets/telemetry_hud.rs" ]]; then
   git -C "$SUBMODULE" sparse-checkout set --cone "$theme" "$presets"
 fi
