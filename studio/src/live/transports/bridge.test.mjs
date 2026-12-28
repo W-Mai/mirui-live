@@ -164,3 +164,32 @@ test('only the current activation in this tab can acknowledge a module or previe
   ws.emit(fail);
   assert.deepEqual(events.slice(1), [latest, fail]);
 });
+
+test('bridge supports queryApiDesc, setPowerLevel, and session-scoped display_changed', async t => {
+  const events = [];
+  const link = setupBridge(t, msg => events.push(msg));
+  await link.connect();
+  const ws = Socket.last;
+  ws.emit({ type: 'welcome', session: 9, rotation: 0 });
+
+  // Stale display_changed from another session must be ignored; active session passes through.
+  ws.emit({ type: 'display_changed', session: 8, w: 240, h: 240, rotation: 1 });
+  const dc = { type: 'display_changed', session: 9, w: 240, h: 240, rotation: 1 };
+  ws.emit(dc);
+  assert.deepEqual(events.filter(e => e.type === 'display_changed'), [dc]);
+
+  // queryApiDesc resolves matching session + request bytes.
+  const descPromise = link.queryApiDesc('demo');
+  const req = ws.sent.at(-1);
+  assert.equal(req.type, 'query_api_desc');
+  assert.equal(req.namespace, 'demo');
+  assert.equal(req.session, 9);
+  ws.emit({ type: 'api_desc', session: 8, request: req.request, desc_b64: 'AAAA' });
+  ws.emit({ type: 'api_desc', session: 9, request: req.request, desc_b64: 'TVJBUEk=' });
+  const desc = await descPromise;
+  assert.equal(new TextDecoder().decode(desc), 'MRAPI');
+
+  // setPowerLevel sends clamped level wire command.
+  link.setPowerLevel(2);
+  assert.deepEqual(ws.sent.at(-1), { type: 'set_power_level', level: 2 });
+});

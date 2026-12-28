@@ -20,8 +20,9 @@ use esp_hal::{
     },
     time::{Duration, Instant, Rate},
 };
+use mirui::app::power::PowerLevel;
 use mirui::prelude::{Fixed, PhysicalRect};
-use mirui::surface::{InputEvent, PointerButton, PointerKind};
+use mirui::surface::{DisplayRotation, InputEvent, PointerButton, PointerKind};
 use mirui_live::wire::{XrayRect, XrayState};
 
 pub const LCD_W: u16 = 480;
@@ -97,6 +98,8 @@ pub struct Co5300 {
     cs: Output<'static>,
     rst: Output<'static>,
     brightness: u8,
+    power_level: PowerLevel,
+    sleeping: bool,
 }
 
 impl Co5300 {
@@ -114,6 +117,8 @@ impl Co5300 {
             cs,
             rst,
             brightness: 0xFF,
+            power_level: PowerLevel::Active,
+            sleeping: false,
         }
     }
 
@@ -192,8 +197,62 @@ impl Co5300 {
         let clamped = level.max(12); // avoid pitch-black invisible screen
         if self.brightness != clamped {
             self.brightness = clamped;
-            self.write_cmd(0x51, &[clamped]);
+            if self.power_level == PowerLevel::Active {
+                self.write_cmd(0x51, &[clamped]);
+            }
         }
+    }
+
+    /// Apply a system [`PowerLevel`] transition to the CO5300 AMOLED panel:
+    /// - `Active`: full brightness, normal color mode (`0x38` IDMOFF, `0x29` DISPON)
+    /// - `Dimmed`: 1/3 brightness, normal color mode
+    /// - `Ambient`: hardware AOD idle mode (`0x39` IDMON) + low brightness
+    /// - `Standby` / `DeepSleep`: display off (`0x28`) + panel sleep (`0x10` SLPIN)
+    pub fn apply_power_level(&mut self, level: PowerLevel) {
+        if self.power_level == level {
+            return;
+        }
+        let delay = Delay::new();
+        match level {
+            PowerLevel::Active => {
+                if self.sleeping {
+                    self.write_cmd(0x11, &[]); // SLPOUT
+                    delay.delay_millis(120);
+                    self.sleeping = false;
+                }
+                self.write_cmd(0x38, &[]); // IDMOFF
+                self.write_cmd(0x51, &[self.brightness]);
+                self.write_cmd(0x29, &[]); // DISPON
+            }
+            PowerLevel::Dimmed => {
+                if self.sleeping {
+                    self.write_cmd(0x11, &[]);
+                    delay.delay_millis(120);
+                    self.sleeping = false;
+                }
+                self.write_cmd(0x38, &[]); // IDMOFF
+                self.write_cmd(0x51, &[(self.brightness / 3).max(20)]);
+                self.write_cmd(0x29, &[]); // DISPON
+            }
+            PowerLevel::Ambient => {
+                if self.sleeping {
+                    self.write_cmd(0x11, &[]);
+                    delay.delay_millis(120);
+                    self.sleeping = false;
+                }
+                self.write_cmd(0x39, &[]); // IDMON (Always-On Display low-power mode)
+                self.write_cmd(0x51, &[(self.brightness / 6).max(16)]);
+                self.write_cmd(0x29, &[]); // DISPON
+            }
+            PowerLevel::Standby | PowerLevel::DeepSleep => {
+                self.write_cmd(0x28, &[]); // DISPOFF
+                if !self.sleeping {
+                    self.write_cmd(0x10, &[]); // SLPIN
+                    self.sleeping = true;
+                }
+            }
+        }
+        self.power_level = level;
     }
 
     #[inline]
@@ -258,23 +317,104 @@ impl Co5300 {
         chunk_bytes
     }
 
+    /// Pack a full-width horizontal band of physical panel rows (`y_start..y_start+chunk_rows`)
+    /// from a rotated upright logical `RGB565` framebuffer directly into the big-endian
+    /// CO5300 QSPI DMA ping-pong buffer (0 extra PSRAM, 0 heap allocations).
+    #[inline]
+    fn pack_rows_rotated_swap(
+        dst: &mut DmaTxBuf,
+        fb: &[u8],
+        y_start: usize,
+        chunk_rows: usize,
+        rotation: DisplayRotation,
+        xray: Option<&XrayState>,
+    ) -> usize {
+        if rotation == DisplayRotation::Deg0 {
+            return Self::pack_rows_full_width_swap(dst, fb, y_start, chunk_rows, xray);
+        }
+        let w = usize::from(LCD_W);
+        let h = usize::from(LCD_H);
+        let row_bytes = w * 2;
+        let chunk_bytes = chunk_rows * row_bytes;
+        dst.set_length(chunk_bytes);
+        let out = &mut dst.as_mut_slice()[..chunk_bytes];
+        match rotation {
+            DisplayRotation::Deg0 => unreachable!(),
+            DisplayRotation::Deg90 => {
+                // Physical (px, py) <- Logical (lx = py, ly = w - 1 - px)
+                for r in 0..chunk_rows {
+                    let lx = y_start + r;
+                    let row_out = &mut out[r * row_bytes..(r + 1) * row_bytes];
+                    for px in 0..w {
+                        let ly = (w - 1) - px;
+                        let src_off = (ly * w + lx) * 2;
+                        let dst_off = px * 2;
+                        row_out[dst_off] = fb[src_off + 1];
+                        row_out[dst_off + 1] = fb[src_off];
+                    }
+                }
+            }
+            DisplayRotation::Deg180 => {
+                // Physical (px, py) <- Logical (lx = w - 1 - px, ly = h - 1 - py)
+                for r in 0..chunk_rows {
+                    let ly = (h - 1) - (y_start + r);
+                    let src_row = &fb[ly * row_bytes..(ly + 1) * row_bytes];
+                    let row_out = &mut out[r * row_bytes..(r + 1) * row_bytes];
+                    for px in 0..w {
+                        let src_off = ((w - 1) - px) * 2;
+                        let dst_off = px * 2;
+                        row_out[dst_off] = src_row[src_off + 1];
+                        row_out[dst_off + 1] = src_row[src_off];
+                    }
+                }
+            }
+            DisplayRotation::Deg270 => {
+                // Physical (px, py) <- Logical (lx = h - 1 - py, ly = px)
+                for r in 0..chunk_rows {
+                    let lx = (h - 1) - (y_start + r);
+                    let row_out = &mut out[r * row_bytes..(r + 1) * row_bytes];
+                    for px in 0..w {
+                        let ly = px;
+                        let src_off = (ly * w + lx) * 2;
+                        let dst_off = px * 2;
+                        row_out[dst_off] = fb[src_off + 1];
+                        row_out[dst_off + 1] = fb[src_off];
+                    }
+                }
+            }
+        }
+        chunk_bytes
+    }
+
     /// Flush a dirty region from the full 480x480 native `RGB565` framebuffer using
-    /// ping-pong zero-copy QSPI DMA while byte-swapping to big-endian wire order and
-    /// optionally compositing Studio's 2D X-Ray overlay on the fly.
+    /// ping-pong zero-copy QSPI DMA while byte-swapping to big-endian wire order,
+    /// applying any active [`DisplayRotation`] on the fly, and optionally compositing
+    /// Studio's 2D X-Ray overlay.
     ///
     /// Always sends full-width even-Y horizontal bands (`x = 0..479`) with an explicit
     /// `CASET`/`RASET` + `0x2C` (`RAMWR`) per DMA chunk (never partial-X `CASET` and
     /// never `0x3C` `RAMWRC`), completely eliminating CO5300 partial-window edge glitches.
-    pub fn flush_region_with_xray(&mut self, fb: &[u8], area: PhysicalRect, xray: &XrayState) {
+    pub fn flush_region_with_xray(
+        &mut self,
+        fb: &[u8],
+        area: PhysicalRect,
+        rotation: DisplayRotation,
+        xray: &XrayState,
+    ) {
         let xray_opt = xray.enabled().then_some(xray);
-        if area.width() == 0 || area.height() == 0 {
+        let Some(panel_area) = rotation.rotate_physical_rect(area, LCD_W, LCD_H) else {
             return;
-        }
+        };
         // CO5300 requires 2-pixel Y alignment (`y0 % 2 == 0`, `y_end % 2 == 0`).
         // Expanding X to full width (0..480) eliminates partial-X left-edge glitches
         // while keeping pack_rows a single contiguous 32-bit byte-swap loop.
-        let y0 = area.y() & !1;
-        let y_end = (area.y().saturating_add(area.height()).saturating_add(1) & !1).min(LCD_H);
+        let y0 = panel_area.y() & !1;
+        let y_end = (panel_area
+            .y()
+            .saturating_add(panel_area.height())
+            .saturating_add(1)
+            & !1)
+            .min(LCD_H);
         if y0 >= y_end {
             return;
         }
@@ -291,7 +431,7 @@ impl Co5300 {
         let mut cur_y = usize::from(y0);
         let mut cur_rows = h.min(max_rows_per_chunk);
         let mut cur_bytes =
-            Self::pack_rows_full_width_swap(&mut cur_buf, fb, cur_y, cur_rows, xray_opt);
+            Self::pack_rows_rotated_swap(&mut cur_buf, fb, cur_y, cur_rows, rotation, xray_opt);
         row += cur_rows;
 
         loop {
@@ -323,12 +463,13 @@ impl Co5300 {
                 }
             };
 
-            // Overlap CPU byte-swap packing (+ optional X-Ray compositing) of the NEXT
+            // Overlap CPU byte-swap/rotation packing (+ optional X-Ray compositing) of the NEXT
             // chunk into `alt_buf` while `DMA_AXI_CH0` streams `cur_buf` at 80 MHz!
             let next_y = usize::from(y0) + row;
             let (next_rows, next_bytes) = if row < h {
                 let nr = (h - row).min(max_rows_per_chunk);
-                let n = Self::pack_rows_full_width_swap(&mut alt_buf, fb, next_y, nr, xray_opt);
+                let n =
+                    Self::pack_rows_rotated_swap(&mut alt_buf, fb, next_y, nr, rotation, xray_opt);
                 row += nr;
                 (nr, n)
             } else {
@@ -621,14 +762,15 @@ impl Cst9220 {
         self.chip_id
     }
 
-    /// Poll touch state and emit a `mirui` `InputEvent` if pointer state changed.
+    /// Poll touch state and emit a `mirui` `InputEvent` in rotated logical coordinates
+    /// matching `rotation`.
     ///
     /// NOTE: CST9220 `INT` (`GPIO6`) is a short falling-edge pulse rather than a
     /// steady level-held line, and the controller holds each report until `0xAB`
     /// ACK is written. We therefore poll `0xD000` unconditionally (throttled to
     /// ~5 ms while idle, bypassed immediately if `INT` happens to be low or a
     /// finger is down) — matching `esp-mosaico-bsp`'s polled touch path.
-    pub fn poll_event(&mut self) -> Option<InputEvent> {
+    pub fn poll_event(&mut self, rotation: DisplayRotation) -> Option<InputEvent> {
         if !self.ready {
             return None;
         }
@@ -697,7 +839,10 @@ impl Cst9220 {
         }
 
         match active {
-            Some((x, y)) => {
+            Some((raw_x, raw_y)) => {
+                let (x, y) = rotation
+                    .unrotate_pixel(raw_x, raw_y, LCD_W, LCD_H)
+                    .unwrap_or((raw_x, raw_y));
                 let was_pressed = self.pressed;
                 let moved = x != self.last_x || y != self.last_y;
                 self.pressed = true;

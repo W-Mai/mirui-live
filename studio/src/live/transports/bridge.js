@@ -26,6 +26,7 @@ export const bridgeTransport = {
     let closed = false;
     let session = 0;
     let pending = null;
+    let pendingApiDesc = null;
     let activation = null;
     let request = crypto.getRandomValues(new Uint32Array(1))[0];
 
@@ -36,6 +37,11 @@ export const bridgeTransport = {
         clearTimeout(pending.timer);
         pending.reject(new Error('Device session changed'));
         pending = null;
+      }
+      if (pendingApiDesc) {
+        clearTimeout(pendingApiDesc.timer);
+        pendingApiDesc.reject(new Error('Device session changed'));
+        pendingApiDesc = null;
       }
     }
 
@@ -48,6 +54,23 @@ export const bridgeTransport = {
       const b64 = msg.manifest_b64;
       if (!b64 || typeof b64 !== 'string' || b64.length > Math.ceil(1048576 / 3) * 4) {
         return reject(new Error('Invalid native manifest'));
+      }
+      try {
+        resolve(Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)));
+      } catch (err) {
+        reject(err);
+      }
+    }
+
+    function acceptApiDesc(msg) {
+      if (!pendingApiDesc || msg.request !== pendingApiDesc.request || msg.session !== session) return;
+      const { resolve, reject, timer } = pendingApiDesc;
+      pendingApiDesc = null;
+      clearTimeout(timer);
+      if (msg.error) return reject(new Error(msg.error));
+      const b64 = msg.desc_b64;
+      if (!b64 || typeof b64 !== 'string' || b64.length > Math.ceil(131072 / 3) * 4) {
+        return reject(new Error('Invalid API description'));
       }
       try {
         resolve(Uint8Array.from(atob(b64), ch => ch.charCodeAt(0)));
@@ -104,8 +127,9 @@ export const bridgeTransport = {
         } catch {
           return;
         }
-        if ((msg?.type === 'render_status' || msg?.type === 'log') && (!session || msg.session !== session)) return;
+        if ((msg?.type === 'render_status' || msg?.type === 'log' || msg?.type === 'display_changed') && (!session || msg.session !== session)) return;
         if (msg?.type === 'caps_manifest') return acceptPage(msg);
+        if (msg?.type === 'api_desc') return acceptApiDesc(msg);
         if (msg?.type === 'module_status' || msg?.type === 'preview_status') {
           if (!activation || msg.session !== session || msg.request !== activation.request) return;
           const { valid } = activation;
@@ -170,6 +194,21 @@ export const bridgeTransport = {
         pending = { request, resolve, reject, timer };
         sendJson({ type: 'query_caps', session, request });
       }),
+      queryApiDesc: (namespace) => new Promise((resolve, reject) => {
+        if (!session || ws?.readyState !== WebSocket.OPEN || pendingApiDesc) {
+          reject(new Error('Device session unavailable'));
+          return;
+        }
+        request = (request + 1) >>> 0;
+        const timer = setTimeout(() => {
+          pendingApiDesc = null;
+          reject(new Error('API description query timed out'));
+        }, 5000);
+        pendingApiDesc = { request, resolve, reject, timer };
+        sendJson({ type: 'query_api_desc', session, request, namespace: String(namespace || '') });
+      }),
+      setPowerLevel: (level) =>
+        sendJson({ type: 'set_power_level', level: Math.max(0, Math.min(4, Number(level) || 0)) }),
       uploadMirx: (bytes, opts = {}) => {
         if (!session || session !== opts.session || !opts.beforeBegin?.()) return;
         activate({

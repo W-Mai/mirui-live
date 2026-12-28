@@ -22,26 +22,29 @@ mod usb_stream;
 
 use alloc::rc::Rc;
 use core::cell::{Cell, RefCell, UnsafeCell};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use esp_alloc::MemoryCapability;
 use esp_hal::{
     clock::{ClockConfig, CpuClock, ll::MpllClkConfig},
+    delay::Delay,
     gpio::{Input, InputConfig, Level, Output, OutputConfig, Pin, Pull},
     psram::{Psram, PsramConfig},
     system::{CpuControl, Stack},
     timer::timg::TimerGroup,
 };
 use mirui::app::StepOutcome;
+use mirui::app::plugin::{Plugin, PluginContext};
+use mirui::app::power::{PowerLevel, PowerPolicy};
 use mirui::core::cache::MaxSize;
-use mirui::ecs::FrameTimings;
+use mirui::ecs::{FrameTimings, World};
 use mirui::prelude::*;
 use mirui::render::font::{Font, FontManager, FontToken};
 use mirui::render::texture::ColorFormat;
 use mirui::render::{RenderError, SwQuality, SwRendererFactory};
-use mirui::surface::InputEvent;
 use mirui::surface::framebuf::FramebufSurface;
 use mirui::surface::transport::{PixelTransport, TransferFrame};
+use mirui::surface::{DisplayRotation, InputEvent};
 use mirui::text::TextEngine;
 use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
 use mirui_live::wire::{
@@ -78,12 +81,14 @@ struct FlushJob {
     ptr: *const u8,
     len: usize,
     area: PhysicalRect,
+    rotation: DisplayRotation,
     xray: XrayState,
 }
 
 struct AsyncFlushQueue {
     lcd_ready: AtomicBool,
     busy: AtomicBool,
+    desired_power: AtomicU8,
     job: UnsafeCell<FlushJob>,
     last_wait_us: AtomicU32,
     last_c1_flush_us: AtomicU32,
@@ -95,16 +100,29 @@ unsafe impl Sync for AsyncFlushQueue {}
 static FLUSH_Q: AsyncFlushQueue = AsyncFlushQueue {
     lcd_ready: AtomicBool::new(false),
     busy: AtomicBool::new(false),
+    desired_power: AtomicU8::new(PowerLevel::Active as u8),
     job: UnsafeCell::new(FlushJob {
         ptr: core::ptr::null(),
         len: 0,
         area: PhysicalRect::EMPTY,
+        rotation: DisplayRotation::Deg0,
         xray: XrayState::empty(),
     }),
     last_wait_us: AtomicU32::new(0),
     last_c1_flush_us: AtomicU32::new(0),
     last_dirty_px: AtomicU32::new(0),
 };
+
+/// Bridges `App` [`PowerLevel`] transitions on Core 0 to the CO5300 AMOLED panel on Core 1.
+struct MosaicoPowerPlugin;
+
+impl Plugin for MosaicoPowerPlugin {
+    fn build(&mut self, _app: &mut PluginContext<'_>) {}
+
+    fn on_power_level(&mut self, _world: &mut World, _old: PowerLevel, new: PowerLevel) {
+        FLUSH_Q.desired_power.store(new as u8, Ordering::Release);
+    }
+}
 
 struct Core1Transfer {
     buf: Option<&'static mut [u8]>,
@@ -146,10 +164,12 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
             core::hint::spin_loop();
         }
         let area = frame.bounding_rect();
-        if !area.is_empty() {
+        let suspended = FLUSH_Q.desired_power.load(Ordering::Acquire) >= PowerLevel::Standby as u8;
+        if !area.is_empty() && !suspended {
             let xray = *self.xray.borrow();
             let ptr = buf.as_ptr();
             let len = buf.len();
+            let rotation = frame.rotation;
             // SAFETY: `busy == false` guarantees Core 1 is idle. `Core1Transfer` retains
             // ownership of `buf` until `wait()` / `Drop` observes `busy == false`.
             unsafe {
@@ -157,6 +177,7 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
                     ptr,
                     len,
                     area,
+                    rotation,
                     xray,
                 };
             }
@@ -405,20 +426,34 @@ fn main() -> ! {
     let _core1_guard = cpu_control
         .start_app_core(CORE1_STACK.take(), move || {
             let mut lcd = init_co5300(spi3, dma_ch, lcd_scl, d0, d1, d2, d3, cs_pin, lcd_rst);
+            let mut applied_power = PowerLevel::Active;
             FLUSH_Q.lcd_ready.store(true, Ordering::Release);
             loop {
+                let desired = PowerLevel::from_u8(FLUSH_Q.desired_power.load(Ordering::Acquire))
+                    .unwrap_or(PowerLevel::Active);
+                if desired != applied_power {
+                    lcd.apply_power_level(desired);
+                    applied_power = desired;
+                }
                 if FLUSH_Q.busy.load(Ordering::Acquire) {
                     // SAFETY: Core 0 transferred exclusive read ownership of `ptr..ptr+len` via
                     // `Core1Transfer` until we clear `busy` with `Release`.
-                    let (fb, area, xray) = unsafe {
+                    let (fb, area, rotation, xray) = unsafe {
                         let r = &*FLUSH_Q.job.get();
-                        (core::slice::from_raw_parts(r.ptr, r.len), r.area, r.xray)
+                        (
+                            core::slice::from_raw_parts(r.ptr, r.len),
+                            r.area,
+                            r.rotation,
+                            r.xray,
+                        )
                     };
-                    let t0 = now_us();
-                    lcd.flush_region_with_xray(fb, area, &xray);
-                    FLUSH_Q
-                        .last_c1_flush_us
-                        .store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
+                    if !applied_power.is_suspended() {
+                        let t0 = now_us();
+                        lcd.flush_region_with_xray(fb, area, rotation, &xray);
+                        FLUSH_Q
+                            .last_c1_flush_us
+                            .store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
+                    }
                     FLUSH_Q.busy.store(false, Ordering::Release);
                 } else {
                     core::hint::spin_loop();
@@ -536,6 +571,15 @@ fn main() -> ! {
         };
 
         app.request_timings(true);
+        FLUSH_Q
+            .desired_power
+            .store(PowerLevel::Active as u8, Ordering::Release);
+        app.set_power_policy(
+            PowerPolicy::manual()
+                .wake_on_input(true)
+                .absorb_wake_tap(true),
+        );
+        app.add_plugin(MosaicoPowerPlugin);
         app.add_plugin(SpriteStackPlugin);
         app.add_plugin(speaker_for_preview.plugin());
         app.add_resource(
@@ -585,8 +629,9 @@ fn main() -> ! {
     let mut paced_ns = last_wall_ns;
     let mut prev_presented = false;
 
+    let idle_delay = Delay::new();
     loop {
-        if let Some(ev) = touch.poll_event() {
+        if let Some(ev) = touch.poll_event(preview.app_mut().display_rotation()) {
             if matches!(ev, InputEvent::PointerDown { .. }) {
                 haptic.pulse(12);
             }
@@ -595,8 +640,15 @@ fn main() -> ! {
         }
         haptic.tick();
 
-        if matches!(ai_button.poll_action(), ButtonAction::LongHoldBootloader) {
-            reboot_to_bootloader();
+        match ai_button.poll_action() {
+            ButtonAction::LongHoldBootloader => reboot_to_bootloader(),
+            ButtonAction::ShortClick => {
+                if preview.app_mut().power_level() != PowerLevel::Active {
+                    preview.app_mut().wake();
+                    haptic.pulse(15);
+                }
+            }
+            ButtonAction::None => {}
         }
 
         let frame_t0 = clock_ns();
@@ -626,6 +678,16 @@ fn main() -> ! {
             }
         } else {
             prev_presented = false;
+            if preview.app_mut().is_suspended() {
+                let sleep_us = preview
+                    .app_mut()
+                    .next_wake_ns()
+                    .map(|ns| (ns / 1000).min(5_000))
+                    .unwrap_or(5_000) as u32;
+                if sleep_us >= 500 {
+                    idle_delay.delay_micros(sleep_us);
+                }
+            }
         }
 
         let now = now_ms();

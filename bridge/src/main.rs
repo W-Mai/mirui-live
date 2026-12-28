@@ -26,6 +26,14 @@ enum ClientCmd {
         session: u32,
         request: u32,
     },
+    QueryApiDesc {
+        session: u32,
+        request: u32,
+        namespace: String,
+    },
+    SetPowerLevel {
+        level: u8,
+    },
     UploadMirx {
         session: u32,
         request: u32,
@@ -100,6 +108,7 @@ impl ClientCmd {
     fn matches_session(&self, active: u32) -> bool {
         match self {
             Self::QueryCaps { session, .. }
+            | Self::QueryApiDesc { session, .. }
             | Self::UploadMirx { session, .. }
             | Self::SelectPreview { session, .. } => active != 0 && active == *session,
             _ => true,
@@ -112,6 +121,27 @@ fn manifest_message(session: u32, request: u32, result: Result<Vec<u8>, String>)
     match result {
         Ok(bytes) => {
             msg["manifest_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes))
+        }
+        Err(error) => msg["error"] = json!(error),
+    }
+    msg.to_string()
+}
+
+fn api_desc_message(
+    session: u32,
+    request: u32,
+    namespace: &str,
+    result: Result<Vec<u8>, String>,
+) -> String {
+    let mut msg = json!({
+        "type": "api_desc",
+        "session": session,
+        "request": request,
+        "namespace": namespace,
+    });
+    match result {
+        Ok(bytes) => {
+            msg["desc_b64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes))
         }
         Err(error) => msg["error"] = json!(error),
     }
@@ -272,6 +302,7 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "scale": f64::from(info.scale_q8) / 256.0,
             "color_format": info.color_format as u8,
             "color_format_label": info.color_format.label(),
+            "rotation": info.rotation,
             "safe_insets": info.safe_insets,
             "screen_radius": info.screen_radius,
             "shell": info.shell.map(|s| json!({
@@ -331,6 +362,19 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "type": "render_status",
             "session": session,
             "error": error,
+        }),
+        HostEvent::DisplayChanged(display) => json!({
+            "type": "display_changed",
+            "session": session,
+            "w": display.logical_w,
+            "h": display.logical_h,
+            "scale_q8": display.scale_q8,
+            "scale": f64::from(display.scale_q8) / 256.0,
+            "color_format": display.color_format as u8,
+            "color_format_label": display.color_format.label(),
+            "rotation": display.rotation,
+            "safe_insets": display.safe_insets,
+            "screen_radius": display.screen_radius,
         }),
         HostEvent::Log { level, msg } => json!({
             "type": "log",
@@ -544,6 +588,22 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                     broadcast(&clients, manifest_message(session, request, result));
                     Ok(())
                 }
+                ClientCmd::QueryApiDesc {
+                    request, namespace, ..
+                } => {
+                    let result = hc
+                        .query_api_desc(&namespace, Duration::from_secs(4))
+                        .map_err(|e| e.to_string());
+                    broadcast(
+                        &clients,
+                        api_desc_message(session, request, &namespace, result),
+                    );
+                    Ok(())
+                }
+                ClientCmd::SetPowerLevel { level } => hc
+                    .set_power_level(level)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
                 ClientCmd::UploadMirx {
                     session: _,
                     request,

@@ -74,6 +74,7 @@ fn welcome() -> Vec<u8> {
             device_name: "board",
             scale_q8: 256,
             color_format: WireColorFormat::Rgb565Swapped,
+            rotation: 0,
             safe_insets: [0; 4],
             screen_radius: 0,
             shell: None,
