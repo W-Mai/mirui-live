@@ -112,9 +112,37 @@ impl<'a, S: SpiBus<u8>> St7735<'a, S> {
         let row_bytes = usize::from(w) * 2;
 
         if !xray.enabled() {
-            for r in 0..usize::from(h) {
-                let src_off = (usize::from(y) + r) * stride + usize::from(x) * 2;
-                let _ = self.spi.write(&rgb565[src_off..src_off + row_bytes]);
+            if x == 0 && w == fb_w {
+                // Full-width dirty band is contiguous in the static BSS framebuffer:
+                // stream it in a single zero-copy SPI DMA burst.
+                let start = usize::from(y) * stride;
+                let total_bytes = usize::from(h) * stride;
+                let _ = self.spi.write(&rgb565[start..start + total_bytes]);
+            } else {
+                // Pack strided sub-width rows into a stack DRAM batch buffer to
+                // amortize SPI DMA transaction setup without heap allocation.
+                let mut batch = [0u8; 1024];
+                if row_bytes <= batch.len() {
+                    let mut filled = 0usize;
+                    for r in 0..usize::from(h) {
+                        if filled + row_bytes > batch.len() {
+                            let _ = self.spi.write(&batch[..filled]);
+                            filled = 0;
+                        }
+                        let src_off = (usize::from(y) + r) * stride + usize::from(x) * 2;
+                        batch[filled..filled + row_bytes]
+                            .copy_from_slice(&rgb565[src_off..src_off + row_bytes]);
+                        filled += row_bytes;
+                    }
+                    if filled > 0 {
+                        let _ = self.spi.write(&batch[..filled]);
+                    }
+                } else {
+                    for r in 0..usize::from(h) {
+                        let src_off = (usize::from(y) + r) * stride + usize::from(x) * 2;
+                        let _ = self.spi.write(&rgb565[src_off..src_off + row_bytes]);
+                    }
+                }
             }
             self.cs.set_high();
             return;
@@ -339,9 +367,5 @@ fn composite_xray_scanline(row: &mut [u8], x_start: i32, _x_end: i32, py: i32, x
 }
 
 pub fn delay_ms(ms: u32) {
-    for _ in 0..ms {
-        for _ in 0..16_000u32 {
-            core::hint::spin_loop();
-        }
-    }
+    esp_hal::delay::Delay::new().delay_millis(ms);
 }

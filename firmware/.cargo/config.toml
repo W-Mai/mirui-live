@@ -1,6 +1,8 @@
 [target.riscv32imc-unknown-none-elf]
-rustflags = ["-C", "link-arg=-Tlinkall.x", "--cfg", "mirui_esp32c3"]
-runner = "espflash flash --monitor"
+runner = "espflash flash --flash-mode qio --flash-freq 80mhz --monitor"
 
 [build]
 target = "riscv32imc-unknown-none-elf"
+
+[env]
+ESP_HAL_CONFIG_USE_RWTEXT_LD_HOOK = "true"

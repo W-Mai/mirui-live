@@ -24,6 +24,8 @@ ble = [
 ]
 
 [dependencies]
+# Logging stays enabled (no `log-max-level-off`) because mirui-live streams
+# `mirui::info!` / `warn!` device logs to Studio over Live-Link.
 mirui = { path = "../vendor/mirui", default-features = false }
 mirui-live = { path = "../vendor/mirui/extensions/live", default-features = false }
 
@@ -53,4 +55,4 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-debug = false
+strip = "debuginfo"

@@ -3,26 +3,30 @@
 
 extern crate alloc;
 
+use core::cell::Cell;
+use critical_section::Mutex;
 #[cfg(feature = "ble")]
 use embassy_executor::Spawner;
-#[cfg(feature = "ble")]
-use esp_hal::clock::CpuClock;
+#[cfg(not(feature = "ble"))]
+use esp_hal::delay::Delay;
 #[cfg(feature = "ble")]
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::{
+    clock::CpuClock,
     gpio::{Level, Output, OutputConfig},
     spi::{
         Mode as SpiMode,
-        master::{Config as SpiConfig, Spi},
+        master::{Config as SpiConfig, Spi, SpiDma},
     },
     time::{Instant, Rate},
 };
 use mirui::app::StepOutcome;
 use mirui::core::cache::MaxSize;
 use mirui::prelude::*;
+use mirui::render::SwQuality;
 use mirui::render::font::{Font, FontManager, FontToken};
 use mirui::render::texture::ColorFormat;
-use mirui::surface::framebuf::FramebufSurface;
+use mirui::surface::framebuf::{FramebufSurface, NoInput};
 use mirui::ui::layout::{AlignItems, JustifyContent};
 use mirui_live::device::{LiveHost, LiveLimits, LivePollReport, LivePreview};
 #[cfg(not(feature = "ble"))]
@@ -45,6 +49,27 @@ use serial::UsbSerialStream;
 esp_bootloader_esp_idf::esp_app_desc!();
 
 const UI_FONT_MIRX: &[u8] = include_bytes!("../assets/ui_geist.mirx");
+
+#[repr(C, align(32))]
+struct StaticFramebuf([u8; W as usize * H as usize * 2]);
+
+static FRAMEBUF_TAKEN: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
+static mut FRAMEBUF: StaticFramebuf = StaticFramebuf([0u8; W as usize * H as usize * 2]);
+
+fn take_framebuf() -> &'static mut [u8] {
+    let first = critical_section::with(|cs| {
+        let taken = FRAMEBUF_TAKEN.borrow(cs);
+        if taken.get() {
+            false
+        } else {
+            taken.set(true);
+            true
+        }
+    });
+    assert!(first, "static framebuffer already acquired");
+    // SAFETY: `FRAMEBUF_TAKEN` guarantees this mutable reference is created at most once.
+    unsafe { &mut (*core::ptr::addr_of_mut!(FRAMEBUF)).0 }
+}
 
 struct UsjPanicWriter;
 
@@ -178,10 +203,12 @@ fn splash_view() -> Entity {
     }
 }
 
-type Display = St7735<'static, Spi<'static, esp_hal::Blocking>>;
+type Display = St7735<'static, SpiDma<'static, esp_hal::Blocking>>;
 
+#[allow(clippy::too_many_arguments)]
 fn init_display(
     spi2: esp_hal::peripherals::SPI2<'static>,
+    dma_ch1: esp_hal::peripherals::DMA_CH1<'static>,
     gpio5: esp_hal::peripherals::GPIO5<'static>,
     gpio4: esp_hal::peripherals::GPIO4<'static>,
     gpio6: esp_hal::peripherals::GPIO6<'static>,
@@ -189,15 +216,23 @@ fn init_display(
     gpio3: esp_hal::peripherals::GPIO3<'static>,
     gpio2: esp_hal::peripherals::GPIO2<'static>,
 ) -> Display {
+    // DRAM slices (the static BSS framebuffer and stack buffers) use zero-copy
+    // in-place GDMA directly; tiny copy buffers only cover Flash `.rodata` slices,
+    // and transfers < 32 B use direct SPI FIFO writes without DMA setup overhead.
+    let rx_buf = esp_hal::dma_rx_buffer!(16).expect("spi dma rx");
+    let tx_buf = esp_hal::dma_tx_buffer!(64).expect("spi dma tx");
     let spi = Spi::new(
         spi2,
         SpiConfig::default()
             .with_frequency(Rate::from_mhz(32))
-            .with_mode(SpiMode::_0),
+            .with_mode(SpiMode::_0)
+            .with_min_async_transfer_size(32),
     )
     .unwrap()
     .with_sck(gpio5)
-    .with_mosi(gpio4);
+    .with_mosi(gpio4)
+    .with_dma(dma_ch1)
+    .with_buffers(rx_buf, tx_buf);
 
     let cs = Output::new(gpio6, Level::High, OutputConfig::default());
     let dc = Output::new(gpio7, Level::Low, OutputConfig::default());
@@ -232,34 +267,38 @@ fn device_host<L: mirui_live::wire::LiveLink>(
     live.with_limits(limits)
 }
 
-fn build_preview<L, F>(
+fn build_preview<L, F, S>(
     live: &mut LiveHost<L>,
-    surface: FramebufSurface<F>,
-) -> App<FramebufSurface<F>>
+    surface: FramebufSurface<F, NoInput, S>,
+) -> App<FramebufSurface<F, NoInput, S>>
 where
     L: mirui_live::wire::LiveLink,
     F: FnMut(&[u8], PhysicalRect),
+    S: AsRef<[u8]> + AsMut<[u8]>,
 {
-    let mut builder = App::builder(surface).with_config(AppConfig::mcu_standard());
+    let builder = App::builder(surface)
+        .config(AppConfig::mcu_standard())
+        .sw_quality(SwQuality::CRISP)
+        .theme(palette::studio(true))
+        .manual_clock();
 
     // Zero-copy static Geist 12px font borrowed straight from Flash.
     let limits = &mirx::reader::PayloadLimits::HOST;
-    if let Ok(base_font) = Font::from_mirx("Geist Studio", 12, UI_FONT_MIRX, limits) {
-        #[cfg(feature = "ble")]
-        let font_cache_bytes = 16 * 1024;
-        #[cfg(not(feature = "ble"))]
-        let font_cache_bytes = 24 * 1024;
+    let mut app =
+        if let Ok(base_font) = Font::from_mirx_with("Geist Studio", 12, UI_FONT_MIRX, limits) {
+            #[cfg(feature = "ble")]
+            let font_cache_bytes = 16 * 1024;
+            #[cfg(not(feature = "ble"))]
+            let font_cache_bytes = 24 * 1024;
 
-        let fonts = FontManager::new(MaxSize::Bytes(font_cache_bytes), base_font.clone());
-        fonts.add_static(FontToken::Heading, base_font.clone());
-        fonts.add_static(FontToken::Mono, base_font);
-        builder = builder.with_fonts(fonts);
-    }
-    let mut app = builder.build();
-    app.with_theme(palette::studio(true));
-    app.with_default_systems();
+            let fonts = FontManager::new(MaxSize::Bytes(font_cache_bytes), base_font.clone());
+            fonts.add_static(FontToken::Heading, base_font.clone());
+            fonts.add_static(FontToken::Mono, base_font);
+            builder.fonts(fonts).build()
+        } else {
+            builder.build()
+        };
 
-    app.add_resource(MonoClock::manual(0));
     let vm = live.attach(&mut app);
     // The control-flow verifier uses at most six bytes per instruction
     // of the largest function. Keep that temporary buffer within 12 KiB.
@@ -276,13 +315,14 @@ where
 fn display_surface<L>(
     mut lcd: Display,
     live: &LiveHost<L>,
-) -> FramebufSurface<impl FnMut(&[u8], PhysicalRect) + use<L>>
+) -> FramebufSurface<impl FnMut(&[u8], PhysicalRect) + use<L>, NoInput, &'static mut [u8]>
 where
     L: mirui_live::wire::LiveLink,
 {
     mirui::core::time::set_clock(esp_clock_ns);
     let xray_for_flush = live.xray_shared();
-    FramebufSurface::with_format(
+    FramebufSurface::from_buffer(
+        take_framebuf(),
         W,
         H,
         ColorFormat::RGB565Swapped,
@@ -291,16 +331,19 @@ where
             lcd.push_region_with_xray(buf, W, area, &xray);
         },
     )
+    .build()
+    .expect("static framebuffer matches 128x128 RGB565")
 }
 
-fn start_preview<L, F>(
-    surface: FramebufSurface<F>,
+fn start_preview<L, F, S>(
+    surface: FramebufSurface<F, NoInput, S>,
     live: &mut LiveHost<L>,
     #[cfg(feature = "audio")] speaker: audio::Speaker,
-) -> impl FnMut(&mut LiveHost<L>, u64) -> LivePollReport + use<L, F>
+) -> impl FnMut(&mut LiveHost<L>, u64) -> LivePollReport + use<L, F, S>
 where
     L: mirui_live::wire::LiveLink,
     F: FnMut(&[u8], PhysicalRect),
+    S: AsRef<[u8]> + AsMut<[u8]>,
 {
     #[cfg(feature = "audio")]
     let output = speaker.clone();
@@ -314,8 +357,7 @@ where
     let root = app.spawn_root().id();
     app.compose(root, splash_view());
     let _ = app.prepare_text_layout();
-    app.step();
-    let _ = app.render();
+    let _ = app.try_step();
 
     let mut preview = LivePreview::new(app, build_preview);
     move |live, now| {
@@ -331,8 +373,9 @@ where
 async fn main(spawner: Spawner) {
     // Module mounting and radio interrupts share the main stack. Leave
     // at least 32 KiB even with the optional MIRX API linked.
+    // The 32 KiB framebuffer lives in static BSS rather than the heap.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
-    esp_alloc::heap_allocator!(size: 208 * 1024);
+    esp_alloc::heap_allocator!(size: 152 * 1024);
 
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
@@ -352,6 +395,7 @@ async fn main(spawner: Spawner) {
 
     let lcd = init_display(
         peripherals.SPI2,
+        peripherals.DMA_CH1,
         peripherals.GPIO5,
         peripherals.GPIO4,
         peripherals.GPIO6,
@@ -406,8 +450,9 @@ async fn main(spawner: Spawner) {
 #[cfg(not(feature = "ble"))]
 #[esp_hal::main]
 fn main() -> ! {
-    esp_alloc::heap_allocator!(size: 252 * 1024);
-    let peripherals = esp_hal::init(esp_hal::Config::default());
+    // The 32 KiB framebuffer lives in static BSS rather than the heap.
+    esp_alloc::heap_allocator!(size: 208 * 1024);
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
 
     let usb_stream = UsbSerialStream::new(
         peripherals.USB_DEVICE,
@@ -420,6 +465,7 @@ fn main() -> ! {
 
     let lcd = init_display(
         peripherals.SPI2,
+        peripherals.DMA_CH1,
         peripherals.GPIO5,
         peripherals.GPIO4,
         peripherals.GPIO6,
@@ -444,13 +490,34 @@ fn main() -> ! {
 
     live.send_log(0, "mirui-live host ready");
 
+    let delay = Delay::new();
+    let frame_interval_ns = LiveLimits::mcu_256k().frame_interval_ns;
+    let mut last_step_ns = esp_clock_ns();
+
     loop {
         let frame_t0 = esp_clock_ns();
         let report = tick(&mut live, frame_t0);
-        if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
-            let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;
-            if elapsed_us > 0 {
-                live.record_frame_us(elapsed_us);
+        if let Some(step) = report.step {
+            last_step_ns = frame_t0;
+            if matches!(step, Ok(StepOutcome::Presented)) {
+                let elapsed_us = (esp_clock_ns().saturating_sub(frame_t0) / 1000) as u32;
+                if elapsed_us > 0 {
+                    live.record_frame_us(elapsed_us);
+                }
+            }
+        }
+        // Stay responsive to USB RX during active transfers/traffic; otherwise wait in
+        // short sub-ms slices bounded by the next frame deadline.
+        if !report.transfer_active
+            && report.frames_handled == 0
+            && report.model_deltas_sent == 0
+            && report.step.is_none()
+        {
+            let next_step_ns = last_step_ns.saturating_add(frame_interval_ns);
+            let remaining_us = next_step_ns.saturating_sub(esp_clock_ns()) / 1000;
+            let wait_us = remaining_us.min(500) as u32;
+            if wait_us > 0 {
+                delay.delay_micros(wait_us);
             }
         }
     }
