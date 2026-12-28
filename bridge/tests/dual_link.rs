@@ -57,7 +57,7 @@ fn hello() -> Vec<u8> {
 }
 
 fn welcome() -> Vec<u8> {
-    let mut frame = [0; 64];
+    let mut frame = [0; 96];
     let n = encode_message(
         1,
         &Welcome {
@@ -72,6 +72,10 @@ fn welcome() -> Vec<u8> {
             caps: Caps::empty(),
             free_heap: 0,
             device_name: "board",
+            scale_q8: 256,
+            safe_insets: [0; 4],
+            screen_radius: 0,
+            shell: None,
         },
         &mut frame,
     )

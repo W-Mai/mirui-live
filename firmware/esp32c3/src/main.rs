@@ -31,6 +31,7 @@ use mirui::ui::layout::{AlignItems, JustifyContent};
 use mirui_live::device::{LiveHost, LiveLimits, LivePollReport, LivePreview};
 #[cfg(not(feature = "ble"))]
 use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME};
+use mirui_live::wire::{DeviceShell, ShellKind};
 use mirvm::{VerifyLimits, VmLimits};
 
 #[cfg(feature = "audio")]
@@ -264,7 +265,11 @@ fn device_host<L: mirui_live::wire::LiveLink>(
     let mut live = LiveHost::new(link)
         .with_device_name(DEVICE_NAME)
         .with_free_heap_fn(|| esp_alloc::HEAP.free())
-        .with_theme_resolver(palette::studio);
+        .with_theme_resolver(palette::studio)
+        .with_shell(DeviceShell {
+            kind: ShellKind::DevBoard,
+            ..DeviceShell::default()
+        });
     if let Ok(storage) = mirui_live_esp32c3::open(flash) {
         limits.max_module_bytes = mirui_live_esp32c3::CAPACITY;
         live = live.with_module_storage(storage, RAM_UPLOAD);

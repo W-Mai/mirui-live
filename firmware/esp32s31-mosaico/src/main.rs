@@ -38,13 +38,15 @@ use mirui::ecs::FrameTimings;
 use mirui::prelude::*;
 use mirui::render::font::{Font, FontManager, FontToken};
 use mirui::render::texture::ColorFormat;
-use mirui::render::{RenderError, SwQuality};
-use mirui::surface::InputEvent;
+use mirui::render::{RenderError, SwQuality, SwRendererFactory};
 use mirui::surface::framebuf::FramebufSurface;
 use mirui::surface::transport::{PixelTransport, TransferFrame};
+use mirui::surface::{InputEvent, SafeAreaInsets};
 use mirui::text::TextEngine;
 use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
-use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME, XrayState};
+use mirui_live::wire::{
+    CobsLink, DEFAULT_MAX_ENCODED_FRAME, DeviceShell, ShellFittings, ShellKind, XrayState,
+};
 use mirui_sprite_stack::{SpriteStackApi, SpriteStackPlugin};
 use mirvm::{VerifyLimits, VmLimits, VmRuntime};
 use static_cell::ConstStaticCell;
@@ -55,7 +57,8 @@ use board::{
     clock_ns, enable_vcc_3v3_soft_start, init_co5300, init_i2c0, init_touch_on_i2c, now_ms, now_us,
 };
 use ppa_renderer::{
-    PPA_BLEND_CALLS, PPA_BLEND_PX, PPA_FILL_CALLS, PPA_FILL_PX, PpaEngine, PpaSwFactory,
+    EspPpaBlitter, PPA_BLEND_CALLS, PPA_BLEND_PX, PPA_FILL_CALLS, PPA_FILL_PX, PPA_SRM_CALLS,
+    PPA_SRM_PX, PpaEngine,
 };
 use usb_stream::{clear_download_boot_flag, reboot_to_bootloader, start_usb_live_stream};
 
@@ -450,20 +453,41 @@ fn main() -> ! {
     limits.frame_interval_ns = 4_000_000;
     limits.max_module_bytes = 1024 * 1024;
 
+    let mosaico_shell = DeviceShell {
+        kind: ShellKind::Parametric,
+        bezel_insets: [16, 16, 16, 16],
+        housing_radius: 40,
+        ring_width: 10,
+        housing_rgba: [232, 229, 222, 255],
+        accent_rgba: [78, 84, 96, 255],
+        fittings: ShellFittings::USB_BOTTOM
+            .union(ShellFittings::SIDE_BUTTON_RIGHT)
+            .union(ShellFittings::SPEAKER_BOTTOM),
+    };
+
     let link = CobsLink::<_, DEFAULT_MAX_ENCODED_FRAME>::new(usb_stream);
     let mut live = LiveHost::new(link)
         .with_device_name(DEVICE_NAME)
         .with_free_heap_fn(|| esp_alloc::HEAP.free())
         .with_theme_resolver(studio_palette)
+        .with_screen_radius(28)
+        .with_shell(mosaico_shell)
         .with_limits(limits);
 
     let pending_input: Cell<Option<InputEvent>> = Cell::new(None);
     let transport = Core1QspiTransport {
         xray: live.xray_shared(),
     };
+    let safe_pad = Fixed::from_int(8);
     let surface =
         FramebufSurface::ping_pong(fb_a, fb_b, LCD_W, LCD_H, ColorFormat::RGB565, transport)
             .scale(Fixed::from_int(HIDPI_SCALE))
+            .safe_area_insets(SafeAreaInsets {
+                top: safe_pad,
+                right: safe_pad,
+                bottom: safe_pad,
+                left: safe_pad,
+            })
             .input(|| pending_input.take())
             .build()
             .expect("480x480 2x HiDPI zero-copy ping-pong FramebufSurface");
@@ -500,7 +524,12 @@ fn main() -> ! {
         // At 367 PPI physical (2x Retina), SwQuality::CRISP keeps smooth arcs, smooth rounded
         // buttons, and Retina anti-aliased Geist text while running vector paths 2.4x faster.
         let builder = App::builder(surface)
-            .renderer(PpaSwFactory::new(SwQuality::CRISP, Rc::clone(&ppa_engine)))
+            .renderer(
+                SwRendererFactory::affine()
+                    .with_quality(SwQuality::CRISP)
+                    .with_sdf_cache_bytes(96 * 1024)
+                    .with_blitter(EspPpaBlitter::new(Rc::clone(&ppa_engine))),
+            )
             .config(
                 AppConfig::desktop()
                     .text_engine(TextEngine::SIMPLE)
@@ -578,6 +607,7 @@ fn main() -> ! {
             if matches!(ev, InputEvent::PointerDown { .. }) {
                 haptic.pulse(12);
             }
+            live.notify_local_input(now_ms());
             pending_input.set(Some(ev));
         }
         haptic.tick();
@@ -625,12 +655,14 @@ fn main() -> ! {
             let ppa_px = PPA_FILL_PX.swap(0, Ordering::Relaxed);
             let bl_calls = PPA_BLEND_CALLS.swap(0, Ordering::Relaxed);
             let bl_px = PPA_BLEND_PX.swap(0, Ordering::Relaxed);
+            let srm_calls = PPA_SRM_CALLS.swap(0, Ordering::Relaxed);
+            let srm_px = PPA_SRM_PX.swap(0, Ordering::Relaxed);
             let t = last_presented_timings;
             let us = |v: Option<u64>| v.map(|ns| (ns / 1000) as u32).unwrap_or(0);
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={} flsh={} seed={}] wait_c1={wait_us}us c1_qspi80={c1_us}us px={px} ppa_f={ppa_calls}/{ppa_px} ppa_b={bl_calls}/{bl_px} touch=0x{:04x}/{}",
+                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={} flsh={} seed={}] wait_c1={wait_us}us c1_qspi80={c1_us}us px={px} ppa_f={ppa_calls}/{ppa_px} ppa_b={bl_calls}/{bl_px} ppa_s={srm_calls}/{srm_px} touch=0x{:04x}/{}",
                     us(t.input_ns()),
                     us(t.systems_ns()),
                     us(t.layout_ns()),

@@ -21,3 +21,7 @@
 *(.text.*__fn_cos_deg*)
 *(.text.*__fn_line*)
 *(.text.*5mirui2ui6layout4flex*compute_node*)
+
+/* Hot mirui-sprite-stack 3D FPU W-buffer RGB565 scanline loops in 320 MHz 0-wait-state HP SRAM (~2.5 KiB). */
+*(.text.*solid_tri_f32_wbuf_565_inner*)
+*(.text.*textured_tri_f32_wbuf_565_inner*)
