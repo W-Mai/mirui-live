@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use dual::DualLink;
 use mirui_live::wire::{
-    ByteStream, Caps, Hello, LiveLink, PROTOCOL_VERSION, Ping, Welcome, WireMessage,
-    decode_message, encode_cobs_crc16, encode_message,
+    ByteStream, Caps, Hello, LiveLink, PROTOCOL_VERSION, Ping, Welcome, WireColorFormat,
+    WireMessage, decode_message, encode_cobs_crc16, encode_message,
 };
 
 #[derive(Default, Clone)]
@@ -73,6 +73,7 @@ fn welcome() -> Vec<u8> {
             free_heap: 0,
             device_name: "board",
             scale_q8: 256,
+            color_format: WireColorFormat::Rgb565Swapped,
             safe_insets: [0; 4],
             screen_radius: 0,
             shell: None,

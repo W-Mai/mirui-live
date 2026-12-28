@@ -39,9 +39,9 @@ use mirui::prelude::*;
 use mirui::render::font::{Font, FontManager, FontToken};
 use mirui::render::texture::ColorFormat;
 use mirui::render::{RenderError, SwQuality, SwRendererFactory};
+use mirui::surface::InputEvent;
 use mirui::surface::framebuf::FramebufSurface;
 use mirui::surface::transport::{PixelTransport, TransferFrame};
-use mirui::surface::{InputEvent, SafeAreaInsets};
 use mirui::text::TextEngine;
 use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
 use mirui_live::wire::{
@@ -455,9 +455,9 @@ fn main() -> ! {
 
     let mosaico_shell = DeviceShell {
         kind: ShellKind::Parametric,
-        bezel_insets: [16, 16, 16, 16],
-        housing_radius: 40,
-        ring_width: 10,
+        bezel_insets: [12, 12, 12, 12],
+        housing_radius: 36,
+        ring_width: 7,
         housing_rgba: [232, 229, 222, 255],
         accent_rgba: [78, 84, 96, 255],
         fittings: ShellFittings::USB_BOTTOM
@@ -478,16 +478,9 @@ fn main() -> ! {
     let transport = Core1QspiTransport {
         xray: live.xray_shared(),
     };
-    let safe_pad = Fixed::from_int(8);
     let surface =
         FramebufSurface::ping_pong(fb_a, fb_b, LCD_W, LCD_H, ColorFormat::RGB565, transport)
             .scale(Fixed::from_int(HIDPI_SCALE))
-            .safe_area_insets(SafeAreaInsets {
-                top: safe_pad,
-                right: safe_pad,
-                bottom: safe_pad,
-                left: safe_pad,
-            })
             .input(|| pending_input.take())
             .build()
             .expect("480x480 2x HiDPI zero-copy ping-pong FramebufSurface");

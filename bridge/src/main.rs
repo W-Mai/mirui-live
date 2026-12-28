@@ -270,6 +270,8 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "h": info.viewport_h,
             "scale_q8": info.scale_q8,
             "scale": f64::from(info.scale_q8) / 256.0,
+            "color_format": info.color_format as u8,
+            "color_format_label": info.color_format.label(),
             "safe_insets": info.safe_insets,
             "screen_radius": info.screen_radius,
             "shell": info.shell.map(|s| json!({
