@@ -383,6 +383,15 @@ impl Co5300 {
                 }
             }
         }
+        if let Some(xray) = xray
+            && xray.enabled()
+        {
+            for r in 0..chunk_rows {
+                let dst_off = r * row_bytes;
+                let py = (y_start + r) as i32;
+                composite_xray_scanline(&mut out[dst_off..dst_off + row_bytes], 0, py, xray);
+            }
+        }
         chunk_bytes
     }
 
@@ -401,7 +410,8 @@ impl Co5300 {
         rotation: DisplayRotation,
         xray: &XrayState,
     ) {
-        let xray_opt = xray.enabled().then_some(xray);
+        let rotated_xray = xray.enabled().then(|| rotate_xray_state(xray, rotation));
+        let xray_opt = rotated_xray.as_ref();
         let Some(panel_area) = rotation.rotate_physical_rect(area, LCD_W, LCD_H) else {
             return;
         };
@@ -493,6 +503,56 @@ impl Co5300 {
             cur_bytes = next_bytes;
         }
     }
+}
+
+#[inline]
+fn rotate_xray_rect(rect: XrayRect, rotation: DisplayRotation) -> XrayRect {
+    if rect.is_empty() || rotation == DisplayRotation::Deg0 {
+        return rect;
+    }
+    let logical_w = LCD_W / (HIDPI_SCALE as u16);
+    let logical_h = LCD_H / (HIDPI_SCALE as u16);
+    let x0 = i32::from(rect.x).max(0);
+    let y0 = i32::from(rect.y).max(0);
+    let x1 = i32::from(rect.x).saturating_add(i32::from(rect.w));
+    let y1 = i32::from(rect.y).saturating_add(i32::from(rect.h));
+    if x1 <= x0 || y1 <= y0 {
+        return XrayRect::default();
+    }
+    let Some(pr) = PhysicalRect::new(x0 as u16, y0 as u16, (x1 - x0) as u16, (y1 - y0) as u16)
+    else {
+        return XrayRect::default();
+    };
+    let Some(rot) = rotation.rotate_physical_rect(pr, logical_w, logical_h) else {
+        return XrayRect::default();
+    };
+    XrayRect {
+        x: rot.x() as i16,
+        y: rot.y() as i16,
+        w: rot.width(),
+        h: rot.height(),
+    }
+}
+
+fn rotate_xray_state(xray: &XrayState, rotation: DisplayRotation) -> XrayState {
+    if rotation == DisplayRotation::Deg0 {
+        return *xray;
+    }
+    let mut out = *xray;
+    out.selected = rotate_xray_rect(xray.selected, rotation);
+    out.hovered = rotate_xray_rect(xray.hovered, rotation);
+    let [pt, pr, pb, pl] = xray.pad;
+    out.pad = match rotation {
+        DisplayRotation::Deg0 => [pt, pr, pb, pl],
+        DisplayRotation::Deg90 => [pl, pt, pr, pb],
+        DisplayRotation::Deg180 => [pb, pl, pt, pr],
+        DisplayRotation::Deg270 => [pr, pb, pl, pt],
+    };
+    let count = usize::from(xray.box_count).min(out.boxes.len());
+    for b in &mut out.boxes[..count] {
+        b.rect = rotate_xray_rect(b.rect, rotation);
+    }
+    out
 }
 
 #[inline]

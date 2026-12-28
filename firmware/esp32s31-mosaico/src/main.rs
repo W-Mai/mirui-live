@@ -21,7 +21,7 @@ mod ppa_renderer;
 mod usb_stream;
 
 use alloc::rc::Rc;
-use core::cell::{Cell, RefCell, UnsafeCell};
+use core::cell::{RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use esp_alloc::MemoryCapability;
@@ -500,14 +500,14 @@ fn main() -> ! {
         .with_shell(mosaico_shell)
         .with_limits(limits);
 
-    let pending_input: Cell<Option<InputEvent>> = Cell::new(None);
+    let pending_input: RefCell<Option<InputEvent>> = RefCell::new(None);
     let transport = Core1QspiTransport {
         xray: live.xray_shared(),
     };
     let surface =
         FramebufSurface::ping_pong(fb_a, fb_b, LCD_W, LCD_H, ColorFormat::RGB565, transport)
             .scale(Fixed::from_int(HIDPI_SCALE))
-            .input(|| pending_input.take())
+            .input(|| pending_input.borrow_mut().take())
             .build()
             .expect("480x480 2x HiDPI zero-copy ping-pong FramebufSurface");
 
@@ -631,12 +631,14 @@ fn main() -> ! {
 
     let idle_delay = Delay::new();
     loop {
-        if let Some(ev) = touch.poll_event(preview.app_mut().display_rotation()) {
+        if pending_input.borrow().is_none()
+            && let Some(ev) = touch.poll_event(preview.app_mut().display_rotation())
+        {
             if matches!(ev, InputEvent::PointerDown { .. }) {
                 haptic.pulse(12);
             }
             live.notify_local_input(now_ms());
-            pending_input.set(Some(ev));
+            *pending_input.borrow_mut() = Some(ev);
         }
         haptic.tick();
 
@@ -678,7 +680,7 @@ fn main() -> ! {
             }
         } else {
             prev_presented = false;
-            if preview.app_mut().is_suspended() {
+            if preview.app_mut().is_suspended() && pending_input.borrow().is_none() {
                 let sleep_us = preview
                     .app_mut()
                     .next_wake_ns()
