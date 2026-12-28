@@ -1,0 +1,646 @@
+//! ESP-Mosaico (ESP32-S31) 480x480 AMOLED Touch `mirui-live` Open-Host Firmware.
+//!
+//! Full hardware performance stack:
+//! - Dual-Core 320 MHz RISC-V (`riscv32imafc`):
+//!   * Core 0: `mirui` + `mirvm` (`-O3` + `.rwtext` IRAM), CST9220 capacitive touch,
+//!     and preemptive High-Speed 480 Mbps USB-OTG CDC-ACM Live-Link (`PID 0x3032`)
+//!   * Core 1: Dedicated zero-copy `FramebufSurface::ping_pong` (`PixelTransport`)
+//!     80 MHz QSPI ping-pong AXI-GDMA display flush + on-the-fly 2D X-Ray compositor
+//! - 16 MB Octal/Hex PSRAM @ 250 MHz (`MPLL 500 MHz`) with zero-copy ping-pong 480x480 buffers
+//! - Full `mirvm::NativeProfile::default()` (all 3,616+ Mirui widgets & APIs in 16 MB Flash)
+//! - Haptic pulse on tap & module mount + 1.5s AI button or `\x00MIRUI_BOOT\x00` zero-button DFU
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod audio;
+mod board;
+mod ppa_renderer;
+mod usb_stream;
+
+use alloc::rc::Rc;
+use core::cell::{Cell, RefCell, UnsafeCell};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use esp_alloc::MemoryCapability;
+use esp_hal::{
+    clock::{ClockConfig, CpuClock, ll::MpllClkConfig},
+    gpio::{Input, InputConfig, Level, Output, OutputConfig, Pin, Pull},
+    psram::{Psram, PsramConfig},
+    system::{CpuControl, Stack},
+    timer::timg::TimerGroup,
+};
+use mirui::app::StepOutcome;
+use mirui::core::cache::MaxSize;
+use mirui::ecs::FrameTimings;
+use mirui::prelude::*;
+use mirui::render::font::{Font, FontManager, FontToken};
+use mirui::render::texture::ColorFormat;
+use mirui::render::{RenderError, SwQuality};
+use mirui::surface::InputEvent;
+use mirui::surface::framebuf::FramebufSurface;
+use mirui::surface::transport::{PixelTransport, TransferFrame};
+use mirui::text::TextEngine;
+use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
+use mirui_live::wire::{CobsLink, DEFAULT_MAX_ENCODED_FRAME, XrayState};
+use mirui_sprite_stack::{SpriteStackApi, SpriteStackPlugin};
+use mirvm::{VerifyLimits, VmLimits, VmRuntime};
+use static_cell::ConstStaticCell;
+
+use audio::Speaker;
+use board::{
+    BoardVariant, ButtonAction, FB_BYTES, HIDPI_SCALE, HapticMotor, LCD_H, LCD_W, SideButton,
+    clock_ns, enable_vcc_3v3_soft_start, init_co5300, init_i2c0, init_touch_on_i2c, now_ms, now_us,
+};
+use ppa_renderer::{
+    PPA_BLEND_CALLS, PPA_BLEND_PX, PPA_FILL_CALLS, PPA_FILL_PX, PpaEngine, PpaSwFactory,
+};
+use usb_stream::{clear_download_boot_flag, reboot_to_bootloader, start_usb_live_stream};
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+const DEVICE_NAME: &str = "ESP32-S31 Mosaico";
+const UI_FONT_MIRX: &[u8] = include_bytes!("../assets/ui_geist.mirx");
+const FALLBACK_CJK_MIRX: &[u8] = include_bytes!("../assets/misans_ui.mirx");
+
+static CORE1_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::new());
+
+/// Lock-free single-slot Core 0 -> Core 1 zero-copy asynchronous QSPI display queue.
+///
+/// Backed by `mirui`'s native `FramebufSurface::ping_pong` (`BackbufferPersistence::DoubleBuffered`):
+/// Core 0 renders Frame N+1 directly into slot B while Core 1 flushes slot A over 80 MHz QSPI DMA
+/// with ZERO `memcpy`. ESP32-S31's shared L1 D-Cache keeps PSRAM coherent across both cores.
+struct FlushJob {
+    ptr: *const u8,
+    len: usize,
+    area: PhysicalRect,
+    xray: XrayState,
+}
+
+struct AsyncFlushQueue {
+    lcd_ready: AtomicBool,
+    busy: AtomicBool,
+    job: UnsafeCell<FlushJob>,
+    last_wait_us: AtomicU32,
+    last_c1_flush_us: AtomicU32,
+    last_dirty_px: AtomicU32,
+}
+
+unsafe impl Sync for AsyncFlushQueue {}
+
+static FLUSH_Q: AsyncFlushQueue = AsyncFlushQueue {
+    lcd_ready: AtomicBool::new(false),
+    busy: AtomicBool::new(false),
+    job: UnsafeCell::new(FlushJob {
+        ptr: core::ptr::null(),
+        len: 0,
+        area: PhysicalRect::EMPTY,
+        xray: XrayState::empty(),
+    }),
+    last_wait_us: AtomicU32::new(0),
+    last_c1_flush_us: AtomicU32::new(0),
+    last_dirty_px: AtomicU32::new(0),
+};
+
+struct Core1Transfer {
+    buf: Option<&'static mut [u8]>,
+}
+
+impl Drop for Core1Transfer {
+    fn drop(&mut self) {
+        if self.buf.is_some() {
+            while FLUSH_Q.busy.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+struct Core1QspiTransport {
+    xray: Rc<RefCell<XrayState>>,
+}
+
+impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
+    type Transfer = Core1Transfer;
+
+    #[inline]
+    fn buffer_slice<'a>(buf: &'a &'static mut [u8]) -> &'a [u8] {
+        buf
+    }
+
+    #[inline]
+    fn buffer_slice_mut<'a>(buf: &'a mut &'static mut [u8]) -> &'a mut [u8] {
+        buf
+    }
+
+    fn start(
+        &mut self,
+        buf: &'static mut [u8],
+        frame: TransferFrame<'_>,
+    ) -> Result<Self::Transfer, (&'static mut [u8], RenderError)> {
+        while FLUSH_Q.busy.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let area = frame.bounding_rect();
+        if !area.is_empty() {
+            let xray = self.xray.borrow().clone();
+            let ptr = buf.as_ptr();
+            let len = buf.len();
+            // SAFETY: `busy == false` guarantees Core 1 is idle. `Core1Transfer` retains
+            // ownership of `buf` until `wait()` / `Drop` observes `busy == false`.
+            unsafe {
+                *FLUSH_Q.job.get() = FlushJob {
+                    ptr,
+                    len,
+                    area,
+                    xray,
+                };
+            }
+            FLUSH_Q.last_dirty_px.store(
+                u32::from(area.width()) * u32::from(area.height()),
+                Ordering::Relaxed,
+            );
+            FLUSH_Q.busy.store(true, Ordering::Release);
+        }
+        Ok(Core1Transfer { buf: Some(buf) })
+    }
+
+    fn wait(
+        &mut self,
+        mut transfer: Self::Transfer,
+    ) -> Result<&'static mut [u8], (&'static mut [u8], RenderError)> {
+        let t0 = now_us();
+        while FLUSH_Q.busy.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        FLUSH_Q
+            .last_wait_us
+            .store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
+        Ok(transfer.buf.take().expect("Core1Transfer buf"))
+    }
+
+    #[inline]
+    fn is_done(&self, _transfer: &Self::Transfer) -> bool {
+        !FLUSH_Q.busy.load(Ordering::Acquire)
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Exact dark/light palette matching mirui's Web Playground (`studio`).
+fn studio_palette(dark: bool) -> Theme {
+    let rgb = Color::rgb;
+    let (base, paper, ink, inset, muted, line, blue, green, red) = if dark {
+        (
+            Theme::dark(),
+            rgb(20, 21, 24),
+            rgb(236, 236, 238),
+            rgb(32, 34, 39),
+            rgb(159, 162, 172),
+            rgb(67, 70, 80),
+            rgb(111, 130, 255),
+            rgb(64, 192, 104),
+            rgb(240, 88, 96),
+        )
+    } else {
+        (
+            Theme::light(),
+            rgb(255, 255, 255),
+            rgb(30, 32, 36),
+            rgb(242, 243, 246),
+            rgb(95, 101, 113),
+            rgb(212, 215, 221),
+            rgb(52, 82, 255),
+            rgb(34, 152, 74),
+            rgb(216, 56, 68),
+        )
+    };
+    base.with_many([
+        (ColorToken::Surface, paper),
+        (ColorToken::OnSurface, ink),
+        (ColorToken::SurfaceVariant, inset),
+        (ColorToken::OnSurfaceVariant, muted),
+        (ColorToken::Outline, line),
+        (ColorToken::Primary, blue),
+        (ColorToken::Success, green),
+        (ColorToken::Error, red),
+        (
+            ColorToken::Secondary,
+            if dark { rgb(43, 45, 51) } else { ink },
+        ),
+        (ColorToken::OnSecondary, rgb(247, 247, 248)),
+        (
+            ColorToken::OnPrimary,
+            if dark { rgb(14, 15, 17) } else { paper },
+        ),
+    ])
+}
+
+#[mirui::compose]
+fn splash_view() -> Entity {
+    ui! {
+        Column (
+            width: Dimension::FULL,
+            height: Dimension::FULL,
+            padding: 16,
+            gap: 10,
+            align: AlignItems::Center,
+            justify: JustifyContent::Center,
+            bg_color: ColorToken::Surface
+        ) {
+            Column (
+                padding: Padding::hv(10, 4),
+                border_radius: 8,
+                bg_color: ColorToken::SurfaceVariant,
+                align: AlignItems::Center
+            ) {
+                Text ("MIRUI LIVE 2x HiDPI", font_size: 10, text_color: ColorToken::Primary)
+            }
+            Text ("mirui live", font_size: 22, text_color: ColorToken::OnSurface)
+            Text ("ESP-Mosaico 240x240 @2x", font_size: 11, text_color: ColorToken::OnSurfaceVariant)
+            Row (gap: 6, align: AlignItems::Center) {
+                Column (
+                    padding: Padding::hv(7, 4),
+                    border_radius: 6,
+                    bg_color: ColorToken::SurfaceVariant
+                ) {
+                    Text ("80M QSPI", font_size: 9, text_color: ColorToken::Success)
+                }
+                Column (
+                    padding: Padding::hv(7, 4),
+                    border_radius: 6,
+                    bg_color: ColorToken::SurfaceVariant
+                ) {
+                    Text ("HW PPA", font_size: 9, text_color: ColorToken::Primary)
+                }
+                Column (
+                    padding: Padding::hv(7, 4),
+                    border_radius: 6,
+                    bg_color: ColorToken::SurfaceVariant
+                ) {
+                    Text ("ES8311", font_size: 9, text_color: ColorToken::Success)
+                }
+                Column (
+                    padding: Padding::hv(7, 4),
+                    border_radius: 6,
+                    bg_color: ColorToken::SurfaceVariant
+                ) {
+                    Text ("3D STACK", font_size: 9, text_color: ColorToken::Primary)
+                }
+            }
+            Column (
+                padding: Padding::hv(12, 8),
+                border_radius: 10,
+                border_width: 1,
+                border_color: ColorToken::Outline,
+                bg_color: ColorToken::SurfaceVariant,
+                gap: 4,
+                align: AlignItems::Center
+            ) {
+                Text ("USB-HS Live-Link Ready", font_size: 11, text_color: ColorToken::Success)
+                Text ("Push from Studio or CLI", font_size: 10, text_color: ColorToken::OnSurfaceVariant)
+            }
+        }
+    }
+}
+
+#[esp_hal::main]
+fn main() -> ! {
+    clear_download_boot_flag();
+
+    // 320 MHz dual-core RISC-V + 500 MHz MPLL (enables 250 MHz Octal PSRAM!).
+    let mut clk = ClockConfig::from(CpuClock::_320MHz);
+    clk.mpll_clk = Some(MpllClkConfig::_500);
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(clk));
+
+    // Start preemptive High-Speed USB-OTG CDC-ACM FIRST so `\x00MIRUI_BOOT\x00` always works.
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0);
+    let usb_stream = start_usb_live_stream(peripherals.FROM_CPU_INTR2, peripherals.USB_HS);
+
+    // 64 KiB fast internal HP SRAM heap (leaving generous >= 40 KiB HP SRAM `.stack`
+    // + ~220 KiB `.rwtext` zero-wait-state mirvm/rasterizer/paint/line/SDF kernel)
+    // plus remaining ~8 MiB of 250 MHz Octal PSRAM.
+    esp_alloc::heap_allocator!(size: 64 * 1024);
+    let psram = Psram::new(peripherals.PSRAM, PsramConfig::default());
+    let (psram_ptr, psram_len) = psram.raw_parts();
+    // 128-byte aligned for ESP32-S31 PSRAM DMA2D / PPA cache-line requirements.
+    let fb_stride_aligned = (FB_BYTES + 127) & !127;
+    assert!(psram_len > fb_stride_aligned * 2 + 256 * 1024);
+
+    // Zero-copy ping-pong 480x480 native little-endian `RGB565` framebuffers in 250 MHz PSRAM.
+    // Core 1 byte-swaps to CO5300 big-endian wire order on the fly during 80 MHz QSPI packing.
+    let fb_a: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(psram_ptr, FB_BYTES) };
+    let fb_b: &'static mut [u8] =
+        unsafe { core::slice::from_raw_parts_mut(psram_ptr.add(fb_stride_aligned), FB_BYTES) };
+
+    // Hardware ESP32-S31 PPA 2D Fill & Blend engine shared across `LivePreview::rebuild`.
+    // Verify DMA2D in-place BG==OUT aliasing on PSRAM before clearing framebuffers.
+    let mut ppa_engine = PpaEngine::new(
+        peripherals.PPA,
+        peripherals.DMA2D_TX_CH0,
+        peripherals.DMA2D_TX_CH1,
+        peripherals.DMA2D_RX_CH0,
+    );
+    let ppa_blend_ok = ppa_engine.verify_inplace_blend(fb_a, fb_b);
+    let ppa_engine = Rc::new(RefCell::new(ppa_engine));
+
+    fb_a.fill(0);
+    fb_b.fill(0);
+
+    let heap_offset = fb_stride_aligned * 2;
+    unsafe {
+        esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+            psram_ptr.add(heap_offset),
+            psram_len - heap_offset,
+            MemoryCapability::External.into(),
+        ));
+    }
+
+    // Power rails + automatic eFuse v1.0 / v1.2 board detection.
+    let _pwr_sw = Output::new(
+        peripherals.GPIO57,
+        Level::High,
+        OutputConfig::default().with_drive_mode(esp_hal::gpio::DriveMode::OpenDrain),
+    );
+    let mut vcc_en = Output::new(peripherals.GPIO60, Level::High, OutputConfig::default());
+    enable_vcc_3v3_soft_start(&mut vcc_en);
+
+    let variant = BoardVariant::detect();
+    let (lcd_scl, lcd_rst) = if variant.is_v1_0() {
+        (peripherals.GPIO44.degrade(), peripherals.GPIO42.degrade())
+    } else {
+        (peripherals.GPIO42.degrade(), peripherals.GPIO44.degrade())
+    };
+    let (_codec_pwr, i2c_sda, i2c_scl) = if variant.is_v1_0() {
+        // v1.0 boards gate ES8311 CODEC_3V3 via GPIO56 (active-high); v1.2 ties it to VCC_3V3.
+        let codec_pwr = Output::new(peripherals.GPIO56, Level::High, OutputConfig::default());
+        (
+            Some(codec_pwr),
+            peripherals.GPIO0.degrade(),
+            peripherals.GPIO1.degrade(),
+        )
+    } else {
+        (
+            None,
+            peripherals.GPIO56.degrade(),
+            peripherals.GPIO3.degrade(),
+        )
+    };
+
+    // Launch Core 1 (320 MHz APP CPU) as our dedicated zero-copy 80 MHz QSPI DMA display engine!
+    let spi3 = peripherals.SPI3;
+    let dma_ch = peripherals.DMA_AXI_CH0;
+    let d0 = peripherals.GPIO36.degrade();
+    let d1 = peripherals.GPIO51.degrade();
+    let d2 = peripherals.GPIO35.degrade();
+    let d3 = peripherals.GPIO9.degrade();
+    let cs_pin = peripherals.GPIO50.degrade();
+    let mut cpu_control = CpuControl::new(peripherals.CPU_CTRL);
+    let _core1_guard = cpu_control
+        .start_app_core(CORE1_STACK.take(), move || {
+            let mut lcd = init_co5300(spi3, dma_ch, lcd_scl, d0, d1, d2, d3, cs_pin, lcd_rst);
+            FLUSH_Q.lcd_ready.store(true, Ordering::Release);
+            loop {
+                if FLUSH_Q.busy.load(Ordering::Acquire) {
+                    // SAFETY: Core 0 transferred exclusive read ownership of `ptr..ptr+len` via
+                    // `Core1Transfer` until we clear `busy` with `Release`.
+                    let (fb, area, xray) = unsafe {
+                        let r = &*FLUSH_Q.job.get();
+                        (
+                            core::slice::from_raw_parts(r.ptr, r.len),
+                            r.area,
+                            r.xray.clone(),
+                        )
+                    };
+                    let t0 = now_us();
+                    lcd.flush_region_with_xray(fb, area, &xray);
+                    FLUSH_Q
+                        .last_c1_flush_us
+                        .store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
+                    FLUSH_Q.busy.store(false, Ordering::Release);
+                } else {
+                    core::hint::spin_loop();
+                }
+            }
+        })
+        .expect("start Core 1 QSPI worker");
+
+    let mut haptic = HapticMotor::new(Output::new(
+        peripherals.GPIO8,
+        Level::Low,
+        OutputConfig::default(),
+    ));
+    let mut ai_button = SideButton::new(Input::new(
+        peripherals.GPIO7,
+        InputConfig::default().with_pull(Pull::Up),
+    ));
+    haptic.pulse(28);
+
+    mirui::core::time::set_clock(clock_ns);
+
+    let mut limits = LiveLimits::desktop();
+    limits.frame_interval_ns = 4_000_000;
+    limits.max_module_bytes = 1024 * 1024;
+
+    let link = CobsLink::<_, DEFAULT_MAX_ENCODED_FRAME>::new(usb_stream);
+    let mut live = LiveHost::new(link)
+        .with_device_name(DEVICE_NAME)
+        .with_free_heap_fn(|| esp_alloc::HEAP.free())
+        .with_theme_resolver(studio_palette)
+        .with_limits(limits);
+
+    let pending_input: Cell<Option<InputEvent>> = Cell::new(None);
+    let transport = Core1QspiTransport {
+        xray: live.xray_shared(),
+    };
+    let surface =
+        FramebufSurface::ping_pong(fb_a, fb_b, LCD_W, LCD_H, ColorFormat::RGB565, transport)
+            .scale(Fixed::from_int(HIDPI_SCALE))
+            .input(|| pending_input.take())
+            .build()
+            .expect("480x480 2x HiDPI zero-copy ping-pong FramebufSurface");
+
+    // Decode Studio proportional Geist + CJK fallback fonts once (zero-copy borrowed
+    // from 250 MHz PSRAM `.rodata`, cloned cheaply across `LivePreview::rebuild`).
+    let font_limits = &mirx::reader::PayloadLimits::HOST;
+    let studio_font = Font::from_mirx_with("Geist Studio", 12, UI_FONT_MIRX, font_limits).ok();
+    let fallback_cjk =
+        Font::from_mirx_with("MiSans Studio", 12, FALLBACK_CJK_MIRX, font_limits).ok();
+
+    // Wait for Core 1's CO5300 init (~960 ms after VCC_3V3 ramp) before probing I2C0
+    // so both the ES8311 audio codec and CST9220 touch MCU are out of power-on reset!
+    while !FLUSH_Q.lcd_ready.load(Ordering::Acquire) {
+        haptic.tick();
+        core::hint::spin_loop();
+    }
+
+    let mut i2c = init_i2c0(peripherals.I2C0, i2c_sda, i2c_scl);
+    let speaker = Speaker::new(
+        &mut i2c,
+        peripherals.I2S0,
+        peripherals.DMA_CH0,
+        peripherals.GPIO54,
+        peripherals.GPIO37,
+        peripherals.GPIO49,
+        peripherals.GPIO52,
+        peripherals.GPIO45,
+    );
+    let mut touch = init_touch_on_i2c(i2c, peripherals.GPIO6.degrade());
+
+    let speaker_for_preview = speaker.clone();
+    let build_preview = move |host: &mut LiveHost<_>, surface| {
+        // At 367 PPI physical (2x Retina), SwQuality::CRISP keeps smooth arcs, smooth rounded
+        // buttons, and Retina anti-aliased Geist text while running vector paths 2.4x faster.
+        let builder = App::builder(surface)
+            .renderer(PpaSwFactory::new(SwQuality::CRISP, Rc::clone(&ppa_engine)))
+            .config(
+                AppConfig::desktop()
+                    .text_engine(TextEngine::SIMPLE)
+                    .offscreen_pool_budget(2 * 1024 * 1024)
+                    .path_capacity(256),
+            )
+            .theme(studio_palette(true))
+            .manual_clock();
+
+        let mut app = if let Some(base_font) = studio_font.clone() {
+            let fonts = FontManager::new(MaxSize::Bytes(512 * 1024), base_font.clone());
+            fonts.add_static(FontToken::Heading, base_font.clone());
+            fonts.add_static(FontToken::Mono, base_font);
+            if let Some(cjk) = fallback_cjk.clone() {
+                fonts.add_static(FontToken::FALLBACK, cjk);
+            }
+            builder.fonts(fonts).build()
+        } else {
+            builder.build()
+        };
+
+        app.request_timings(true);
+        app.add_plugin(SpriteStackPlugin);
+        app.add_plugin(speaker_for_preview.plugin());
+        app.add_resource(
+            VmRuntime::new()
+                .with_native_api::<SpriteStackApi>()
+                .expect("register SpriteStackApi"),
+        );
+        let vm = host.attach(&mut app);
+        vm.limits = VerifyLimits {
+            max_function_instructions: 8192,
+            max_instructions: 65536,
+            ..VerifyLimits::default()
+        };
+        vm.set_vm_limits(VmLimits::default());
+        app
+    };
+
+    let mut app = build_preview(&mut live, surface);
+    let root = app.spawn_root().id();
+    app.compose(root, splash_view());
+    let _ = app.prepare_text_layout();
+    let _ = app.try_step();
+
+    let mut preview = LivePreview::new(app, build_preview);
+    live.send_log(
+        0,
+        &alloc::format!(
+            "{DEVICE_NAME} {} Dual-Core ready (80M QSPI + PPA Fill/Blend={} + 96K SDF + SpriteStack + ES8311 0x{:04x} ready={}, CST9220 0x{:04x} ready={}, free={} KiB)",
+            variant.label(),
+            ppa_blend_ok,
+            speaker.codec_id(),
+            speaker.is_ready(),
+            touch.chip_id(),
+            touch.is_ready(),
+            esp_alloc::HEAP.free() / 1024
+        ),
+    );
+
+    let mut last_perf_log_ms = now_ms();
+    let mut last_c0_step_us: u32 = 0;
+    let mut last_presented_timings = FrameTimings::default();
+
+    // Smooth post-mount frame pacing: when a route switch mounts a new VM page
+    // and runs initial layout (40-120 ms on Frame 0), capping the very next
+    // simulation step to 16.67 ms prevents `SNAPPY` enter transitions from
+    // leaping 75% ahead on Frame 1 and skipping their visible interpolation frames.
+    let mut last_wall_ns = clock_ns();
+    let mut paced_ns = last_wall_ns;
+    let mut prev_presented = false;
+
+    loop {
+        if let Some(ev) = touch.poll_event() {
+            if matches!(ev, InputEvent::PointerDown { .. }) {
+                haptic.pulse(12);
+            }
+            pending_input.set(Some(ev));
+        }
+        haptic.tick();
+
+        if matches!(ai_button.poll_action(), ButtonAction::LongHoldBootloader) {
+            reboot_to_bootloader();
+        }
+
+        let frame_t0 = clock_ns();
+        let raw_dt_ns = frame_t0.saturating_sub(last_wall_ns);
+        last_wall_ns = frame_t0;
+        let sim_dt_ns = if prev_presented && raw_dt_ns > 22_000_000 {
+            16_667_000
+        } else {
+            raw_dt_ns
+        };
+        paced_ns = paced_ns.saturating_add(sim_dt_ns);
+
+        let report = preview.tick(&mut live, paced_ns);
+        speaker.pump();
+        if report.force_full_render {
+            haptic.pulse(30);
+        }
+        if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
+            prev_presented = true;
+            let elapsed_us = (clock_ns().saturating_sub(frame_t0) / 1000) as u32;
+            if elapsed_us > 0 {
+                last_c0_step_us = elapsed_us;
+                live.record_frame_us(elapsed_us);
+            }
+            if let Some(t) = preview.app_mut().world.resource::<FrameTimings>() {
+                last_presented_timings = *t;
+            }
+        } else {
+            prev_presented = false;
+        }
+
+        let now = now_ms();
+        if now.saturating_sub(last_perf_log_ms) >= 1500 && last_c0_step_us > 0 {
+            last_perf_log_ms = now;
+            let wait_us = FLUSH_Q.last_wait_us.load(Ordering::Relaxed);
+            let c1_us = FLUSH_Q.last_c1_flush_us.load(Ordering::Relaxed);
+            let px = FLUSH_Q.last_dirty_px.load(Ordering::Relaxed);
+            let ppa_calls = PPA_FILL_CALLS.swap(0, Ordering::Relaxed);
+            let ppa_px = PPA_FILL_PX.swap(0, Ordering::Relaxed);
+            let bl_calls = PPA_BLEND_CALLS.swap(0, Ordering::Relaxed);
+            let bl_px = PPA_BLEND_PX.swap(0, Ordering::Relaxed);
+            let t = last_presented_timings;
+            let us = |v: Option<u64>| v.map(|ns| (ns / 1000) as u32).unwrap_or(0);
+            live.send_log(
+                0,
+                &alloc::format!(
+                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={} flsh={} seed={}] wait_c1={wait_us}us c1_qspi80={c1_us}us px={px} ppa_f={ppa_calls}/{ppa_px} ppa_b={bl_calls}/{bl_px} touch=0x{:04x}/{}",
+                    us(t.input_ns()),
+                    us(t.systems_ns()),
+                    us(t.layout_ns()),
+                    us(t.render_ns()),
+                    us(t.flush_ns()),
+                    us(t.seed_prev_ns()),
+                    touch.chip_id(),
+                    touch.is_ready() as u8,
+                ),
+            );
+        }
+    }
+}

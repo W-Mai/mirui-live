@@ -102,7 +102,7 @@
 
 ## ESP32-C3 上的固件与模块体积
 
-在 [board.rs](firmware/src/board.rs) 中设置 `DEVICE_NAME` 可自定义开发板名称；启动画面、蓝牙广播和 Live 握手均使用该名称。开启蓝牙时请控制在 29 字节 UTF-8 以内，纯 USB 模式上限为 48 字节。Studio 通过服务 UUID 发现蓝牙设备，并显示当前连接上报的名称。
+在 [board.rs](firmware/esp32c3/src/board.rs) 中设置 `DEVICE_NAME` 可自定义开发板名称；启动画面、蓝牙广播和 Live 握手均使用该名称。开启蓝牙时请控制在 29 字节 UTF-8 以内，纯 USB 模式上限为 48 字节。Studio 通过服务 UUID 发现蓝牙设备，并显示当前连接上报的名称。
 
 参考板使用 128×128 RGB565 屏，无 PSRAM。下表是接入 Flash 暂存之前的基线，记录 Rust 1.100.1、`riscv32imc-unknown-none-elf`、`opt-level = "z"` 和 `lto = "fat"` 下由 espflash 4.7.0 生成的应用镜像。所有版本都保留完整软件绘制。链接路径和工具链可能造成小幅差异。
 
@@ -134,23 +134,23 @@
 
 ### 内置 ESP32-C3 裁剪选表与自定义 `mircc link` 选表
 
-为了让开启蓝牙的参考固件稳妥装入 4 MiB ESP32-C3 的 `factory` 分区（`3,801,088 B`），固件默认通过 [esp32c3_profile.rs](firmware/src/esp32c3_profile.rs)（启用 `--features audio` 时切换为 [esp32c3_audio_profile.rs](firmware/src/esp32c3_audio_profile.rs)）装入 **2,792 / 3,616** 个 `mirui` 原生调用 —— 完整保留 `TextInput`、全部嵌入式控件、布局/样式/动画/Canvas/页面导航接口以及全部 18 个 Studio 与 Playground 预设，仅裁去面向桌面的重型组件（`CodeEditor`、`Table`、`TreeView`、`SplitPane`、`Popover`、`Scrollbar`、`HelpBar`、`ListSelection`、`Clipboard`、`DragDrop`、桌面 `TextDocument`/`TextEditing`、`KeyboardState`/`FocusScope` 与 `TextPath`）。
+为了让开启蓝牙的参考固件稳妥装入 4 MiB ESP32-C3 的 `factory` 分区（`3,801,088 B`），固件默认通过 [esp32c3_profile.rs](firmware/esp32c3/src/esp32c3_profile.rs)（启用 `--features audio` 时切换为 [esp32c3_audio_profile.rs](firmware/esp32c3/src/esp32c3_audio_profile.rs)）装入 **2,792 / 3,616** 个 `mirui` 原生调用 —— 完整保留 `TextInput`、全部嵌入式控件、布局/样式/动画/Canvas/页面导航接口以及全部 18 个 Studio 与 Playground 预设，仅裁去面向桌面的重型组件（`CodeEditor`、`Table`、`TreeView`、`SplitPane`、`Popover`、`Scrollbar`、`HelpBar`、`ListSelection`、`Clipboard`、`DragDrop`、桌面 `TextDocument`/`TextEditing`、`KeyboardState`/`FocusScope` 与 `TextPath`）。
 
 升级 `vendor/mirui` 后，可用脚本重新生成并校验全部预设覆盖率：
 
 ```bash
 MIRCC=/path/to/mircc node scripts/generate-esp32c3-profile.mjs
-mircc inspect firmware/src/esp32c3_profile.rs
+mircc inspect firmware/esp32c3/src/esp32c3_profile.rs
 ```
 
 若设备只运行一组固定模块、希望进一步缩小固件体积（或将 `[profile.release]` 改为 `opt-level = "s"`），把编译产物放入 `dist/`，在仓库根目录用与固件依赖同版本的 `mircc` 生成最小选表：
 
 ```bash
-mircc link dist/*.mirx -o firmware/src/device.rs
-mircc inspect firmware/src/device.rs
+mircc link dist/*.mirx -o firmware/esp32c3/src/device.rs
+mircc inspect firmware/esp32c3/src/device.rs
 ```
 
-在 [firmware/src/main.rs](firmware/src/main.rs) 中将 `ESP32C3_PROFILE` 改为 `include!("device.rs")`（或在 Flash 大于 4 MiB 的板卡上改回 `live.attach(&mut app)` 获得全量开放宿主），保留下方的校验和 VM 预算，再按快速开始中的步骤构建固件。
+在 [firmware/esp32c3/src/main.rs](firmware/esp32c3/src/main.rs) 中将 `ESP32C3_PROFILE` 改为 `include!("device.rs")`（或在 Flash 大于 4 MiB 的板卡上改回 `live.attach(&mut app)` 获得全量开放宿主），保留下方的校验和 VM 预算，再按快速开始中的步骤构建固件。
 
 ```rust
 let vm = live.attach_with_profile(&mut app, include!("device.rs"));
@@ -158,7 +158,18 @@ let vm = live.attach_with_profile(&mut app, include!("device.rs"));
 
 原有编号和命名空间指纹保持不变。只用到已选调用的新模块可以直接加载。增加调用或更新接口定义后，重新生成选表并构建固件。连接后 Studio 会读取实际安装的调用，遇到缺失调用时仍可在浏览器本地预览。
 
-读取 `.mirx` 包本身不需要开放 `mirx` 脚本接口。默认开放版若需提供该接口，在 `firmware/` 下执行 `cargo build --locked --release --features mirvm/mirx-api`。使用选表的固件则按模块的实际导入生成对应调用。
+读取 `.mirx` 包本身不需要开放 `mirx` 脚本接口。默认开放版若需提供该接口，在 `firmware/esp32c3/` 下执行 `cargo build --locked --release --features mirvm/mirx-api`。使用选表的固件则按模块的实际导入生成对应调用。
+
+---
+
+## ESP32-S31 Mosaico 全量开放宿主固件（`firmware/esp32s31-mosaico/`）
+
+面向双核 320 MHz **ESP-Mosaico（ESP32-S31）** 开发板（480×480 CO5300 80 MHz QSPI AMOLED、CST9220 电容触控、16 MB Flash、16 MB 250 MHz Octal PSRAM、硬件 2D PPA、板载 ES8311 + NS4150B 扬声器）：
+
+- **全量开放宿主**：同时内置完整 `mirui`、`mirui_audio`、`mirui_sprite_stack`（`SpriteStack` / `StackViewport` / `HeightField`）与 `mirx` 命名空间，单包上限 1 MiB，Studio 全部预设（含 `Pace`、`Flight PID`、`Marble`、`Nearby`）开箱即热推。
+- **2x HiDPI 视网膜渲染**：逻辑 `240×240` 以 2x 缩放到 `480×480` 物理屏，Core 1 零拷贝双缓冲 80 MHz QSPI DMA 刷屏 + 硬件 PPA Fill/Blend + 96 KiB A8 SDF 字形缓存 + 内置 Geist 与 MiSans 中文字体。
+- **板载 ES8311 音频输出**：16 kHz 8 声部 `AudioMixer` 经 `I2S0`（`MCLK=GPIO54`、`BCLK=GPIO37`、`WS=GPIO49`、`DOUT=GPIO52`、`PA_CTRL=GPIO45`、`I2C0 0x19`）直驱板载扬声器。
+- **USB-HS Live-Link 与免按键 DFU**：抢占式 480 Mbps USB-OTG CDC-ACM（`PID 0x3032`），支持 `\x00MIRUI_BOOT\x00` 或长按 AI 侧键 1.5s 进入下载模式（`firmware/esp32s31-mosaico/flash_live.py --build`）。
 
 ---
 
@@ -167,7 +178,7 @@ let vm = live.attach_with_profile(&mut app, include!("device.rs"));
 1. 使用 `mirui::surface::framebuf::FramebufSurface` 连接显示驱动。参考板在提交显示区域时叠加 X-Ray 布局框，复用一行像素的缓冲。
 2. 对字节流实现 `mirui_live::wire::ByteStream` 并用 `CobsLink` 封装。将链路交给 `mirui_live::device::LiveHost`，在主循环调用 `live.tick(&mut app, now_ns)`（专用预览宿主可调用 `LivePreview::tick(&mut live, now_ns)`）。双链路需要为每个端口维护独立的解码状态。
 
-参见 [应用入口](firmware/src/main.rs)、[双链路](firmware/src/dual.rs)、[BLE](firmware/src/ble.rs) 和 [显示驱动](firmware/src/board.rs)。
+参见 [ESP32-C3 应用入口](firmware/esp32c3/src/main.rs)、[双链路](firmware/esp32c3/src/dual.rs)、[BLE](firmware/esp32c3/src/ble.rs)、[显示驱动](firmware/esp32c3/src/board.rs)，以及 [ESP32-S31 Mosaico 开放宿主入口](firmware/esp32s31-mosaico/src/main.rs)。
 
 ---
 
@@ -202,9 +213,17 @@ bun run build
 
 ```bash
 bash scripts/init-mirui-submodule.sh --rust
-cd firmware
+cd firmware/esp32c3
 cargo build --release
 espflash flash --flash-mode qio --flash-freq 80mhz --partition-table partitions.csv --target-app-partition factory target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
+```
+
+**ESP32-S31 Mosaico**（需 `rustup target add riscv32imafc-unknown-none-elf`）：
+
+```bash
+bash scripts/init-mirui-submodule.sh --rust
+cd firmware/esp32s31-mosaico
+python3 flash_live.py --build
 ```
 
 4 MiB 参考板使用随附的分区表。NVS 和 PHY 位置保持不变，`0x10000..0x3b0000` 留给固件，尾部划出元数据区和两个 128 KiB 数据槽。其他板子更换分区前，请核对原布局并备份相应区域中的数据。
@@ -219,9 +238,9 @@ USB 和蓝牙独立解码。完整的 `Hello` 会将控制权交给发起握手�
 
 在 Studio 打开「三音琴」，点按 C、E 或 G 即可解锁浏览器音频并试听。第二个音比第一个晚 80 毫秒响起。
 
-默认固件不占用音频引脚。要在实机播放同一示例，先确认板卡引脚分配和音频模块供电要求，再把外接 Philips I²S DAC 或功放的 BCLK、WS、DIN 分别接到 GPIO0、GPIO1、GPIO10 并共地。在 `firmware/` 下执行 `cargo build --release --features audio`，仅用 USB 时加 `--no-default-features`。
+默认固件不占用音频引脚。要在实机播放同一示例，先确认板卡引脚分配和音频模块供电要求，再把外接 Philips I²S DAC 或功放的 BCLK、WS、DIN 分别接到 GPIO0、GPIO1、GPIO10 并共地。在 `firmware/esp32c3/` 下执行 `cargo build --release --features audio`，仅用 USB 时加 `--no-default-features`。
 
-开启后设备会提供 `mirui_audio`。后端以 16 kHz 混合 4 个声部，左右声道输出相同的 16 位有符号采样。2 KiB DMA 缓冲区可容纳 32 毫秒音频。示例直接调用 `AudioHandle::tone`，音效库默认为空。按编号播放音效时，在 `firmware/src/audio.rs` 的 `BANK` 中定义音效。
+开启后设备会提供 `mirui_audio`。后端以 16 kHz 混合 4 个声部，左右声道输出相同的 16 位有符号采样。2 KiB DMA 缓冲区可容纳 32 毫秒音频。示例直接调用 `AudioHandle::tone`，音效库默认为空。按编号播放音效时，在 `firmware/esp32c3/src/audio.rs` 的 `BANK` 中定义音效。
 
 ### 3. 启动桥接服务并打开 Studio
 
@@ -253,7 +272,9 @@ Bridge 在 `welcome` 中提供数值型 `session`。`query_caps` 携带当前会
 mirui-live/
 ├── bridge/            # 可选本地 HTTP (:4173) + WS (:4174) <-> 串口/TCP 桥接（mirui-live host）
 ├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm 工作台（WS / Web Serial / WebHID / BLE）
-├── firmware/          # ESP32-C3 + ST7735 参考固件（USB-Serial-JTAG + BLE 5.0 NUS，mirui-live device）
+├── firmware/
+│   ├── esp32c3/          # ESP32-C3 + ST7735 参考固件（USB-Serial-JTAG + BLE 5.0 NUS）
+│   └── esp32s31-mosaico/ # ESP-Mosaico 480×480 2x HiDPI 开放宿主（USB-HS、PPA、ES8311 音频、SpriteStack）
 ├── vendor/mirui/      # W-Mai/mirui 浅克隆稀疏子模块（共享主题和 Rust 运行时）
 ├── scripts/           # 稀疏子模块初始化脚本与 Playground WASM 按需构建脚本
 ├── docs/assets/       # 架构 SVG 图与实机联调截图

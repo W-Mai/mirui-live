@@ -23,8 +23,8 @@ const ROOT = path.resolve(__dirname, '..');
 const MIRCC = process.env.MIRCC || 'mircc';
 const CHECK_ONLY = process.argv.includes('--check');
 
-const PROFILE_OUT = path.join(ROOT, 'firmware/src/esp32c3_profile.rs');
-const AUDIO_PROFILE_OUT = path.join(ROOT, 'firmware/src/esp32c3_audio_profile.rs');
+const PROFILE_OUT = path.join(ROOT, 'firmware/esp32c3/src/esp32c3_profile.rs');
+const AUDIO_PROFILE_OUT = path.join(ROOT, 'firmware/esp32c3/src/esp32c3_audio_profile.rs');
 
 // Desktop-only heavy widgets & APIs omitted from the 4 MiB ESP32-C3 profile (Stage 2A).
 // Keeps `TextInput` + ALL standard MCU widgets, layout, style, Canvas, icons/images,

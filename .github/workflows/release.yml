@@ -117,27 +117,62 @@ jobs:
           tool: espflash
 
       - name: Build & export ESP32-C3 flash image
-        working-directory: firmware
+        working-directory: firmware/esp32c3
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           cargo build --release
-          mkdir -p ../dist
+          mkdir -p ../../dist
           ELF="target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3"
-          cp "$ELF" "../dist/mirui-live-esp32c3-${TAG}.elf"
-          cp partitions.csv "../dist/mirui-live-esp32c3-${TAG}-partitions.csv"
+          cp "$ELF" "../../dist/mirui-live-esp32c3-${TAG}.elf"
+          cp partitions.csv "../../dist/mirui-live-esp32c3-${TAG}-partitions.csv"
           espflash save-image --chip esp32c3 --flash-mode qio --flash-freq 80mhz \
             --merge --skip-padding \
             --partition-table partitions.csv --target-app-partition factory \
-            "$ELF" "../dist/mirui-live-esp32c3-${TAG}-merged.bin"
+            "$ELF" "../../dist/mirui-live-esp32c3-${TAG}-merged.bin"
 
       - uses: actions/upload-artifact@v4
         with:
           name: firmware-esp32c3
           path: dist/*
 
+  build-firmware-esp32s31-mosaico:
+    name: Firmware (ESP32-S31 Mosaico)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imafc-unknown-none-elf
+
+      - name: Check out the shared runtime
+        run: bash scripts/init-mirui-submodule.sh --rust
+
+      - name: Install espflash
+        uses: taiki-e/install-action@v2
+        with:
+          tool: espflash
+
+      - name: Build & export ESP32-S31 Mosaico flash image
+        working-directory: firmware/esp32s31-mosaico
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cargo build --release
+          mkdir -p ../../dist
+          ELF="target/riscv32imafc-unknown-none-elf/release/mirui-live-esp32s31-mosaico"
+          cp "$ELF" "../../dist/mirui-live-esp32s31-mosaico-${TAG}.elf"
+          espflash save-image --chip esp32s31 --flash-size 16mb --flash-freq 80mhz --flash-mode dio \
+            --merge --skip-padding \
+            "$ELF" "../../dist/mirui-live-esp32s31-mosaico-${TAG}-merged.bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32s31-mosaico
+          path: dist/*
+
   publish:
     name: Publish GitHub Release
-    needs: [build-bridge, build-firmware-esp32c3]
+    needs: [build-bridge, build-firmware-esp32c3, build-firmware-esp32s31-mosaico]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

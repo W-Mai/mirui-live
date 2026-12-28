@@ -87,15 +87,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: firmware -> target
+          workspaces: firmware/esp32c3 -> target
 
       - name: Test flash snapshots and interrupted writes on the host
-        working-directory: firmware
+        working-directory: firmware/esp32c3
         run: |
           cargo test --locked --lib --no-default-features --target "$(rustc -vV | sed -n 's/^host: //p')"
 
       - name: Build both BLE configurations and check main stack space
-        working-directory: firmware
+        working-directory: firmware/esp32c3
         run: |
           check_stack() {
             local elf="${CARGO_TARGET_DIR:-target}/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3"
@@ -112,5 +112,32 @@ jobs:
           cargo check --locked --release --features audio
 
       - name: Cross-compile USB-only ESP32-C3 firmware
-        working-directory: firmware
+        working-directory: firmware/esp32c3
         run: cargo build --release --no-default-features
+
+  firmware-esp32s31-mosaico:
+    name: Firmware (ESP32-S31 Mosaico riscv32imafc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imafc-unknown-none-elf
+
+      - name: Check out the shared runtime
+        run: bash scripts/init-mirui-submodule.sh --rust
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware/esp32s31-mosaico -> target
+
+      - name: Build ESP32-S31 Mosaico Open-Host firmware and check HP SRAM stack space
+        working-directory: firmware/esp32s31-mosaico
+        run: |
+          cargo build --locked --release
+          elf="${CARGO_TARGET_DIR:-target}/riscv32imafc-unknown-none-elf/release/mirui-live-esp32s31-mosaico"
+          size=$(readelf -WS "$elf" | awk '$2 == ".stack" {print $6} $3 == ".stack" {print $7}')
+          test -n "$size"
+          echo "HP SRAM .stack has $((16#$size)) bytes"
+          test "$((16#$size))" -ge 24576

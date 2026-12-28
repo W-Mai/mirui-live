@@ -1,5 +1,5 @@
 //! Exercise the board's transport routing on a host without loading the HAL.
-#[path = "../../firmware/src/dual.rs"]
+#[path = "../../firmware/esp32c3/src/dual.rs"]
 mod dual;
 
 use std::cell::RefCell;

@@ -103,7 +103,7 @@ Click the preview below to watch the full unedited hardware sync walkthrough on 
 
 ## ESP32-C3 firmware and module sizes
 
-Set `DEVICE_NAME` in [board.rs](firmware/src/board.rs) to name your board. The boot screen,
+Set `DEVICE_NAME` in [board.rs](firmware/esp32c3/src/board.rs) to name your board. The boot screen,
 Bluetooth advertisement and Live handshake use this name. Keep it within 29 UTF-8 bytes
 with Bluetooth enabled, or 48 bytes for USB alone. Studio discovers Bluetooth devices by
 service UUID and displays the name reported by the current connection.
@@ -138,23 +138,23 @@ At the first handshake after a cold boot, the four-example build reported 177,31
 
 ### Built-in ESP32-C3 profile & custom `mircc link` profiles
 
-To fit comfortably inside the 4 MiB ESP32-C3 `factory` partition (`3,801,088 B`) with Bluetooth enabled, the reference firmware attaches a curated MCU profile ([esp32c3_profile.rs](firmware/src/esp32c3_profile.rs), plus [esp32c3_audio_profile.rs](firmware/src/esp32c3_audio_profile.rs) when `--features audio` is enabled) retaining **2,792 / 3,616** `mirui` calls — including `TextInput`, every MCU widget, layout/style/animation/Canvas/navigation APIs, and 100% of all 18 Studio & Playground presets — while omitting desktop-heavy widgets (`CodeEditor`, `Table`, `TreeView`, `SplitPane`, `Popover`, `Scrollbar`, `HelpBar`, `ListSelection`, `Clipboard`, `DragDrop`, desktop `TextDocument`/`TextEditing`, `KeyboardState`/`FocusScope`, and `TextPath`).
+To fit comfortably inside the 4 MiB ESP32-C3 `factory` partition (`3,801,088 B`) with Bluetooth enabled, the reference firmware attaches a curated MCU profile ([esp32c3_profile.rs](firmware/esp32c3/src/esp32c3_profile.rs), plus [esp32c3_audio_profile.rs](firmware/esp32c3/src/esp32c3_audio_profile.rs) when `--features audio` is enabled) retaining **2,792 / 3,616** `mirui` calls — including `TextInput`, every MCU widget, layout/style/animation/Canvas/navigation APIs, and 100% of all 18 Studio & Playground presets — while omitting desktop-heavy widgets (`CodeEditor`, `Table`, `TreeView`, `SplitPane`, `Popover`, `Scrollbar`, `HelpBar`, `ListSelection`, `Clipboard`, `DragDrop`, desktop `TextDocument`/`TextEditing`, `KeyboardState`/`FocusScope`, and `TextPath`).
 
 Regenerate and verify the built-in profile against all Studio presets after upgrading `vendor/mirui`:
 
 ```bash
 MIRCC=/path/to/mircc node scripts/generate-esp32c3-profile.mjs
-mircc inspect firmware/src/esp32c3_profile.rs
+mircc inspect firmware/esp32c3/src/esp32c3_profile.rs
 ```
 
 For an even smaller firmware targeting a fixed collection of modules (or to switch `[profile.release]` to `opt-level = "s"`), place the packages in `dist/` and generate a minimal profile with a `mircc` built from the same revision as the firmware dependencies:
 
 ```bash
-mircc link dist/*.mirx -o firmware/src/device.rs
-mircc inspect firmware/src/device.rs
+mircc link dist/*.mirx -o firmware/esp32c3/src/device.rs
+mircc inspect firmware/esp32c3/src/device.rs
 ```
 
-In [firmware/src/main.rs](firmware/src/main.rs), point `ESP32C3_PROFILE` at `include!("device.rs")` (or replace `live.attach_with_profile(&mut app, ESP32C3_PROFILE)` with `live.attach(&mut app)` on boards with > 4 MiB Flash for an unrestricted open host), keep the verification and VM limits, and build the firmware as shown in the quick start.
+In [firmware/esp32c3/src/main.rs](firmware/esp32c3/src/main.rs), point `ESP32C3_PROFILE` at `include!("device.rs")` (or replace `live.attach_with_profile(&mut app, ESP32C3_PROFILE)` with `live.attach(&mut app)` on boards with > 4 MiB Flash for an unrestricted open host), keep the verification and VM limits, and build the firmware as shown in the quick start.
 
 ```rust
 let vm = live.attach_with_profile(&mut app, include!("device.rs"));
@@ -162,7 +162,18 @@ let vm = live.attach_with_profile(&mut app, include!("device.rs"));
 
 The profile preserves local IDs and namespace fingerprints. New modules that use a subset of those calls can load immediately. Regenerate the profile and rebuild the firmware after adding calls or changing API declarations. Studio reads the installed selection on connection and keeps the browser preview available when a call is missing.
 
-Reading a `.mirx` package does not require the `mirx` script API. To expose that API on the default host, run `cargo build --locked --release --features mirvm/mirx-api` in `firmware/`. A generated profile selects the calls imported by its input modules.
+Reading a `.mirx` package does not require the `mirx` script API. To expose that API on the default host, run `cargo build --locked --release --features mirvm/mirx-api` in `firmware/esp32c3/`. A generated profile selects the calls imported by its input modules.
+
+---
+
+## ESP32-S31 Mosaico Open-Host Firmware (`firmware/esp32s31-mosaico/`)
+
+For the dual-core 320 MHz **ESP-Mosaico (ESP32-S31)** development kit (480 × 480 CO5300 80 MHz QSPI AMOLED, CST9220 capacitive touch, 16 MB Flash, 16 MB 250 MHz Octal PSRAM, hardware 2D PPA, ES8311 + NS4150B speaker):
+
+- **Full Open-Host Runtime**: Exposes all `mirui` calls, `mirui_audio`, `mirui_sprite_stack` (`SpriteStack` / `StackViewport` / `HeightField`), and `mirx` APIs simultaneously with 1 MiB max `.mirx` package budget.
+- **2x HiDPI Retina Rendering**: `240 × 240` logical viewport scaled 2x onto `480 × 480` physical AMOLED with Core 1 zero-copy ping-pong 80 MHz QSPI DMA flush, hardware PPA solid Fill & Blend, 96 KiB A8 SDF glyph cache, and bundled Geist + MiSans CJK MIRX fonts.
+- **Onboard ES8311 Audio**: 16 kHz 8-voice `AudioMixer` over `I2S0` (`MCLK=GPIO54`, `BCLK=GPIO37`, `WS=GPIO49`, `DOUT=GPIO52`, `PA_CTRL=GPIO45`, `I2C0 0x19`) driving the onboard speaker for `AudioHandle::tone`, **Chimes**, **Marble**, and **Nearby**.
+- **USB-HS Live-Link & Hands-Free DFU**: Preemptive 480 Mbps USB-OTG CDC-ACM (`PID 0x3032`) with `\x00MIRUI_BOOT\x00` or 1.5s AI side-button DFU trigger (`firmware/esp32s31-mosaico/flash_live.py --build`).
 
 ---
 
@@ -171,7 +182,7 @@ Reading a `.mirx` package does not require the `mirx` script API. To expose that
 1. Connect the display driver with `mirui::surface::framebuf::FramebufSurface`. The reference board overlays X-Ray bounds in a reusable row buffer during display updates.
 2. For a byte stream, implement `mirui_live::wire::ByteStream` and wrap it in `CobsLink`. Pass the link to `mirui_live::device::LiveHost` and call `live.tick(&mut app, now_ns)` in the main loop (or `LivePreview::tick(&mut live, now_ns)` when using a dedicated preview host). Keep separate decoder state for each port when using multiple transports.
 
-See the [application](firmware/src/main.rs), [dual transport](firmware/src/dual.rs), [BLE](firmware/src/ble.rs) and [display driver](firmware/src/board.rs).
+See the [ESP32-C3 application](firmware/esp32c3/src/main.rs), [dual transport](firmware/esp32c3/src/dual.rs), [BLE](firmware/esp32c3/src/ble.rs), [display driver](firmware/esp32c3/src/board.rs), and the [ESP32-S31 Mosaico Open-Host firmware](firmware/esp32s31-mosaico/src/main.rs).
 
 ---
 
@@ -206,9 +217,17 @@ Run each block from the repository root. The bridge and firmware use the same re
 
 ```bash
 bash scripts/init-mirui-submodule.sh --rust
-cd firmware
+cd firmware/esp32c3
 cargo build --release
 espflash flash --flash-mode qio --flash-freq 80mhz --partition-table partitions.csv --target-app-partition factory target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
+```
+
+For **ESP32-S31 Mosaico** (`rustup target add riscv32imafc-unknown-none-elf`):
+
+```bash
+bash scripts/init-mirui-submodule.sh --rust
+cd firmware/esp32s31-mosaico
+python3 flash_live.py --build
 ```
 
 Use the supplied partition table on the 4 MiB reference board. It keeps NVS and PHY in their original locations, reserves `0x10000..0x3b0000` for the firmware and provides a metadata region and two 128 KiB data slots. Verify the existing layout and back up any data in that range before changing partitions on another board.
@@ -227,14 +246,14 @@ gesture unlocks Web Audio. A second voice enters 80 ms after the first.
 The reference firmware leaves the audio pins unused by default. To play the same
 demo through an external Philips I²S DAC or amplifier, connect BCLK to GPIO0,
 WS to GPIO1, DIN to GPIO10 and share ground. Check the board pinout and the
-output module's supply requirements before connecting it. Build from `firmware/`
+output module's supply requirements before connecting it. Build from `firmware/esp32c3/`
 with `cargo build --release --features audio`. USB-only builds can add
 `--no-default-features`.
 
 This enables `mirui_audio` on the device. The output mixes four voices at 16 kHz
 and sends identical signed 16-bit samples to both channels. A 2 KiB DMA buffer
 holds 32 ms of audio. The example uses `AudioHandle::tone` and an empty cue bank.
-For named cues, populate `BANK` in `firmware/src/audio.rs`.
+For named cues, populate `BANK` in `firmware/esp32c3/src/audio.rs`.
 
 ### 3. Run the Host Bridge & Open Studio
 
@@ -266,7 +285,9 @@ Applications can use `app.with_log(sink)` independently. Calling `live.attach(&m
 mirui-live/
 ├── bridge/            # Optional host HTTP (:4173) + WS (:4174) <-> Serial/TCP bridge (mirui-live host)
 ├── studio/            # Vue 3 + CodeMirror 6 + WASM mircc/mirvm Studio (WS / Web Serial / WebHID / BLE)
-├── firmware/          # Reference ESP32-C3 + ST7735 firmware (USB-Serial-JTAG + BLE 5.0 NUS, mirui-live device)
+├── firmware/
+│   ├── esp32c3/          # Reference ESP32-C3 + ST7735 firmware (USB-Serial-JTAG + BLE 5.0 NUS)
+│   └── esp32s31-mosaico/ # ESP-Mosaico 480x480 2x HiDPI Open-Host (USB-HS, PPA, ES8311 Audio, SpriteStack)
 ├── vendor/mirui/      # Shallow sparse-checkout submodule of W-Mai/mirui (shared theme and Rust runtime)
 ├── scripts/           # Sparse submodule helper & on-demand Playground WASM build script
 ├── docs/assets/       # Architecture SVGs and real hardware screenshots

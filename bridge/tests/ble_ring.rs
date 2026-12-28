@@ -1,4 +1,4 @@
-#[path = "../../firmware/src/ble/ring.rs"]
+#[path = "../../firmware/esp32c3/src/ble/ring.rs"]
 mod ring;
 
 use ring::Ring;

@@ -26,14 +26,14 @@ ble = [
 [dependencies]
 # Logging stays enabled (no `log-max-level-off`) because mirui-live streams
 # `mirui::info!` / `warn!` device logs to Studio over Live-Link.
-mirui = { path = "../vendor/mirui", default-features = false }
-mirui-live = { path = "../vendor/mirui/extensions/live", default-features = false }
+mirui = { path = "../../vendor/mirui", default-features = false }
+mirui-live = { path = "../../vendor/mirui/extensions/live", default-features = false }
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
 esp32c3 = { version = "0.35.0", default-features = false }
-mirui-live = { path = "../vendor/mirui/extensions/live", default-features = false, features = ["device"] }
-mirvm = { path = "../vendor/mirui/mirvm", default-features = false, features = ["builtins"] }
-mirx = { path = "../vendor/mirui/mirx" }
+mirui-live = { path = "../../vendor/mirui/extensions/live", default-features = false, features = ["device"] }
+mirvm = { path = "../../vendor/mirui/mirvm", default-features = false, features = ["builtins"] }
+mirx = { path = "../../vendor/mirui/mirx" }
 
 esp-hal = { version = "1.3.0", features = ["esp32c3", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32c3","unstable-hal"] }

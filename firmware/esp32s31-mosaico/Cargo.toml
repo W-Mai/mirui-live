@@ -1,0 +1,54 @@
+[package]
+name = "mirui-live-esp32s31-mosaico"
+version = "0.2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mirui = { path = "../../vendor/mirui", default-features = false, features = ["audio"] }
+mirui-live = { path = "../../vendor/mirui/extensions/live", default-features = false, features = ["device"] }
+mirui-sprite-stack = { path = "../../vendor/mirui/extensions/sprite-stack", default-features = false, features = ["widget"] }
+mirvm = { path = "../../vendor/mirui/mirvm", default-features = false, features = ["builtins", "audio", "mirx-api"] }
+mirx = { path = "../../vendor/mirui/mirx", default-features = false }
+
+esp-hal = { git = "https://github.com/esp-rs/esp-hal.git", rev = "4ea7589fcc31ac4e4c3a359a088ac199695900e1", features = ["esp32s31", "unstable"] }
+esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal.git", rev = "4ea7589fcc31ac4e4c3a359a088ac199695900e1", features = ["esp32s31"] }
+esp-alloc = { git = "https://github.com/esp-rs/esp-hal.git", rev = "4ea7589fcc31ac4e4c3a359a088ac199695900e1", features = ["esp32s31"] }
+esp-rtos = { git = "https://github.com/esp-rs/esp-hal.git", rev = "4ea7589fcc31ac4e4c3a359a088ac199695900e1", features = ["esp32s31", "embassy"] }
+embassy-executor = "0.10.0"
+embassy-futures = "0.1"
+embassy-sync = "0.8"
+embassy-time = "0.5"
+embassy-usb = { version = "0.7.0", default-features = false, features = ["device", "high-speed"] }
+static_cell = "2.1"
+critical-section = "1.2"
+
+[profile.release]
+# Keep glue/bindings compact at `opt-level = "s"`, while compiling the hot `mirui`
+# rasterizer, `mirui-sprite-stack`, & `mirvm` bytecode interpreter at full `opt-level = 3`!
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.release.package.esp-hal]
+opt-level = 3
+
+[profile.release.package.mirui]
+opt-level = 3
+
+[profile.release.package.mirui-sprite-stack]
+opt-level = 3
+
+[profile.release.package.mirvm]
+opt-level = 3
+
+[profile.release.package.mirui-live]
+opt-level = 3
+
+[profile.release.package.mirui-live-esp32s31-mosaico]
+opt-level = 3
+
+[profile.dev]
+opt-level = "s"

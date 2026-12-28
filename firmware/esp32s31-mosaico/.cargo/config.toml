@@ -1,0 +1,10 @@
+[target.riscv32imafc-unknown-none-elf]
+runner = "espflash flash --chip esp32s31 --monitor"
+
+[build]
+target = "riscv32imafc-unknown-none-elf"
+
+[env]
+ESP_LOG = "info"
+ESP_HAL_CONFIG_USE_RWTEXT_LD_HOOK = "true"
+ESP_HAL_CONFIG_CODE_IN_PSRAM = "true"
