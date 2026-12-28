@@ -48,6 +48,11 @@ use serial::UsbSerialStream;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+#[cfg(not(feature = "audio"))]
+const ESP32C3_PROFILE: mirvm::NativeProfile = include!("esp32c3_profile.rs");
+#[cfg(feature = "audio")]
+const ESP32C3_PROFILE: mirvm::NativeProfile = include!("esp32c3_audio_profile.rs");
+
 const UI_FONT_MIRX: &[u8] = include_bytes!("../assets/ui_geist.mirx");
 
 #[repr(C, align(32))]
@@ -299,7 +304,7 @@ where
             builder.build()
         };
 
-    let vm = live.attach(&mut app);
+    let vm = live.attach_with_profile(&mut app, ESP32C3_PROFILE);
     // The control-flow verifier uses at most six bytes per instruction
     // of the largest function. Keep that temporary buffer within 12 KiB.
     vm.limits = VerifyLimits {

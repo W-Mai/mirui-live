@@ -132,16 +132,25 @@
 
 四示例固件在冷启动后首次握手时，双链路版通过 BLE 上报的可用堆为 177,316 B，纯 USB 版为 190,340 B。这是加载首个模块前的快照，无法据此推算重载峰值。
 
-### 为已知模块生成固件选表
+### 内置 ESP32-C3 裁剪选表与自定义 `mircc link` 选表
 
-默认的 `live.attach(&mut app)` 适合随时编写新模块。若设备只运行一组已知模块，把它们放入 `dist/`，在仓库根目录使用与固件依赖版本匹配的 `mircc`。
+为了让开启蓝牙的参考固件稳妥装入 4 MiB ESP32-C3 的 `factory` 分区（`3,801,088 B`），固件默认通过 [esp32c3_profile.rs](firmware/src/esp32c3_profile.rs)（启用 `--features audio` 时切换为 [esp32c3_audio_profile.rs](firmware/src/esp32c3_audio_profile.rs)）装入 **2,792 / 3,616** 个 `mirui` 原生调用 —— 完整保留 `TextInput`、全部嵌入式控件、布局/样式/动画/Canvas/页面导航接口以及全部 18 个 Studio 与 Playground 预设，仅裁去面向桌面的重型组件（`CodeEditor`、`Table`、`TreeView`、`SplitPane`、`Popover`、`Scrollbar`、`HelpBar`、`ListSelection`、`Clipboard`、`DragDrop`、桌面 `TextDocument`/`TextEditing`、`KeyboardState`/`FocusScope` 与 `TextPath`）。
+
+升级 `vendor/mirui` 后，可用脚本重新生成并校验全部预设覆盖率：
+
+```bash
+MIRCC=/path/to/mircc node scripts/generate-esp32c3-profile.mjs
+mircc inspect firmware/src/esp32c3_profile.rs
+```
+
+若设备只运行一组固定模块、希望进一步缩小固件体积（或将 `[profile.release]` 改为 `opt-level = "s"`），把编译产物放入 `dist/`，在仓库根目录用与固件依赖同版本的 `mircc` 生成最小选表：
 
 ```bash
 mircc link dist/*.mirx -o firmware/src/device.rs
 mircc inspect firmware/src/device.rs
 ```
 
-在 [firmware/src/main.rs](firmware/src/main.rs) 中用下列调用替换 `let vm = live.attach(&mut app);`，保留下方的校验和 VM 预算，再按快速开始中的步骤构建固件。
+在 [firmware/src/main.rs](firmware/src/main.rs) 中将 `ESP32C3_PROFILE` 改为 `include!("device.rs")`（或在 Flash 大于 4 MiB 的板卡上改回 `live.attach(&mut app)` 获得全量开放宿主），保留下方的校验和 VM 预算，再按快速开始中的步骤构建固件。
 
 ```rust
 let vm = live.attach_with_profile(&mut app, include!("device.rs"));

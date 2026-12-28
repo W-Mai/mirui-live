@@ -51,6 +51,9 @@ bt-hci = { version = "0.9", optional = true }
 static_cell = { version = "2", optional = true }
 
 [profile.release]
+# Keep `opt-level = "z"` for the general-purpose 4 MiB ESP32-C3 Live firmware
+# (`2,792` Mirui calls + BLE fits in the 3.625 MiB `factory` partition with ~219 KiB
+# free; narrower `mircc link` app profiles can switch to `opt-level = "s"`).
 opt-level = "z"
 lto = "fat"
 codegen-units = 1

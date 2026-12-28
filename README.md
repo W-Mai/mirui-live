@@ -136,16 +136,25 @@ Open **Pace** in Studio. Select **Pace Mini** for the 128 × 128 display. Tap **
 
 At the first handshake after a cold boot, the four-example build reported 177,316 B of free heap over BLE on the dual transport image and 190,340 B on the USB-only image. These readings precede the first upload and cannot predict peak usage during reload.
 
-### Select calls for a known set of modules
+### Built-in ESP32-C3 profile & custom `mircc link` profiles
 
-Keep the default `live.attach(&mut app)` for an editor that accepts new scripts. For a fixed collection, place the packages in `dist/` and run these commands from the repository root with a `mircc` built from the same revision as the firmware dependencies.
+To fit comfortably inside the 4 MiB ESP32-C3 `factory` partition (`3,801,088 B`) with Bluetooth enabled, the reference firmware attaches a curated MCU profile ([esp32c3_profile.rs](firmware/src/esp32c3_profile.rs), plus [esp32c3_audio_profile.rs](firmware/src/esp32c3_audio_profile.rs) when `--features audio` is enabled) retaining **2,792 / 3,616** `mirui` calls — including `TextInput`, every MCU widget, layout/style/animation/Canvas/navigation APIs, and 100% of all 18 Studio & Playground presets — while omitting desktop-heavy widgets (`CodeEditor`, `Table`, `TreeView`, `SplitPane`, `Popover`, `Scrollbar`, `HelpBar`, `ListSelection`, `Clipboard`, `DragDrop`, desktop `TextDocument`/`TextEditing`, `KeyboardState`/`FocusScope`, and `TextPath`).
+
+Regenerate and verify the built-in profile against all Studio presets after upgrading `vendor/mirui`:
+
+```bash
+MIRCC=/path/to/mircc node scripts/generate-esp32c3-profile.mjs
+mircc inspect firmware/src/esp32c3_profile.rs
+```
+
+For an even smaller firmware targeting a fixed collection of modules (or to switch `[profile.release]` to `opt-level = "s"`), place the packages in `dist/` and generate a minimal profile with a `mircc` built from the same revision as the firmware dependencies:
 
 ```bash
 mircc link dist/*.mirx -o firmware/src/device.rs
 mircc inspect firmware/src/device.rs
 ```
 
-In [firmware/src/main.rs](firmware/src/main.rs), replace `let vm = live.attach(&mut app);` with the call below, keep the verification and VM limits and build the firmware as shown in the quick start.
+In [firmware/src/main.rs](firmware/src/main.rs), point `ESP32C3_PROFILE` at `include!("device.rs")` (or replace `live.attach_with_profile(&mut app, ESP32C3_PROFILE)` with `live.attach(&mut app)` on boards with > 4 MiB Flash for an unrestricted open host), keep the verification and VM limits, and build the firmware as shown in the quick start.
 
 ```rust
 let vm = live.attach_with_profile(&mut app, include!("device.rs"));
