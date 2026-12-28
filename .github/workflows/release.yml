@@ -125,7 +125,8 @@ jobs:
           ELF="target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3"
           cp "$ELF" "../dist/mirui-live-esp32c3-${TAG}.elf"
           cp partitions.csv "../dist/mirui-live-esp32c3-${TAG}-partitions.csv"
-          espflash save-image --chip esp32c3 --merge --skip-padding \
+          espflash save-image --chip esp32c3 --flash-mode qio --flash-freq 80mhz \
+            --merge --skip-padding \
             --partition-table partitions.csv --target-app-partition factory \
             "$ELF" "../dist/mirui-live-esp32c3-${TAG}-merged.bin"
 

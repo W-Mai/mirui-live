@@ -9,7 +9,7 @@
 在浏览器里直接编辑 Rust 声明式 `ui! {}` 代码，通过 WebAssembly 版 `mircc` 原地编译成仅 **`2.4–6.8 KB`** 的 `.mirx` 字节码包，无需重新烧录固件即可毫秒级推送到真实嵌入式设备运行 —— 同时支持触控交互同步、State/Theme 实时注入、实机 2D X-Ray 线框叠加与 3D 爆炸视图拆解。
 
 [![CI](https://github.com/W-Mai/mirui-live/actions/workflows/ci.yml/badge.svg)](https://github.com/W-Mai/mirui-live/actions/workflows/ci.yml)
-[![mirui 0.61](https://img.shields.io/badge/mirui-0.61-6F82FF)](https://github.com/W-Mai/mirui)
+[![mirui 0.65](https://img.shields.io/badge/mirui-0.65-6F82FF)](https://github.com/W-Mai/mirui)
 [![no_std 零分配协议](https://img.shields.io/badge/%E5%8D%8F%E8%AE%AE-no__std%20%7C%20zero--alloc-10B981)](#协议与热重载流程)
 [![B站实机演示](https://img.shields.io/badge/Bilibili-%E8%A7%82%E7%9C%8B%E5%AE%9E%E6%9C%BA%E6%BC%94%E7%A4%BA-FB7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1cXCJzDE1P/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3B82F6)](LICENSE)
@@ -122,7 +122,7 @@
 | Radar Pulse | 5,192 B | 9 |
 | Wave Scope | 5,012 B | 9 |
 
-双链路和纯 USB 固件的堆分别为 272 KiB 和 252 KiB。帧缓冲占 32 KiB，字体缓存上限分别为 16 KiB 和 24 KiB。`VmLimits::mcu_standard()` 允许 512 个值栈槽，每个模块的字符串和向量各有 8 KiB 预算。超过 2,048 条指令的模块直接从已校验的缓冲区执行。
+32 KiB 帧缓冲常驻 32 字节对齐的静态 BSS（零堆分配），热点光栅与布局函数放入紧凑 `.rwtext` IRAM（约 17–20 KiB），双链路和纯 USB 固件分别分配 216 KiB 和 208 KiB 堆（主栈余量均超过 36 KiB），字体缓存上限分别为 16 KiB 和 24 KiB。`VmLimits::mcu_standard()` 允许 512 个值栈槽，每个模块的字符串和向量各有 8 KiB 预算。超过 2,048 条指令的模块直接从已校验的缓冲区执行。
 
 参考板识别到随固件提供的分区表并成功打开存储后，握手上报单个 MIRX 应用上限 **128 KiB**。16 KiB 以内的包优先用 RAM，较大的包直接分块写入空闲 Flash 槽。VM 从映射的字节执行，旧版本保留至候选预览成功出帧。Flash 用于热更新的暂存，重启后设备回到等待连接界面。
 
@@ -137,7 +137,7 @@
 默认的 `live.attach(&mut app)` 适合随时编写新模块。若设备只运行一组已知模块，把它们放入 `dist/`，在仓库根目录使用与固件依赖版本匹配的 `mircc`。
 
 ```bash
-mircc native-profile dist/*.mirx --out firmware/src/device.rs
+mircc link dist/*.mirx -o firmware/src/device.rs
 mircc inspect firmware/src/device.rs
 ```
 
@@ -195,7 +195,7 @@ bun run build
 bash scripts/init-mirui-submodule.sh --rust
 cd firmware
 cargo build --release
-espflash flash --partition-table partitions.csv --target-app-partition factory target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
+espflash flash --flash-mode qio --flash-freq 80mhz --partition-table partitions.csv --target-app-partition factory target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 ```
 
 4 MiB 参考板使用随附的分区表。NVS 和 PHY 位置保持不变，`0x10000..0x3b0000` 留给固件，尾部划出元数据区和两个 128 KiB 数据槽。其他板子更换分区前，请核对原布局并备份相应区域中的数据。
@@ -204,7 +204,7 @@ espflash flash --partition-table partitions.csv --target-app-partition factory t
 
 默认固件同时支持 USB 和 BLE。只用 USB 时，在 `firmware` 目录执行 `cargo build --release --no-default-features`。
 
-USB 和蓝牙独立解码。完整的 `Hello` 会将控制权交给发起握手的端口，丢弃未传完的模块，保留正在运行的预览。切回另一端口或断线重连时，先重新握手。双链路固件分配 272 KiB 堆，给主栈预留至少 32 KiB。纯 USB 版使用 252 KiB 堆。
+USB 和蓝牙独立解码。完整的 `Hello` 会将控制权交给发起握手的端口，丢弃未传完的模块，保留正在运行的预览。切回另一端口或断线重连时，先重新握手。32 KiB 帧缓冲常驻静态 BSS；双链路固件分配 216 KiB 堆并给主栈预留至少 32 KiB，纯 USB 版使用 208 KiB 堆。
 
 #### 可选 I²S 音频
 

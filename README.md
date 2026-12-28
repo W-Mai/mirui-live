@@ -9,7 +9,7 @@
 Edit declarative Rust `ui! {}` code in your browser, compile in-place to compact `.mirx` bytecode (`2.4–6.8 KB`) via WebAssembly `mircc`, and hot-push straight onto embedded hardware in milliseconds — complete with synchronized pointer input, live State/Theme injection, 2D X-Ray hardware overlays, and 3D Exploded View inspection.
 
 [![CI](https://github.com/W-Mai/mirui-live/actions/workflows/ci.yml/badge.svg)](https://github.com/W-Mai/mirui-live/actions/workflows/ci.yml)
-[![mirui 0.61](https://img.shields.io/badge/mirui-0.61-6F82FF)](https://github.com/W-Mai/mirui)
+[![mirui 0.65](https://img.shields.io/badge/mirui-0.65-6F82FF)](https://github.com/W-Mai/mirui)
 [![no_std Protocol](https://img.shields.io/badge/protocol-no__std%20%7C%20zero--alloc-10B981)](#protocol--wire-design)
 [![Bilibili Demo](https://img.shields.io/badge/Bilibili-Watch%20Demo-FB7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1cXCJzDE1P/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-3B82F6)](LICENSE)
@@ -126,7 +126,7 @@ Selecting the calls used by the four ESP examples saves **1,155,824 B** on the d
 | Radar Pulse | 5,192 B | 9 |
 | Wave Scope | 5,012 B | 9 |
 
-The dual transport and USB-only builds have 272 KiB and 252 KiB of heap respectively. The framebuffer uses 32 KiB. The font cache limits are 16 KiB and 24 KiB respectively. `VmLimits::mcu_standard()` allows 512 value stack slots and separate 8 KiB budgets for strings and vectors per module. The MCU loads modules with more than 2,048 instructions directly from the verified buffer.
+The 32 KiB framebuffer lives in 32-byte-aligned static BSS (zero heap allocation), hot rendering and layout functions reside in compact `.rwtext` IRAM (~17–20 KiB), and the dual transport and USB-only builds allocate 216 KiB and 208 KiB of heap respectively (leaving > 36 KiB for the main stack). The font cache limits are 16 KiB and 24 KiB respectively. `VmLimits::mcu_standard()` allows 512 value stack slots and separate 8 KiB budgets for strings and vectors per module. The MCU loads modules with more than 2,048 instructions directly from the verified buffer.
 
 With the supplied partition table and working storage, the device advertises **128 KiB** per MIRX application. Packages up to 16 KiB prefer RAM. Larger packages stream into a free flash slot. The VM runs from mapped bytes and keeps the previous revision until the candidate preview presents a frame. Flash holds staging data. After reboot the board waits for a new connection.
 
@@ -141,7 +141,7 @@ At the first handshake after a cold boot, the four-example build reported 177,31
 Keep the default `live.attach(&mut app)` for an editor that accepts new scripts. For a fixed collection, place the packages in `dist/` and run these commands from the repository root with a `mircc` built from the same revision as the firmware dependencies.
 
 ```bash
-mircc native-profile dist/*.mirx --out firmware/src/device.rs
+mircc link dist/*.mirx -o firmware/src/device.rs
 mircc inspect firmware/src/device.rs
 ```
 
@@ -199,7 +199,7 @@ Run each block from the repository root. The bridge and firmware use the same re
 bash scripts/init-mirui-submodule.sh --rust
 cd firmware
 cargo build --release
-espflash flash --partition-table partitions.csv --target-app-partition factory target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
+espflash flash --flash-mode qio --flash-freq 80mhz --partition-table partitions.csv --target-app-partition factory target/riscv32imc-unknown-none-elf/release/mirui-live-esp32c3
 ```
 
 Use the supplied partition table on the 4 MiB reference board. It keeps NVS and PHY in their original locations, reserves `0x10000..0x3b0000` for the firmware and provides a metadata region and two 128 KiB data slots. Verify the existing layout and back up any data in that range before changing partitions on another board.
@@ -208,7 +208,7 @@ Use the merged image only on a blank board. For an existing board, use the ELF c
 
 The default build supports USB and BLE. For USB only, use `cargo build --release --no-default-features`.
 
-Each port has its own frame decoder. A complete `Hello` switches control to that port and cancels any unfinished upload. The running preview stays visible. Send a fresh `Hello` when switching back or reconnecting. The dual build allocates 272 KiB of heap and reserves at least 32 KiB for the main stack. The USB-only build uses a 252 KiB heap.
+Each port has its own frame decoder. A complete `Hello` switches control to that port and cancels any unfinished upload. The running preview stays visible. Send a fresh `Hello` when switching back or reconnecting. The 32 KiB framebuffer lives in static BSS; the dual build allocates 216 KiB of heap and reserves at least 32 KiB for the main stack, while the USB-only build uses a 208 KiB heap.
 
 #### Optional I²S audio
 
