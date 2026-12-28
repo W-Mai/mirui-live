@@ -50,6 +50,7 @@ use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
 use mirui_live::wire::{
     CobsLink, DEFAULT_MAX_ENCODED_FRAME, DeviceShell, ShellFittings, ShellKind, XrayState,
 };
+use mirui_mosaico::{DEFAULT_BRIGHTNESS, MosaicoApi, MosaicoBackend, MosaicoPlugin};
 use mirui_sprite_stack::{SpriteStackApi, SpriteStackPlugin};
 use mirvm::{VerifyLimits, VmLimits, VmRuntime};
 use static_cell::ConstStaticCell;
@@ -89,6 +90,7 @@ struct AsyncFlushQueue {
     lcd_ready: AtomicBool,
     busy: AtomicBool,
     desired_power: AtomicU8,
+    desired_brightness: AtomicU8,
     job: UnsafeCell<FlushJob>,
     last_wait_us: AtomicU32,
     last_c1_flush_us: AtomicU32,
@@ -101,6 +103,7 @@ static FLUSH_Q: AsyncFlushQueue = AsyncFlushQueue {
     lcd_ready: AtomicBool::new(false),
     busy: AtomicBool::new(false),
     desired_power: AtomicU8::new(PowerLevel::Active as u8),
+    desired_brightness: AtomicU8::new(DEFAULT_BRIGHTNESS),
     job: UnsafeCell::new(FlushJob {
         ptr: core::ptr::null(),
         len: 0,
@@ -112,6 +115,33 @@ static FLUSH_Q: AsyncFlushQueue = AsyncFlushQueue {
     last_c1_flush_us: AtomicU32::new(0),
     last_dirty_px: AtomicU32::new(0),
 };
+
+#[derive(Clone)]
+struct EspMosaicoBackend {
+    revision: &'static str,
+    speaker: Speaker,
+    haptic: Rc<RefCell<HapticMotor>>,
+}
+
+impl MosaicoBackend for EspMosaicoBackend {
+    fn board_revision(&self) -> &'static str {
+        self.revision
+    }
+    fn set_brightness(&mut self, brightness: u8) {
+        FLUSH_Q
+            .desired_brightness
+            .store(brightness, Ordering::Release);
+    }
+    fn set_volume(&mut self, volume: u8) {
+        self.speaker.set_volume(volume);
+    }
+    fn set_muted(&mut self, muted: bool) {
+        self.speaker.set_muted(muted);
+    }
+    fn haptic_pulse(&mut self, duration_ms: u16) {
+        self.haptic.borrow_mut().pulse(u64::from(duration_ms));
+    }
+}
 
 /// Bridges `App` [`PowerLevel`] transitions on Core 0 to the CO5300 AMOLED panel on Core 1.
 struct MosaicoPowerPlugin;
@@ -427,6 +457,7 @@ fn main() -> ! {
         .start_app_core(CORE1_STACK.take(), move || {
             let mut lcd = init_co5300(spi3, dma_ch, lcd_scl, d0, d1, d2, d3, cs_pin, lcd_rst);
             let mut applied_power = PowerLevel::Active;
+            let mut applied_brightness = DEFAULT_BRIGHTNESS;
             FLUSH_Q.lcd_ready.store(true, Ordering::Release);
             loop {
                 let desired = PowerLevel::from_u8(FLUSH_Q.desired_power.load(Ordering::Acquire))
@@ -434,6 +465,11 @@ fn main() -> ! {
                 if desired != applied_power {
                     lcd.apply_power_level(desired);
                     applied_power = desired;
+                }
+                let desired_br = FLUSH_Q.desired_brightness.load(Ordering::Acquire);
+                if desired_br != applied_brightness {
+                    lcd.set_brightness(desired_br);
+                    applied_brightness = desired_br;
                 }
                 if FLUSH_Q.busy.load(Ordering::Acquire) {
                     // SAFETY: Core 0 transferred exclusive read ownership of `ptr..ptr+len` via
@@ -462,16 +498,16 @@ fn main() -> ! {
         })
         .expect("start Core 1 QSPI worker");
 
-    let mut haptic = HapticMotor::new(Output::new(
+    let haptic = Rc::new(RefCell::new(HapticMotor::new(Output::new(
         peripherals.GPIO8,
         Level::Low,
         OutputConfig::default(),
-    ));
+    ))));
     let mut ai_button = SideButton::new(Input::new(
         peripherals.GPIO7,
         InputConfig::default().with_pull(Pull::Up),
     ));
-    haptic.pulse(28);
+    haptic.borrow_mut().pulse(28);
 
     mirui::core::time::set_clock(clock_ns);
 
@@ -498,7 +534,8 @@ fn main() -> ! {
         .with_theme_resolver(studio_palette)
         .with_screen_radius(28)
         .with_shell(mosaico_shell)
-        .with_limits(limits);
+        .with_limits(limits)
+        .export_api::<MosaicoApi>();
 
     let pending_input: RefCell<Option<InputEvent>> = RefCell::new(None);
     let transport = Core1QspiTransport {
@@ -521,13 +558,13 @@ fn main() -> ! {
     // Wait for Core 1's CO5300 init (~960 ms after VCC_3V3 ramp) before probing I2C0
     // so both the ES8311 audio codec and CST9220 touch MCU are out of power-on reset!
     while !FLUSH_Q.lcd_ready.load(Ordering::Acquire) {
-        haptic.tick();
+        haptic.borrow_mut().tick();
         core::hint::spin_loop();
     }
 
-    let mut i2c = init_i2c0(peripherals.I2C0, i2c_sda, i2c_scl);
+    let i2c = Rc::new(RefCell::new(init_i2c0(peripherals.I2C0, i2c_sda, i2c_scl)));
     let speaker = Speaker::new(
-        &mut i2c,
+        Rc::clone(&i2c),
         peripherals.I2S0,
         peripherals.DMA_CH0,
         peripherals.GPIO54,
@@ -538,6 +575,11 @@ fn main() -> ! {
     );
     let mut touch = init_touch_on_i2c(i2c, peripherals.GPIO6.degrade());
 
+    let mosaico_backend = EspMosaicoBackend {
+        revision: variant.label(),
+        speaker: speaker.clone(),
+        haptic: Rc::clone(&haptic),
+    };
     let speaker_for_preview = speaker.clone();
     let build_preview = move |host: &mut LiveHost<_>, surface| {
         // At 367 PPI physical (2x Retina), SwQuality::CRISP keeps smooth arcs, smooth rounded
@@ -580,12 +622,15 @@ fn main() -> ! {
                 .absorb_wake_tap(true),
         );
         app.add_plugin(MosaicoPowerPlugin);
+        app.add_plugin(MosaicoPlugin::new(mosaico_backend.clone()));
         app.add_plugin(SpriteStackPlugin);
         app.add_plugin(speaker_for_preview.plugin());
         app.add_resource(
             VmRuntime::new()
                 .with_native_api::<SpriteStackApi>()
-                .expect("register SpriteStackApi"),
+                .expect("register SpriteStackApi")
+                .with_native_api::<MosaicoApi>()
+                .expect("register MosaicoApi"),
         );
         let vm = host.attach(&mut app);
         vm.limits = VerifyLimits {
@@ -634,20 +679,26 @@ fn main() -> ! {
         if pending_input.borrow().is_none()
             && let Some(ev) = touch.poll_event(preview.app_mut().display_rotation())
         {
-            if matches!(ev, InputEvent::PointerDown { .. }) {
-                haptic.pulse(12);
-            }
             live.notify_local_input(now_ms());
             *pending_input.borrow_mut() = Some(ev);
         }
-        haptic.tick();
+        haptic.borrow_mut().tick();
 
         match ai_button.poll_action() {
             ButtonAction::LongHoldBootloader => reboot_to_bootloader(),
             ButtonAction::ShortClick => {
                 if preview.app_mut().power_level() != PowerLevel::Active {
                     preview.app_mut().wake();
-                    haptic.pulse(15);
+                    if preview
+                        .app_mut()
+                        .singleton_model::<mirui_mosaico::Mosaico>()
+                        .is_none_or(|d| d.haptic().enabled())
+                    {
+                        haptic.borrow_mut().pulse(15);
+                    }
+                } else {
+                    MosaicoPlugin::<EspMosaicoBackend>::emit_side_button(preview.app_mut());
+                    live.notify_local_input(now_ms());
                 }
             }
             ButtonAction::None => {}
@@ -666,7 +717,7 @@ fn main() -> ! {
         let report = preview.tick(&mut live, paced_ns);
         speaker.pump();
         if report.force_full_render {
-            haptic.pulse(30);
+            haptic.borrow_mut().pulse(30);
         }
         if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             prev_presented = true;

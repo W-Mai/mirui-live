@@ -36,6 +36,21 @@ const DMA_BYTES: usize = 4096; // 64 ms of 16-bit stereo @ 16 kHz (survives rout
 const DMA_CHUNK: usize = 1024;
 static BANK: AudioBank = AudioBank::new(&[]);
 
+pub type SharedI2c = Rc<RefCell<I2c<'static, Blocking>>>;
+
+/// Map perceptual user volume (`0..=100`) onto ES8311 DAC register `0x32` (0.5 dB / LSB,
+/// `0xBF` = 0.0 dB): `0` => `0x00` (soft-muted), `1%` => `0x79` (-35.0 dB),
+/// `80%` (default) => `0xC0` (+0.5 dB, +6 dB over old `0xB4`), `100%` => `0xD2` (+9.5 dB).
+#[inline]
+pub const fn es8311_volume_reg(percent: u8) -> u8 {
+    let clamped = if percent > 100 { 100 } else { percent };
+    if clamped == 0 {
+        0x00
+    } else {
+        (120u16 + (clamped as u16 * 90 + 50) / 100) as u8
+    }
+}
+
 type Tx = I2sTx<'static, Blocking>;
 type Stream = I2sTxDmaTransfer<'static, Blocking, DmaTxStreamBuf>;
 
@@ -45,12 +60,15 @@ enum Playback {
 }
 
 struct OutputState {
+    i2c: SharedI2c,
     playback: Option<Playback>,
     pa_ctrl: Output<'static>,
     mixer: AudioMixer<8>,
     state: AudioOutputState,
     codec_id: u16,
     codec_ready: bool,
+    volume: u8,
+    muted: bool,
 }
 
 #[derive(Clone)]
@@ -59,7 +77,7 @@ pub struct Speaker(Rc<RefCell<OutputState>>);
 impl Speaker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        i2c: &mut I2c<'static, Blocking>,
+        i2c: SharedI2c,
         i2s0: I2S0<'static>,
         dma: DMA_CH0<'static>,
         mclk: GPIO54<'static>,
@@ -85,7 +103,10 @@ impl Speaker {
             .with_dout(dout)
             .build();
 
-        let (codec_id, codec_ready) = init_es8311_dac_16k(i2c);
+        let (codec_id, codec_ready) = {
+            let mut bus = i2c.borrow_mut();
+            init_es8311_dac_16k(&mut bus)
+        };
 
         // Static internal DMA-capable SRAM ring buffer (never placed in PSRAM).
         let mut buffer = esp_hal::dma_tx_stream_buffer!(DMA_BYTES, DMA_CHUNK);
@@ -106,12 +127,15 @@ impl Speaker {
         };
 
         Self(Rc::new(RefCell::new(OutputState {
+            i2c,
             playback: Some(playback),
             pa_ctrl,
             mixer: AudioMixer::new(&BANK, RATE).expect("AudioMixer init"),
             state: AudioOutputState::Stopped,
             codec_id,
             codec_ready,
+            volume: mirui_mosaico::DEFAULT_VOLUME,
+            muted: false,
         })))
     }
 
@@ -121,6 +145,27 @@ impl Speaker {
 
     pub fn is_ready(&self) -> bool {
         self.0.borrow().codec_ready
+    }
+
+    /// Dynamically adjust ES8311 hardware DAC volume (`0..=100`) with pop-free hardware ramp.
+    pub fn set_volume(&self, percent: u8) {
+        let clamped = percent.min(100);
+        let mut out = self.0.borrow_mut();
+        if out.volume == clamped {
+            return;
+        }
+        out.volume = clamped;
+        out.sync_codec_gain();
+    }
+
+    /// Dynamically mute/unmute ES8311 DAC (`0x31`) and NS4150B Class-D speaker amp (`PA_CTRL`).
+    pub fn set_muted(&self, muted: bool) {
+        let mut out = self.0.borrow_mut();
+        if out.muted == muted {
+            return;
+        }
+        out.muted = muted;
+        out.sync_codec_gain();
     }
 
     pub fn plugin(&self) -> AudioPlugin<Self, 16> {
@@ -139,6 +184,32 @@ impl Speaker {
 }
 
 impl OutputState {
+    fn is_output_audible(&self) -> bool {
+        self.codec_ready && self.state == AudioOutputState::Ready && !self.muted && self.volume > 0
+    }
+
+    fn sync_codec_gain(&mut self) {
+        if !self.codec_ready {
+            return;
+        }
+        let reg = es8311_volume_reg(self.volume);
+        let soft_mute = if self.muted || self.volume == 0 {
+            0x60u8
+        } else {
+            0x00u8
+        };
+        {
+            let mut bus = self.i2c.borrow_mut();
+            let _ = bus.write(ES8311_ADDR, &[0x32, reg]);
+            let _ = bus.write(ES8311_ADDR, &[0x31, soft_mute]);
+        }
+        if self.is_output_audible() {
+            self.pa_ctrl.set_high();
+        } else {
+            self.pa_ctrl.set_low();
+        }
+    }
+
     fn refill(&mut self, playback: Playback) -> Playback {
         let (tx, mut buffer) = match playback {
             Playback::Idle(tx, buffer) => (tx, buffer),
@@ -160,7 +231,11 @@ impl OutputState {
         buffer.push_with(|bytes| self.fill(bytes));
         match tx.write(buffer) {
             Ok(stream) => {
-                self.pa_ctrl.set_high();
+                if self.is_output_audible() {
+                    self.pa_ctrl.set_high();
+                } else {
+                    self.pa_ctrl.set_low();
+                }
                 Playback::Playing(stream)
             }
             Err((_, tx, buffer)) => {
@@ -197,11 +272,15 @@ impl AudioSink for Speaker {
         let mut out = self.0.borrow_mut();
         out.mixer = AudioMixer::new(bank, RATE)?;
         out.state = if out.codec_ready {
-            out.pa_ctrl.set_high();
             AudioOutputState::Ready
         } else {
             AudioOutputState::Failed
         };
+        if out.is_output_audible() {
+            out.pa_ctrl.set_high();
+        } else {
+            out.pa_ctrl.set_low();
+        }
         Ok(())
     }
 
@@ -219,8 +298,12 @@ impl AudioSink for Speaker {
     fn resume(&mut self) -> Result<(), Self::Error> {
         let mut out = self.0.borrow_mut();
         if out.codec_ready {
-            out.pa_ctrl.set_high();
             out.state = AudioOutputState::Ready;
+            if out.is_output_audible() {
+                out.pa_ctrl.set_high();
+            } else {
+                out.pa_ctrl.set_low();
+            }
         }
         Ok(())
     }
@@ -285,8 +368,8 @@ fn init_es8311_dac_16k(i2c: &mut I2c<'static, Blocking>) -> (u16, bool) {
         (0x15, 0x40),
         (0x37, 0x08), // Smooth DAC volume ramp
         (0x45, 0x00),
-        (0x31, 0x00), // Unmute DAC
-        (0x32, 0xB4), // Clean speaker volume (~ -5.5 dB digital before Class-D PA)
+        (0x31, 0x00),                                             // Unmute DAC
+        (0x32, es8311_volume_reg(mirui_mosaico::DEFAULT_VOLUME)), // Calibrated +0.5 dB speaker default
     ];
 
     for &(reg, val) in INIT_SEQ {

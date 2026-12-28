@@ -123,10 +123,18 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
           targets: riscv32imafc-unknown-none-elf
 
       - name: Check out the shared runtime
         run: bash scripts/init-mirui-submodule.sh --rust
+
+      - name: Check mirui-mosaico extension crate
+        working-directory: extensions/mosaico
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
 
       - uses: Swatinem/rust-cache@v2
         with:

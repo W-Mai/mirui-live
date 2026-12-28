@@ -1,0 +1,15 @@
+[package]
+name = "mirui-mosaico"
+version = "0.2.0"
+edition = "2024"
+publish = false
+description = "Hardware-agnostic Mirui extension API and reactive host singleton for ESP-Mosaico boards"
+
+[dependencies]
+mirui = { path = "../../vendor/mirui", default-features = false }
+
+[dev-dependencies]
+mirui = { path = "../../vendor/mirui", default-features = false, features = ["std"] }
+mirui-schema = { path = "../../vendor/mirui/mirui-schema", features = ["alloc"] }
+mirui-live = { path = "../../vendor/mirui/extensions/live", features = ["device", "host"] }
+mirvm = { path = "../../vendor/mirui/mirvm", features = ["std", "builtins"] }

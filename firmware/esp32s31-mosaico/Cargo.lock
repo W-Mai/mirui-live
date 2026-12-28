@@ -1174,6 +1174,7 @@ dependencies = [
  "esp-rtos",
  "mirui",
  "mirui-live",
+ "mirui-mosaico",
  "mirui-sprite-stack",
  "mirvm",
  "mirx",
@@ -1190,6 +1191,13 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "xrune",
+]
+
+[[package]]
+name = "mirui-mosaico"
+version = "0.2.0"
+dependencies = [
+ "mirui",
 ]
 
 [[package]]

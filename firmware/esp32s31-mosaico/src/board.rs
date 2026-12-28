@@ -8,6 +8,9 @@
 //! - CST9220 capacitive touch on `I2C0` @ 400 kHz (`0x5A`, INT `GPIO6`)
 //! - Haptic motor on `GPIO8` and AI side button on `GPIO7`
 
+use alloc::rc::Rc;
+use core::cell::RefCell;
+
 use esp_hal::{
     delay::Delay,
     dma::DmaTxBuf,
@@ -192,13 +195,15 @@ impl Co5300 {
     }
 
     /// Update hardware AMOLED brightness (0..=255) via CO5300 register `0x51`.
-    #[allow(dead_code)]
     pub fn set_brightness(&mut self, level: u8) {
         let clamped = level.max(12); // avoid pitch-black invisible screen
         if self.brightness != clamped {
             self.brightness = clamped;
-            if self.power_level == PowerLevel::Active {
-                self.write_cmd(0x51, &[clamped]);
+            match self.power_level {
+                PowerLevel::Active => self.write_cmd(0x51, &[clamped]),
+                PowerLevel::Dimmed => self.write_cmd(0x51, &[(clamped / 3).max(20)]),
+                PowerLevel::Ambient => self.write_cmd(0x51, &[(clamped / 6).max(16)]),
+                PowerLevel::Standby | PowerLevel::DeepSleep => {}
             }
         }
     }
@@ -738,9 +743,9 @@ fn composite_xray_scanline(row: &mut [u8], x_start: i32, py: i32, xray: &XraySta
     }
 }
 
-/// CST9220 capacitive touch controller over `I2C0` (`0x5A`, 400 kHz).
+/// CST9220 capacitive touch controller over shared `I2C0` (`0x5A`, 400 kHz).
 pub struct Cst9220 {
-    i2c: I2c<'static, esp_hal::Blocking>,
+    i2c: Rc<RefCell<I2c<'static, esp_hal::Blocking>>>,
     int_pin: Input<'static>,
     ready: bool,
     legacy_no_ack: bool,
@@ -757,7 +762,7 @@ impl Cst9220 {
     const ADDR: u8 = 0x5A;
     const REPORT_ACK: u8 = 0xAB;
 
-    pub fn new(i2c: I2c<'static, esp_hal::Blocking>, int_pin: Input<'static>) -> Self {
+    pub fn new(i2c: Rc<RefCell<I2c<'static, esp_hal::Blocking>>>, int_pin: Input<'static>) -> Self {
         let mut this = Self {
             i2c,
             int_pin,
@@ -776,13 +781,16 @@ impl Cst9220 {
     }
 
     fn write_cmd(&mut self, reg: u16) -> bool {
-        self.i2c.write(Self::ADDR, &reg.to_be_bytes()).is_ok()
+        self.i2c
+            .borrow_mut()
+            .write(Self::ADDR, &reg.to_be_bytes())
+            .is_ok()
     }
 
     fn read_reg(&mut self, reg: u16, buf: &mut [u8]) -> bool {
         // Match `esp_lcd_touch_cst9220.c`: separate 2-byte register write + STOP, then read.
-        self.i2c.write(Self::ADDR, &reg.to_be_bytes()).is_ok()
-            && self.i2c.read(Self::ADDR, buf).is_ok()
+        let mut bus = self.i2c.borrow_mut();
+        bus.write(Self::ADDR, &reg.to_be_bytes()).is_ok() && bus.read(Self::ADDR, buf).is_ok()
     }
 
     fn probe(&mut self) {
@@ -861,7 +869,10 @@ impl Cst9220 {
         let empty_header = report[..7].iter().all(|&b| b == 0);
         // Release the current frame immediately so CST9220 never stalls on its internal timeout.
         if !self.legacy_no_ack && !empty_header && report[0] != Self::REPORT_ACK {
-            let _ = self.i2c.write(Self::ADDR, &[0xD0, 0x00, Self::REPORT_ACK]);
+            let _ = self
+                .i2c
+                .borrow_mut()
+                .write(Self::ADDR, &[0xD0, 0x00, Self::REPORT_ACK]);
         }
 
         // Empty header -> no active points.
@@ -1115,9 +1126,9 @@ pub fn init_i2c0(
     .with_scl(scl)
 }
 
-/// Construct the CST9220 touch driver on an already-initialized `I2C0` bus.
+/// Construct the CST9220 touch driver on an already-initialized shared `I2C0` bus.
 pub fn init_touch_on_i2c(
-    i2c: I2c<'static, esp_hal::Blocking>,
+    i2c: Rc<RefCell<I2c<'static, esp_hal::Blocking>>>,
     int_pin: AnyPin<'static>,
 ) -> Cst9220 {
     let int_in = Input::new(int_pin, InputConfig::default().with_pull(Pull::Up));
