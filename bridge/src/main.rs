@@ -173,29 +173,66 @@ fn owned_val_to_json(v: &OwnedWireVal) -> (&'static str, serde_json::Value) {
 
 fn parse_typed_wire_val<'a>(kind: &str, raw: &'a str) -> WireVal<'a> {
     let s = raw.trim();
-    match kind {
-        "Bool" => WireVal::Bool(s == "true" || s == "1"),
-        "I32" => s
+    let k = kind.trim();
+    if k.eq_ignore_ascii_case("string")
+        || k.eq_ignore_ascii_case("str")
+        || k.eq_ignore_ascii_case("textdocument")
+        || k.eq_ignore_ascii_case("text_document")
+    {
+        return WireVal::Str(raw);
+    }
+    if k.eq_ignore_ascii_case("bool") {
+        return WireVal::Bool(s == "true" || s == "1");
+    }
+    if k.eq_ignore_ascii_case("i8")
+        || k.eq_ignore_ascii_case("i16")
+        || k.eq_ignore_ascii_case("i32")
+        || k.eq_ignore_ascii_case("isize")
+    {
+        return s
             .parse::<i32>()
             .map(WireVal::I32)
-            .unwrap_or(WireVal::Str(raw)),
-        "Fixed" => s
+            .unwrap_or(WireVal::Str(s));
+    }
+    if k.eq_ignore_ascii_case("u8")
+        || k.eq_ignore_ascii_case("u16")
+        || k.eq_ignore_ascii_case("u32")
+        || k.eq_ignore_ascii_case("usize")
+    {
+        return s
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(WireVal::I32)
+            .unwrap_or(WireVal::Str(s));
+    }
+    if k.eq_ignore_ascii_case("fixed") {
+        return s
             .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
             .map(|f| WireVal::FixedBits((f * 256.0).round() as i32))
-            .unwrap_or(WireVal::Str(raw)),
-        _ => {
-            if s == "true" {
-                WireVal::Bool(true)
-            } else if s == "false" {
-                WireVal::Bool(false)
-            } else if let Ok(n) = s.parse::<i32>() {
-                WireVal::I32(n)
-            } else if let Ok(f) = s.parse::<f64>() {
-                WireVal::FixedBits((f * 256.0).round() as i32)
-            } else {
-                WireVal::Str(raw)
-            }
-        }
+            .unwrap_or(WireVal::Str(s));
+    }
+    if !k.is_empty() {
+        // Explicit types such as `f32`, `color`, `enum`, etc. travel as trimmed Str
+        // (matching `WireWriter.wireVal` in `wire.js` and `device/mirror/val.rs`).
+        return WireVal::Str(s);
+    }
+
+    // Legacy untyped fallback (empty `kind` only): infer bool / i32 / fixed / str.
+    if s == "true" {
+        WireVal::Bool(true)
+    } else if s == "false" {
+        WireVal::Bool(false)
+    } else if let Ok(n) = s.parse::<i32>() {
+        WireVal::I32(n)
+    } else if let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+    {
+        WireVal::FixedBits((f * 256.0).round() as i32)
+    } else {
+        WireVal::Str(raw)
     }
 }
 
@@ -341,6 +378,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
     let mut loaded: Option<Preview> = None;
     let mut active_token_overrides: Vec<(String, [u8; 4])> = Vec::new();
     let mut event_buf: Vec<HostEvent> = Vec::new();
+    let mut pending_cmds: Vec<ClientCmd> = Vec::new();
 
     let emit_status = |connected: bool, label: Option<&str>, error: Option<String>| {
         let msg = json!({
@@ -396,10 +434,14 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
 
         // 2. Drain incoming device events
         let mut disconnect_err: Option<String> = None;
+        let mut had_activity = false;
         if let Some((hc, _)) = client.as_mut() {
             event_buf.clear();
             match hc.drain_events(&mut event_buf) {
                 Ok(()) => {
+                    if !event_buf.is_empty() {
+                        had_activity = true;
+                    }
                     for ev in event_buf.drain(..) {
                         forward_host_event(&clients, session, ev);
                     }
@@ -409,13 +451,15 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
         }
 
         // 3. Process incoming WebSocket commands (coalesce bursty X-Ray and UploadMirx)
-        let mut pending_cmds: Vec<ClientCmd> = Vec::new();
         loop {
             match cmd_rx.try_recv() {
                 Ok(cmd) => pending_cmds.push(cmd),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
+        }
+        if !pending_cmds.is_empty() {
+            had_activity = true;
         }
 
         let mut last_xray_idx = None;
@@ -428,7 +472,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
             }
         }
 
-        for (i, cmd) in pending_cmds.into_iter().enumerate() {
+        for (i, cmd) in pending_cmds.drain(..).enumerate() {
             if matches!(cmd, ClientCmd::SetXray { .. }) && Some(i) != last_xray_idx {
                 continue;
             }
@@ -728,7 +772,38 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
             emit_status(false, None, Some(err));
         }
 
-        thread::sleep(Duration::from_millis(2));
+        // Block on incoming WebSocket commands instead of busy-sleeping:
+        // - Disconnected + paused: sleep until a WS command arrives (0% CPU).
+        // - Disconnected + auto-scan: sleep until the next 1.5s scan or a WS command.
+        // - Connected: wake immediately on WS commands, or poll device RX every 1ms (active) / 5ms (idle).
+        if client.is_none() {
+            if paused_scan {
+                match cmd_rx.recv() {
+                    Ok(cmd) => pending_cmds.push(cmd),
+                    Err(_) => return,
+                }
+            } else {
+                let wait = Duration::from_millis(1500).saturating_sub(last_scan.elapsed());
+                if !wait.is_zero() {
+                    match cmd_rx.recv_timeout(wait) {
+                        Ok(cmd) => pending_cmds.push(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        } else {
+            let poll_wait = if had_activity {
+                Duration::from_millis(1)
+            } else {
+                Duration::from_millis(5)
+            };
+            match cmd_rx.recv_timeout(poll_wait) {
+                Ok(cmd) => pending_cmds.push(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
     }
 }
 
@@ -737,7 +812,13 @@ fn handle_ws_client(stream: TcpStream, cmd_tx: Sender<ClientCmd>, clients: Broad
         Ok(ws) => ws,
         Err(_) => return,
     };
-    let _ = ws.get_ref().set_nonblocking(true);
+    const ACTIVE_TIMEOUT: Duration = Duration::from_millis(2);
+    const IDLE_TIMEOUT: Duration = Duration::from_millis(15);
+    const IDLE_AFTER: Duration = Duration::from_millis(250);
+
+    let _ = ws.get_ref().set_read_timeout(Some(ACTIVE_TIMEOUT));
+    let mut is_idle = false;
+    let mut last_activity = Instant::now();
 
     let (tx, rx) = mpsc::channel::<String>();
     if let Ok(mut list) = clients.lock() {
@@ -746,31 +827,55 @@ fn handle_ws_client(stream: TcpStream, cmd_tx: Sender<ClientCmd>, clients: Broad
     let _ = cmd_tx.send(ClientCmd::Ping);
 
     loop {
+        let mut flushed = false;
         while let Ok(text) = rx.try_recv() {
+            flushed = true;
             if ws.send(Message::Text(text)).is_err() {
                 return;
             }
         }
+        if flushed {
+            last_activity = Instant::now();
+            if is_idle {
+                let _ = ws.get_ref().set_read_timeout(Some(ACTIVE_TIMEOUT));
+                is_idle = false;
+            }
+        }
+
         match ws.read() {
-            Ok(Message::Text(text)) => match serde_json::from_str::<ClientCmd>(&text) {
-                Ok(cmd) => {
-                    if cmd_tx.send(cmd).is_err() {
-                        return;
+            Ok(Message::Text(text)) => {
+                last_activity = Instant::now();
+                if is_idle {
+                    let _ = ws.get_ref().set_read_timeout(Some(ACTIVE_TIMEOUT));
+                    is_idle = false;
+                }
+                match serde_json::from_str::<ClientCmd>(&text) {
+                    Ok(cmd) => {
+                        if cmd_tx.send(cmd).is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[bridge] bad WS JSON: {err}");
                     }
                 }
-                Err(err) => {
-                    eprintln!("[bridge] bad WS JSON: {err}");
-                }
-            },
+            }
             Ok(Message::Ping(p)) => {
+                last_activity = Instant::now();
                 let _ = ws.send(Message::Pong(p));
             }
             Ok(Message::Close(_)) => return,
             Ok(_) => {}
             Err(tungstenite::Error::Io(ref err))
-                if err.kind() == std::io::ErrorKind::WouldBlock =>
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
             {
-                thread::sleep(Duration::from_millis(3));
+                if !is_idle && last_activity.elapsed() >= IDLE_AFTER {
+                    let _ = ws.get_ref().set_read_timeout(Some(IDLE_TIMEOUT));
+                    is_idle = true;
+                }
             }
             Err(_) => return,
         }
@@ -997,5 +1102,81 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&err).unwrap();
         assert_eq!(value["error"], "incomplete");
         assert!(value.get("manifest_b64").is_none());
+    }
+
+    #[test]
+    fn typed_wire_values_preserve_strings_and_match_studio_wire_codec() {
+        // Explicit string / text document kinds must NEVER be mis-encoded as numbers or booleans,
+        // and must preserve leading/trailing whitespace verbatim.
+        for kind in [
+            "String",
+            "string",
+            "Str",
+            "str",
+            "TextDocument",
+            "text_document",
+        ] {
+            assert_eq!(parse_typed_wire_val(kind, "123"), WireVal::Str("123"));
+            assert_eq!(parse_typed_wire_val(kind, "true"), WireVal::Str("true"));
+            assert_eq!(parse_typed_wire_val(kind, "false"), WireVal::Str("false"));
+            assert_eq!(parse_typed_wire_val(kind, "3.14"), WireVal::Str("3.14"));
+            assert_eq!(
+                parse_typed_wire_val(kind, "  Ada  "),
+                WireVal::Str("  Ada  ")
+            );
+        }
+
+        // Booleans (mixed-case and lowercase)
+        assert_eq!(parse_typed_wire_val("Bool", "true"), WireVal::Bool(true));
+        assert_eq!(parse_typed_wire_val("bool", "false"), WireVal::Bool(false));
+        assert_eq!(parse_typed_wire_val("bool", "1"), WireVal::Bool(true));
+
+        // Signed integers
+        assert_eq!(parse_typed_wire_val("i8", "-12"), WireVal::I32(-12));
+        assert_eq!(parse_typed_wire_val("i16", "-32000"), WireVal::I32(-32000));
+        assert_eq!(parse_typed_wire_val("i32", "4800"), WireVal::I32(4800));
+        assert_eq!(parse_typed_wire_val("I32", " 42 "), WireVal::I32(42));
+        assert_eq!(parse_typed_wire_val("isize", "-7"), WireVal::I32(-7));
+
+        // Unsigned integers: fit i32 -> I32; > i32::MAX -> Str (decoded as u32 on device)
+        assert_eq!(parse_typed_wire_val("u8", "200"), WireVal::I32(200));
+        assert_eq!(parse_typed_wire_val("u16", "50000"), WireVal::I32(50000));
+        assert_eq!(
+            parse_typed_wire_val("u32", "2147483647"),
+            WireVal::I32(i32::MAX)
+        );
+        assert_eq!(
+            parse_typed_wire_val("u32", "3000000000"),
+            WireVal::Str("3000000000")
+        );
+
+        // Fixed-point vs f32 / Color / Enum
+        assert_eq!(
+            parse_typed_wire_val("Fixed", "1.5"),
+            WireVal::FixedBits(384)
+        );
+        assert_eq!(
+            parse_typed_wire_val("fixed", "-0.25"),
+            WireVal::FixedBits(-64)
+        );
+        assert_eq!(parse_typed_wire_val("f32", "3.25"), WireVal::Str("3.25"));
+        assert_eq!(
+            parse_typed_wire_val("Color", "#ff4080cc"),
+            WireVal::Str("#ff4080cc")
+        );
+        assert_eq!(
+            parse_typed_wire_val("color", "#112233ff"),
+            WireVal::Str("#112233ff")
+        );
+        assert_eq!(parse_typed_wire_val("enum", "#2"), WireVal::Str("#2"));
+        assert_eq!(parse_typed_wire_val("enum", "2"), WireVal::Str("2"));
+
+        // Untyped fallback (empty kind only)
+        assert_eq!(parse_typed_wire_val("", "true"), WireVal::Bool(true));
+        assert_eq!(parse_typed_wire_val("", "false"), WireVal::Bool(false));
+        assert_eq!(parse_typed_wire_val("", "42"), WireVal::I32(42));
+        assert_eq!(parse_typed_wire_val("", "1.5"), WireVal::FixedBits(384));
+        assert_eq!(parse_typed_wire_val("", "hello"), WireVal::Str("hello"));
+        assert_eq!(parse_typed_wire_val("", "NaN"), WireVal::Str("NaN"));
     }
 }
