@@ -366,6 +366,11 @@ impl MosaicoDisplay {
         self.brightness = value.max(MIN_BRIGHTNESS);
     }
 
+    /// Set display awake state (`true` = `PowerLevel::Active`, `false` = `PowerLevel::Standby`).
+    pub fn set_awake(&mut self, awake: bool) {
+        self.awake = awake;
+    }
+
     /// Put the device display to sleep by delegating to `PowerLevel::Standby`.
     pub fn sleep(&mut self) {
         self.awake = false;
@@ -759,6 +764,15 @@ impl MosaicoMic {
         self.listening = listening;
     }
 
+    /// Enable or disable PSRAM microphone recording (also enables listening when started).
+    pub fn set_recording(&mut self, recording: bool) {
+        if recording {
+            self.start_recording();
+        } else {
+            self.stop_recording();
+        }
+    }
+
     /// Start recording microphone audio into PSRAM (also enables RX capture).
     pub fn start_recording(&mut self) {
         self.listening = true;
@@ -873,6 +887,21 @@ impl MosaicoSlots {
     pub fn set_led_rgb(&mut self, r: u8, g: u8, b: u8) {
         self.led_r = r;
         self.led_g = g;
+        self.led_b = b;
+    }
+
+    /// Set red channel (`0..=255`) on an attached LED / Interaction magnetic module.
+    pub fn set_led_r(&mut self, r: u8) {
+        self.led_r = r;
+    }
+
+    /// Set green channel (`0..=255`) on an attached LED / Interaction magnetic module.
+    pub fn set_led_g(&mut self, g: u8) {
+        self.led_g = g;
+    }
+
+    /// Set blue channel (`0..=255`) on an attached LED / Interaction magnetic module.
+    pub fn set_led_b(&mut self, b: u8) {
         self.led_b = b;
     }
 
@@ -1125,6 +1154,22 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
                 led_brightness: 128,
                 ..SlotControl::default()
             },
+        }
+    }
+
+    /// Wake `app` from `Standby` if `MosaicoDisplay::awake` was set back to `true`
+    /// while suspended (for example via a remote Live-Link `SetModelField` edit).
+    pub fn sync_wake_if_suspended<S, F>(app: &mut App<S, F>)
+    where
+        S: Surface,
+        F: RendererFactory<S>,
+    {
+        if app.is_suspended()
+            && app
+                .singleton_model::<Mosaico>()
+                .is_some_and(|dev| dev.display().awake())
+        {
+            app.wake();
         }
     }
 

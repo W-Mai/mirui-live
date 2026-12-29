@@ -1065,3 +1065,79 @@ fn live_host_advertises_pin_module_capability_and_round_trips_pin_clear() {
     assert_eq!(ack.status, mirui_live::wire::StatusCode::Ok);
     assert!(pin_store.0.borrow().is_none());
 }
+
+#[test]
+fn mosaico_field_setters_drive_hardware_and_sync_wake_when_suspended() {
+    let backend = FullRecordingBackend::default();
+    let mut app = App::headless(240, 240);
+    app.set_power_policy(PowerPolicy::manual());
+    app.add_plugin(MosaicoPlugin::new(backend.clone()));
+    let dev = app.singleton_model::<Mosaico>().expect("Mosaico singleton");
+    app.step();
+    backend.clear();
+
+    // 1. set_awake(false) -> Standby, then set_awake(true) + sync_wake_if_suspended -> Active.
+    dev.display().set_awake(false);
+    app.step();
+    assert_eq!(app.power_level(), PowerLevel::Standby);
+    assert!(app.is_suspended());
+    assert!(!dev.display().awake());
+
+    dev.display().set_awake(true);
+    assert!(app.is_suspended());
+    MosaicoPlugin::<FullRecordingBackend>::sync_wake_if_suspended(&mut app);
+    assert_eq!(app.power_level(), PowerLevel::Active);
+    assert!(!app.is_suspended());
+
+    // 2. set_recording(bool) and individual slot RGB setters sync cleanly to backend.
+    dev.mic().set_recording(true);
+    dev.slots().set_led_r(12);
+    dev.slots().set_led_g(34);
+    dev.slots().set_led_b(56);
+    app.step();
+    let evs = backend.events();
+    assert!(
+        evs.iter().any(|e| e == "mic:l=true,r=true,c=0,p=0"),
+        "{evs:?}"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e == "slots:rgb=12/34/56,br=128,cam=false"),
+        "{evs:?}"
+    );
+
+    backend.clear();
+    dev.mic().set_recording(false);
+    app.step();
+    assert!(
+        backend
+            .events()
+            .iter()
+            .any(|e| e == "mic:l=true,r=false,c=0,p=0"),
+        "{:?}",
+        backend.events()
+    );
+
+    // 3. Verify MosaicoApi exports the generic set_<field> methods for LiveHost mirroring.
+    let desc = MosaicoApi::description();
+    for (model_name, method_name) in [
+        ("MosaicoDisplay", "set_brightness"),
+        ("MosaicoDisplay", "set_awake"),
+        ("MosaicoAudio", "set_volume"),
+        ("MosaicoAudio", "set_muted"),
+        ("MosaicoHaptic", "set_enabled"),
+        ("MosaicoBoard", "set_led"),
+        ("MosaicoMic", "set_listening"),
+        ("MosaicoMic", "set_recording"),
+        ("MosaicoSlots", "set_led_r"),
+        ("MosaicoSlots", "set_led_g"),
+        ("MosaicoSlots", "set_led_b"),
+        ("MosaicoSlots", "set_led_brightness"),
+        ("MosaicoSlots", "set_camera_active"),
+    ] {
+        let found = desc.callables().any(|(_, c)| {
+            matches!(c, CallableRef::ModelMethod { model, item } if model.name == model_name && item.name == method_name)
+        });
+        assert!(found, "missing exported setter {model_name}::{method_name}");
+    }
+}

@@ -8,7 +8,7 @@
 //!     80 MHz QSPI ping-pong AXI-GDMA display flush + on-the-fly 2D X-Ray compositor
 //! - 16 MB Octal/Hex PSRAM @ 250 MHz (`MPLL 500 MHz`) with zero-copy ping-pong 480x480 buffers
 //! - Full `mirvm::NativeProfile::default()` (all 3,616+ Mirui widgets & APIs in 16 MB Flash)
-//! - Haptic pulse on tap & module mount + 1.5s AI button or `\x00MIRUI_BOOT\x00` zero-button DFU
+//! - Declarative `[HapticFeedback]` + 1.5s AI button or `\x00MIRUI_BOOT\x00` zero-button DFU
 
 #![no_std]
 #![no_main]
@@ -50,7 +50,7 @@ use mirui::surface::framebuf::FramebufSurface;
 use mirui::surface::transport::{PixelTransport, TransferFrame};
 use mirui::surface::{DisplayRotation, InputEvent};
 use mirui::text::TextEngine;
-use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
+use mirui_live::device::{LiveHost, LiveLimits, LivePreview, ModelSyncMode};
 use mirui_live::wire::{
     CobsLink, DEFAULT_MAX_ENCODED_FRAME, DeviceShell, ShellFittings, ShellKind, XrayState,
 };
@@ -531,13 +531,13 @@ fn main() -> ! {
         peripherals.GPIO7,
         InputConfig::default().with_pull(Pull::Up),
     ));
-    haptic.borrow_mut().pulse(28);
 
     mirui::core::time::set_clock(clock_ns);
 
     let mut limits = LiveLimits::desktop();
     limits.frame_interval_ns = 4_000_000;
     limits.max_module_bytes = 1024 * 1024;
+    limits.model_sync = ModelSyncMode::Periodic(200);
 
     let mosaico_shell = DeviceShell {
         kind: ShellKind::Parametric,
@@ -860,6 +860,8 @@ fn main() -> ! {
                 last_telemetry_ingest_ms = now_t;
                 MosaicoPlugin::<EspMosaicoBackend>::ingest_telemetry(preview.app_mut(), &telemetry);
             }
+        } else {
+            MosaicoPlugin::<EspMosaicoBackend>::sync_wake_if_suspended(preview.app_mut());
         }
 
         let frame_t0 = clock_ns();
@@ -874,9 +876,6 @@ fn main() -> ! {
 
         let report = preview.tick(&mut live, paced_ns);
         speaker.pump();
-        if report.force_full_render {
-            haptic.borrow_mut().pulse(30);
-        }
         if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             prev_presented = true;
             let elapsed_us = (clock_ns().saturating_sub(frame_t0) / 1000) as u32;
