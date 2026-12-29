@@ -10,7 +10,8 @@ use crate::pure::{
     downsample_uyvy_640x480_to_rgb565_ccw90_160x160, encode_ir_nec_frame, encode_kv_map,
     es8311_volume_reg, extract_eeprom_board_name, is_gen_newer_or_eq, isqrt_u32,
     normalize_s31_ldr_adc, parse_aht30_sample, parse_mosaico_eeprom_v1, plan_mic_sync,
-    scale_ws2812_grb, sht4x_crc8, yuv_to_rgb565_le,
+    scale_ws2812_grb, sht4x_crc8, splash_breathe_alpha, splash_ease_out_back_q12,
+    splash_ease_out_cubic_q12, splash_ramp_u8, yuv_to_rgb565_le,
 };
 use mirui::app::power::PowerLevel;
 use mirui::prelude::Fixed;
@@ -528,4 +529,55 @@ fn perceptual_es8311_volume_and_co5300_brightness_follow_stevens_and_cie1931() {
         "expected smooth CO5300 0x51 steps, got {reg_steps}"
     );
     assert_eq!(prev_reg, co5300_brightness_reg(90));
+}
+
+#[test]
+fn splash_easing_and_breathe_curves_stay_bounded_and_smooth() {
+    // Cubic ease-out: exact endpoints, dur=0 guard, strict non-decreasing monotonicity.
+    assert_eq!(splash_ease_out_cubic_q12(0, 100, 400), 0);
+    assert_eq!(splash_ease_out_cubic_q12(100, 100, 400), 0);
+    assert_eq!(splash_ease_out_cubic_q12(500, 100, 400), 4096);
+    assert_eq!(splash_ease_out_cubic_q12(u32::MAX, 100, 400), 4096);
+    assert_eq!(splash_ease_out_cubic_q12(101, 100, 0), 4096);
+    let mut prev = 0u16;
+    for t in 100..=500u32 {
+        let v = splash_ease_out_cubic_q12(t, 100, 400);
+        assert!(v >= prev && v <= 4096);
+        prev = v;
+    }
+    // Midpoint of cubic ease-out is 1 - 0.5^3 = 0.875 = 3584.
+    assert!((i32::from(splash_ease_out_cubic_q12(300, 100, 400)) - 3584).abs() <= 2);
+
+    // Ease-out-back: starts at 0, overshoots cleanly > 4096, settles back to 4096.
+    assert_eq!(splash_ease_out_back_q12(200, 200, 460), 0);
+    assert_eq!(splash_ease_out_back_q12(660, 200, 460), 4096);
+    assert_eq!(splash_ease_out_back_q12(u32::MAX, 200, 460), 4096);
+    let mut peak = 0i32;
+    for t in 200..=660u32 {
+        let v = splash_ease_out_back_q12(t, 200, 460);
+        assert!(
+            (0..=4600).contains(&v),
+            "unexpected back overshoot v={v} at t={t}"
+        );
+        if v > peak {
+            peak = v;
+        }
+    }
+    assert!(
+        peak > 4250 && peak < 4550,
+        "expected gentle +8..10% overshoot, got peak={peak}"
+    );
+
+    // Opacity ramp and breathing jewel stay within valid alpha bounds.
+    assert_eq!(splash_ramp_u8(0, 50, 300), 0);
+    assert_eq!(splash_ramp_u8(350, 50, 300), 255);
+    let mut min_a = 255u8;
+    let mut max_a = 0u8;
+    for t in (0..4800u32).step_by(20) {
+        let a = splash_breathe_alpha(t);
+        min_a = min_a.min(a);
+        max_a = max_a.max(a);
+    }
+    assert_eq!(min_a, 132);
+    assert_eq!(max_a, 255);
 }

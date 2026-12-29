@@ -21,6 +21,7 @@ mod camera;
 mod nand;
 mod ppa_renderer;
 mod sensors;
+mod splash;
 mod subboard;
 mod usb_stream;
 
@@ -332,74 +333,6 @@ fn studio_palette(dark: bool) -> Theme {
             if dark { rgb(14, 15, 17) } else { paper },
         ),
     ])
-}
-
-#[mirui::compose]
-fn splash_view() -> Entity {
-    ui! {
-        Column (
-            width: Dimension::FULL,
-            height: Dimension::FULL,
-            padding: 16,
-            gap: 10,
-            align: AlignItems::Center,
-            justify: JustifyContent::Center,
-            bg_color: ColorToken::Surface
-        ) {
-            Column (
-                padding: Padding::hv(10, 4),
-                border_radius: 8,
-                bg_color: ColorToken::SurfaceVariant,
-                align: AlignItems::Center
-            ) {
-                Text ("MIRUI LIVE 2x HiDPI", font_size: 10, text_color: ColorToken::Primary)
-            }
-            Text ("mirui live", font_size: 22, text_color: ColorToken::OnSurface)
-            Text ("ESP-Mosaico 240x240 @2x", font_size: 11, text_color: ColorToken::OnSurfaceVariant)
-            Row (gap: 6, align: AlignItems::Center) {
-                Column (
-                    padding: Padding::hv(7, 4),
-                    border_radius: 6,
-                    bg_color: ColorToken::SurfaceVariant
-                ) {
-                    Text ("80M QSPI", font_size: 9, text_color: ColorToken::Success)
-                }
-                Column (
-                    padding: Padding::hv(7, 4),
-                    border_radius: 6,
-                    bg_color: ColorToken::SurfaceVariant
-                ) {
-                    Text ("HW PPA", font_size: 9, text_color: ColorToken::Primary)
-                }
-                Column (
-                    padding: Padding::hv(7, 4),
-                    border_radius: 6,
-                    bg_color: ColorToken::SurfaceVariant
-                ) {
-                    Text ("ES8311", font_size: 9, text_color: ColorToken::Success)
-                }
-                Column (
-                    padding: Padding::hv(7, 4),
-                    border_radius: 6,
-                    bg_color: ColorToken::SurfaceVariant
-                ) {
-                    Text ("3D STACK", font_size: 9, text_color: ColorToken::Primary)
-                }
-            }
-            Column (
-                padding: Padding::hv(12, 8),
-                border_radius: 10,
-                border_width: 1,
-                border_color: ColorToken::Outline,
-                bg_color: ColorToken::SurfaceVariant,
-                gap: 4,
-                align: AlignItems::Center
-            ) {
-                Text ("USB-HS Live-Link Ready", font_size: 11, text_color: ColorToken::Success)
-                Text ("Push from Studio or CLI", font_size: 10, text_color: ColorToken::OnSurfaceVariant)
-            }
-        }
-    }
 }
 
 #[esp_hal::main]
@@ -785,8 +718,7 @@ fn main() -> ! {
     let mut app = build_preview(&mut live, surface);
     let mounted_pinned = matches!(live.mount_pinned(&mut app), Ok(true));
     if !mounted_pinned {
-        let root = app.spawn_root().id();
-        app.compose(root, splash_view());
+        splash::mount(&mut app, variant.label());
     }
     let _ = app.prepare_text_layout();
     let _ = app.try_step();

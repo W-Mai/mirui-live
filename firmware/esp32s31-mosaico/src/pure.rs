@@ -727,3 +727,66 @@ pub const fn co5300_power_brightness(perceptual: u8, level: PowerLevel) -> Optio
         None => None,
     }
 }
+
+/// Pure integer Q12 (`0..=4096`) cubic ease-out curve `1 - (1 - t)^3` for zero-float,
+/// zero-alloc boot animation choreography.
+#[inline]
+pub const fn splash_ease_out_cubic_q12(t_ms: u32, start_ms: u32, dur_ms: u32) -> u16 {
+    if t_ms <= start_ms {
+        return 0;
+    }
+    if dur_ms == 0 || t_ms >= start_ms.saturating_add(dur_ms) {
+        return 4096;
+    }
+    let elapsed = (t_ms - start_ms) as u64;
+    let p = (elapsed * 4096) / (dur_ms as u64);
+    let u = 4096 - p;
+    let u2 = (u * u) >> 12;
+    let u3 = (u2 * u) >> 12;
+    (4096 - u3) as u16
+}
+
+/// Pure integer Q12 ease-out-back spring curve (`0 -> ~4460 -> 4096`, subtle +9% overshoot)
+/// for the optical iris bloom on the `mirui` boot emblem.
+#[inline]
+pub const fn splash_ease_out_back_q12(t_ms: u32, start_ms: u32, dur_ms: u32) -> i32 {
+    if t_ms <= start_ms {
+        return 0;
+    }
+    if dur_ms == 0 || t_ms >= start_ms.saturating_add(dur_ms) {
+        return 4096;
+    }
+    // Standard back-out: `1 + c3 * (t - 1)^3 + c1 * (t - 1)^2` with gentle c1 = 1.45 (~5939/4096),
+    // c3 = c1 + 1 = 2.45 (~10035/4096), producing a refined ~+9% spring settle without bounce jitter.
+    let elapsed = (t_ms - start_ms) as i64;
+    let p = (elapsed * 4096) / (dur_ms as i64);
+    let u = p - 4096; // negative in [-4096, 0]
+    let u2 = (u * u) >> 12; // positive in [0, 4096]
+    let u3 = (u2 * u) >> 12; // negative in [-4096, 0]
+    let c1: i64 = 5939;
+    let c3: i64 = 10035;
+    let val = 4096 + ((c3 * u3) >> 12) + ((c1 * u2) >> 12);
+    if val < 0 { 0 } else { val as i32 }
+}
+
+/// Pure integer cubic ease-out opacity ramp (`0..=255`).
+#[inline]
+pub const fn splash_ramp_u8(t_ms: u32, start_ms: u32, dur_ms: u32) -> u8 {
+    let q = splash_ease_out_cubic_q12(t_ms, start_ms, dur_ms) as u32;
+    ((q * 255 + 2048) >> 12) as u8
+}
+
+/// Gentle quadratic breathing opacity (`132..=255`) over a 2400 ms period for standby LED jewel.
+#[inline]
+pub const fn splash_breathe_alpha(phase_ms: u32) -> u8 {
+    const PERIOD: u32 = 2400;
+    const HALF: u32 = PERIOD / 2;
+    let p = phase_ms % PERIOD;
+    let tri = if p < HALF { p } else { PERIOD - p }; // 0..=1200
+    // Smoothstep-like S-curve in [0..=4096]: `3t^2 - 2t^3`.
+    let t = ((tri as u64) * 4096) / (HALF as u64);
+    let t2 = (t * t) >> 12;
+    let t3 = (t2 * t) >> 12;
+    let s = (3 * t2).saturating_sub(2 * t3);
+    (132 + ((s * 123 + 2048) >> 12)) as u8
+}
