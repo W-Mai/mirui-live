@@ -108,6 +108,10 @@ pub struct SlotControl {
     pub led_b: u8,
     pub led_brightness: u8,
     pub camera_active: bool,
+    pub camera_flash: bool,
+    pub ir_tx_seq: u32,
+    pub ir_addr: u8,
+    pub ir_cmd: u8,
 }
 
 /// Snapshot of board sensor, fuel-gauge, magnetometer, mic, and magnetic-slot readings
@@ -151,6 +155,14 @@ pub struct MosaicoTelemetry {
     pub joy_pressed: bool,
     pub env_temp_c10: i16,
     pub env_humidity_p10: u16,
+    /// AS312 PIR human motion sensor state on an attached Interaction module.
+    pub pir_motion: bool,
+    /// GL5506 photoresistor normalized ambient light (`0..=1000`) on an attached Interaction module.
+    pub ambient_light: u16,
+    /// Interaction module left `TOUCH & KEY` pad pressed state (capacitive touch or key-to-GND).
+    pub key_left: bool,
+    /// Interaction module right `TOUCH & KEY` pad pressed state (capacitive touch or key-to-GND).
+    pub key_right: bool,
 }
 
 /// Standard `mirui` input or zero-copy camera frame produced by a Tier 3 magnetic slot.
@@ -858,6 +870,18 @@ pub struct MosaicoSlots {
     /// Expansion environment sensor relative humidity in tenths of `%RH`.
     #[observe]
     pub env_humidity_p10: u16,
+    /// Interaction module AS312 PIR human motion detection (`true` = motion active).
+    #[observe]
+    pub pir_motion: bool,
+    /// Interaction module GL5506 photoresistor ambient light (`0..=1000`).
+    #[observe]
+    pub ambient_light: u16,
+    /// Interaction module left `TOUCH & KEY` pad pressed state.
+    #[observe]
+    pub key_left: bool,
+    /// Interaction module right `TOUCH & KEY` pad pressed state.
+    #[observe]
+    pub key_right: bool,
     /// Expansion RGB LED red channel (`0..=255`).
     #[observe]
     pub led_r: u8,
@@ -870,9 +894,21 @@ pub struct MosaicoSlots {
     /// Expansion RGB LED brightness (`0..=255`).
     #[observe]
     pub led_brightness: u8,
-    /// Enable zero-copy camera frame capture when a camera module is mounted on the left slot.
+    /// Monotonic counter incremented by [`Self::send_ir_nec`].
+    #[observe]
+    pub ir_tx_seq: u32,
+    /// Last 8-bit NEC IR address transmitted via [`Self::send_ir_nec`].
+    #[observe]
+    pub ir_last_addr: u8,
+    /// Last 8-bit NEC IR command transmitted via [`Self::send_ir_nec`].
+    #[observe]
+    pub ir_last_cmd: u8,
+    /// Enable zero-copy DVP camera capture when a camera module is mounted on the `H2` (`0x50`) slot.
     #[observe]
     pub camera_active: bool,
+    /// Toggle the camera module supplemental flash LED (`GPIO34`, active-low open-drain).
+    #[observe]
+    pub camera_flash: bool,
     /// Monotonic counter incremented whenever a new zero-copy camera frame is published.
     #[observe]
     pub camera_frame_seq: u32,
@@ -883,36 +919,49 @@ pub struct MosaicoSlots {
 
 #[model]
 impl MosaicoSlots {
-    /// Set RGB color on an attached LED / Interaction magnetic module.
+    /// Set RGB color on an attached LED / Interaction expansion module.
     pub fn set_led_rgb(&mut self, r: u8, g: u8, b: u8) {
         self.led_r = r;
         self.led_g = g;
         self.led_b = b;
     }
 
-    /// Set red channel (`0..=255`) on an attached LED / Interaction magnetic module.
+    /// Set red channel (`0..=255`) on an attached LED / Interaction expansion module.
     pub fn set_led_r(&mut self, r: u8) {
         self.led_r = r;
     }
 
-    /// Set green channel (`0..=255`) on an attached LED / Interaction magnetic module.
+    /// Set green channel (`0..=255`) on an attached LED / Interaction expansion module.
     pub fn set_led_g(&mut self, g: u8) {
         self.led_g = g;
     }
 
-    /// Set blue channel (`0..=255`) on an attached LED / Interaction magnetic module.
+    /// Set blue channel (`0..=255`) on an attached LED / Interaction expansion module.
     pub fn set_led_b(&mut self, b: u8) {
         self.led_b = b;
     }
 
-    /// Set overall LED brightness (`0..=255`) on an attached LED / Interaction magnetic module.
+    /// Set overall LED brightness (`0..=255`) on an attached LED / Interaction expansion module.
     pub fn set_led_brightness(&mut self, brightness: u8) {
         self.led_brightness = brightness;
     }
 
-    /// Enable or disable zero-copy camera capture on the left magnetic slot.
+    /// Transmit one standard 38 kHz NEC infrared frame (`address`, `command`) on an attached
+    /// Interaction expansion module's IR LED (`GPIO48` on `H2` / `GPIO47` on `H1`).
+    pub fn send_ir_nec(&mut self, address: u8, command: u8) {
+        self.ir_last_addr = address;
+        self.ir_last_cmd = command;
+        self.ir_tx_seq = self.ir_tx_seq.wrapping_add(1);
+    }
+
+    /// Enable or disable zero-copy DVP camera capture on the `H2` (`0x50`) slot.
     pub fn set_camera_active(&mut self, active: bool) {
         self.camera_active = active;
+    }
+
+    /// Turn the camera module's supplemental flash LED (`GPIO34`) on or off.
+    pub fn set_camera_flash(&mut self, on: bool) {
+        self.camera_flash = on;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -927,6 +976,10 @@ impl MosaicoSlots {
         joy_pressed: bool,
         env_temp_c10: i16,
         env_humidity_p10: u16,
+        pir_motion: bool,
+        ambient_light: u16,
+        key_left: bool,
+        key_right: bool,
     ) {
         if self.left_kind != left_kind {
             self.left_kind = left_kind;
@@ -960,6 +1013,22 @@ impl MosaicoSlots {
             || (env_humidity_p10 != 0 && self.env_humidity_p10 == 0)
         {
             self.env_humidity_p10 = env_humidity_p10;
+        }
+        if self.pir_motion != pir_motion {
+            self.pir_motion = pir_motion;
+        }
+        let light = ambient_light.min(1000);
+        if self.ambient_light.abs_diff(light) >= 12
+            || (light == 0 && self.ambient_light != 0)
+            || (light > 0 && self.ambient_light == 0)
+        {
+            self.ambient_light = light;
+        }
+        if self.key_left != key_left {
+            self.key_left = key_left;
+        }
+        if self.key_right != key_right {
+            self.key_right = key_right;
         }
     }
 
@@ -1068,11 +1137,19 @@ impl Mosaico {
                 joy_pressed: false,
                 env_temp_c10: 0,
                 env_humidity_p10: 0,
+                pir_motion: false,
+                ambient_light: 0,
+                key_left: false,
+                key_right: false,
                 led_r: 0,
                 led_g: 0,
                 led_b: 0,
                 led_brightness: 128,
+                ir_tx_seq: 0,
+                ir_last_addr: 0,
+                ir_last_cmd: 0,
                 camera_active: false,
+                camera_flash: false,
                 camera_frame_seq: 0,
                 camera_token: String::from(CAMERA_TEXTURE_TOKEN),
             }
@@ -1293,6 +1370,10 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
                 sample.joy_pressed,
                 sample.env_temp_c10,
                 sample.env_humidity_p10,
+                sample.pir_motion,
+                sample.ambient_light,
+                sample.key_left,
+                sample.key_right,
             );
             (
                 prev_lk != sample.left_slot_kind || prev_li != sample.left_slot_id,
@@ -1489,6 +1570,10 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
             led_b: slots.led_b(),
             led_brightness: slots.led_brightness(),
             camera_active: slots.camera_active(),
+            camera_flash: slots.camera_flash(),
+            ir_tx_seq: slots.ir_tx_seq(),
+            ir_addr: slots.ir_last_addr(),
+            ir_cmd: slots.ir_last_cmd(),
         };
         if slot_ctl != self.last_slots {
             self.last_slots = slot_ctl;
@@ -1539,6 +1624,10 @@ impl<B: MosaicoBackend> Plugin for MosaicoPlugin<B> {
             led_b: handle.slots().led_b(),
             led_brightness: handle.slots().led_brightness(),
             camera_active: handle.slots().camera_active(),
+            camera_flash: handle.slots().camera_flash(),
+            ir_tx_seq: handle.slots().ir_tx_seq(),
+            ir_addr: handle.slots().ir_last_addr(),
+            ir_cmd: handle.slots().ir_last_cmd(),
         };
         self.backend.set_brightness(self.last_brightness);
         self.backend.set_volume(self.last_volume);

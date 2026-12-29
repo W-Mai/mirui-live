@@ -622,12 +622,16 @@ impl MosaicoBackend for FullRecordingBackend {
     }
     fn sync_slots(&mut self, control: SlotControl) {
         self.events.borrow_mut().push(format!(
-            "slots:rgb={}/{}/{},br={},cam={}",
+            "slots:rgb={}/{}/{},br={},cam={},flash={},ir={}@{:02x}/{:02x}",
             control.led_r,
             control.led_g,
             control.led_b,
             control.led_brightness,
-            control.camera_active
+            control.camera_active,
+            control.camera_flash,
+            control.ir_tx_seq,
+            control.ir_addr,
+            control.ir_cmd,
         ));
     }
 }
@@ -771,7 +775,7 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     assert!(
         boot_evs
             .iter()
-            .any(|e| e == "slots:rgb=0/0/0,br=128,cam=false"),
+            .any(|e| e == "slots:rgb=0/0/0,br=128,cam=false,flash=false,ir=0@00/00"),
         "MosaicoPlugin::build must reset slot control state on mount: {boot_evs:?}"
     );
     backend.clear();
@@ -811,12 +815,18 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
         joy_pressed: false,
         env_temp_c10: 0,
         env_humidity_p10: 0,
+        pir_motion: false,
+        ambient_light: 420,
+        key_left: false,
+        key_right: false,
     };
     MosaicoPlugin::<FullRecordingBackend>::ingest_telemetry(&mut app, &sample);
     assert_eq!(dev.power().percent(), 82);
     assert!(dev.power().ready());
     assert_eq!(dev.mic().band(3), 77);
     assert_eq!(dev.mic().band(8), 0);
+    assert!(!dev.slots().pir_motion());
+    assert_eq!(dev.slots().ambient_light(), 420);
     app.step();
     app.render().unwrap();
 
@@ -826,11 +836,22 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     sample.left_field_ut = 52; // < 15 uT deadband
     sample.battery_voltage_mv = 4055; // < 15 mV deadband
     sample.mic_level = 19; // < 3 deadband
+    sample.ambient_light = 426; // < 12 deadband
     MosaicoPlugin::<FullRecordingBackend>::ingest_telemetry(&mut app, &sample);
     assert_eq!(dev.imu().roll_deg(), Fixed::from_int(12));
     assert_eq!(dev.imu().accel_x_mg(), 100);
     assert_eq!(dev.compass().left_field_ut(), 45);
     assert_eq!(dev.power().voltage_mv(), 4050);
+    assert_eq!(dev.slots().ambient_light(), 420);
+    sample.pir_motion = true;
+    sample.ambient_light = 750;
+    sample.key_left = true;
+    sample.key_right = true;
+    MosaicoPlugin::<FullRecordingBackend>::ingest_telemetry(&mut app, &sample);
+    assert!(dev.slots().pir_motion());
+    assert_eq!(dev.slots().ambient_light(), 750);
+    assert!(dev.slots().key_left());
+    assert!(dev.slots().key_right());
     assert_eq!(log.magnets(), 0);
     assert_eq!(log.slot_changes(), 0);
     assert_eq!(log.power_alerts(), 0);
@@ -957,6 +978,8 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     dev.slots().set_led_rgb(255, 64, 16);
     dev.slots().set_led_brightness(200);
     dev.slots().set_camera_active(true);
+    dev.slots().set_camera_flash(true);
+    dev.slots().send_ir_nec(0x00, 0x45);
     app.step();
     let evs = backend.events();
     assert!(evs.iter().any(|e| e == "led:true"), "{evs:?}");
@@ -966,7 +989,7 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     );
     assert!(
         evs.iter()
-            .any(|e| e == "slots:rgb=255/64/16,br=200,cam=true"),
+            .any(|e| e == "slots:rgb=255/64/16,br=200,cam=true,flash=true,ir=1@00/45"),
         "{evs:?}"
     );
 
@@ -1102,7 +1125,7 @@ fn mosaico_field_setters_drive_hardware_and_sync_wake_when_suspended() {
     );
     assert!(
         evs.iter()
-            .any(|e| e == "slots:rgb=12/34/56,br=128,cam=false"),
+            .any(|e| e == "slots:rgb=12/34/56,br=128,cam=false,flash=false,ir=0@00/00"),
         "{evs:?}"
     );
 
@@ -1133,7 +1156,9 @@ fn mosaico_field_setters_drive_hardware_and_sync_wake_when_suspended() {
         ("MosaicoSlots", "set_led_g"),
         ("MosaicoSlots", "set_led_b"),
         ("MosaicoSlots", "set_led_brightness"),
+        ("MosaicoSlots", "send_ir_nec"),
         ("MosaicoSlots", "set_camera_active"),
+        ("MosaicoSlots", "set_camera_flash"),
     ] {
         let found = desc.callables().any(|(_, c)| {
             matches!(c, CallableRef::ModelMethod { model, item } if model.name == model_name && item.name == method_name)
