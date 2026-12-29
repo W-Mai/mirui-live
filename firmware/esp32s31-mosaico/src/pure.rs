@@ -554,19 +554,23 @@ pub const fn co5300_brightness_reg(perceptual: u8) -> u8 {
 
 /// Compute the CIE 1931 linear `0x51 WRDISBV` value for `(perceptual, power_level)`.
 /// Scaling happens in **perceptual lightness space** before applying CIE 1931 so
-/// `Dimmed` looks genuinely half as bright and `Ambient` stays crisp for AOD.
+/// `Dimmed` looks genuinely half as bright and `Ambient` stays crisp for AOD,
+/// while clamping readability floors against `perceptual` so dimmed/ambient
+/// states can never exceed the user's active brightness.
 #[inline]
 pub const fn co5300_power_brightness(perceptual: u8, level: PowerLevel) -> Option<u8> {
     let p = if perceptual == 0 { 1 } else { perceptual };
     match level {
         PowerLevel::Active => Some(co5300_brightness_reg(p)),
         PowerLevel::Dimmed => {
+            let floor = if p < 40 { p } else { 40 };
             let dim = p / 2;
-            Some(co5300_brightness_reg(if dim < 40 { 40 } else { dim }))
+            Some(co5300_brightness_reg(if dim < floor { floor } else { dim }))
         }
         PowerLevel::Ambient => {
+            let floor = if p < 24 { p } else { 24 };
             let aod = p / 4;
-            Some(co5300_brightness_reg(if aod < 24 { 24 } else { aod }))
+            Some(co5300_brightness_reg(if aod < floor { floor } else { aod }))
         }
         PowerLevel::Standby | PowerLevel::DeepSleep => None,
     }

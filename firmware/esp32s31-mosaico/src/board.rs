@@ -283,13 +283,15 @@ impl Co5300 {
                     self.write_cmd(0x11, &[]); // SLPOUT
                     delay.delay_millis(120);
                     self.sleeping = false;
-                    self.te_miss_streak = 0;
-                    self.te_probe_countdown = 0;
                 }
                 if level == PowerLevel::Ambient {
                     self.write_cmd(0x39, &[]); // IDMON (Always-On Display low-power mode)
                 } else {
                     self.write_cmd(0x38, &[]); // IDMOFF
+                    // Leaving Sleep or Ambient/IDMON restores normal 60 Hz scanout;
+                    // re-arm TE V-Sync immediately rather than waiting out a backoff.
+                    self.te_miss_streak = 0;
+                    self.te_probe_countdown = 0;
                 }
                 if let Some(reg) = co5300_power_brightness(self.brightness, level) {
                     self.write_cmd(0x51, &[reg]);

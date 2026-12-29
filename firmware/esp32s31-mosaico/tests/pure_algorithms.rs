@@ -321,10 +321,22 @@ fn perceptual_es8311_volume_and_co5300_brightness_follow_stevens_and_cie1931() {
         assert!(co5300_brightness_reg(b) >= co5300_brightness_reg(b - 1));
     }
 
-    // Power-level dimming scales in perceptual space before CIE 1931 conversion.
+    // Power-level dimming scales in perceptual space before CIE 1931 conversion
+    // and must NEVER brighten the panel relative to Active across all 0..=255 settings.
     let active = co5300_power_brightness(255, PowerLevel::Active).unwrap();
     let dimmed = co5300_power_brightness(255, PowerLevel::Dimmed).unwrap();
     let ambient = co5300_power_brightness(255, PowerLevel::Ambient).unwrap();
     assert!(active > dimmed && dimmed > ambient && ambient >= 6);
     assert_eq!(co5300_power_brightness(255, PowerLevel::Standby), None);
+    assert_eq!(co5300_power_brightness(255, PowerLevel::DeepSleep), None);
+
+    for p in 0..=255u8 {
+        let a = co5300_power_brightness(p, PowerLevel::Active).unwrap();
+        let d = co5300_power_brightness(p, PowerLevel::Dimmed).unwrap();
+        let m = co5300_power_brightness(p, PowerLevel::Ambient).unwrap();
+        assert!(
+            a >= d && d >= m && m >= 6,
+            "dimming brightened panel at perceptual={p}: active={a} dimmed={d} ambient={m}"
+        );
+    }
 }

@@ -875,7 +875,7 @@ fn init_es8311_24k(i2c: &mut I2c<'static, Blocking>) -> (u16, bool) {
         (0x37, 0x08), // Smooth DAC volume ramp
         (0x45, 0x00),
         (0x31, 0x00),                                             // Unmute DAC
-        (0x32, es8311_volume_reg(mirui_mosaico::DEFAULT_VOLUME)), // Calibrated +0.5 dB default
+        (0x32, es8311_volume_reg(mirui_mosaico::DEFAULT_VOLUME)), // Stevens default (80% -> +2.5 dB)
     ];
 
     for &(reg, val) in INIT_SEQ {
