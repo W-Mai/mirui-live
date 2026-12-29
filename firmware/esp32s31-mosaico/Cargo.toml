@@ -23,6 +23,7 @@ mirx = { path = "../../vendor/mirui/mirx", default-features = false }
 bmi2 = "0.1.2"
 
 esp-hal = { git = "https://github.com/esp-rs/esp-hal.git", rev = "4ea7589fcc31ac4e4c3a359a088ac199695900e1", features = ["esp32s31", "unstable"] }
+esp32s31 = { git = "https://github.com/esp-rs/esp-pacs.git", rev = "13ec0a865466c6cc768a8c45216512125719be63" }
 esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal.git", rev = "4ea7589fcc31ac4e4c3a359a088ac199695900e1", features = ["esp32s31"] }
 esp-alloc = { git = "https://github.com/esp-rs/esp-hal.git", rev = "4ea7589fcc31ac4e4c3a359a088ac199695900e1", features = ["esp32s31"] }
 esp-rtos = { git = "https://github.com/esp-rs/esp-hal.git", rev = "4ea7589fcc31ac4e4c3a359a088ac199695900e1", features = ["esp32s31", "embassy"] }

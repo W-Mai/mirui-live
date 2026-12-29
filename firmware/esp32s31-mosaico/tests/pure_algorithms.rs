@@ -6,8 +6,10 @@ use alloc::vec::Vec;
 use crate::pure::{
     MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, atan2_deg,
     co5300_brightness_reg, co5300_power_brightness, co5300_power_perceptual, crc16_modbus,
-    decode_kv_map, encode_kv_map, es8311_volume_reg, extract_eeprom_board_name, is_gen_newer_or_eq,
-    isqrt_u32, parse_aht30_sample, parse_mosaico_eeprom_v1, plan_mic_sync, sht4x_crc8,
+    decode_kv_map, downsample_rgb565_640x480_to_160x120, downsample_uyvy_640x480_to_rgb565_160x120,
+    encode_ir_nec_frame, encode_kv_map, es8311_volume_reg, extract_eeprom_board_name,
+    is_gen_newer_or_eq, isqrt_u32, normalize_s31_ldr_adc, parse_aht30_sample,
+    parse_mosaico_eeprom_v1, plan_mic_sync, scale_ws2812_grb, sht4x_crc8, yuv_to_rgb565_le,
 };
 use mirui::app::power::PowerLevel;
 use mirui::prelude::Fixed;
@@ -185,16 +187,63 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     assert_eq!(parse_mosaico_eeprom_v1(&img), Some((0x16, 1)));
     assert_eq!(extract_eeprom_board_name(&img), "Mosaico-Interact");
 
-    // SlotDebouncer: instant plug-in, ignores 1-2 transient NACKs, unplugs on 3rd miss.
+    // SlotDebouncer: instant plug-in, ignores transient NACKs, unplugs after ABSENT_THRESHOLD misses.
     let mut db = SlotDebouncer::new(0u8);
     assert_eq!(db.update(4, 0x16), (4, 0x16, true));
-    assert_eq!(db.update(0, 0), (4, 0x16, false));
-    assert_eq!(db.update(0, 0), (4, 0x16, false));
-    // Recovery on 3rd tick resets the miss counter.
+    for _ in 0..(SlotDebouncer::<u8>::ABSENT_THRESHOLD - 1) {
+        assert_eq!(db.update(0, 0), (4, 0x16, false));
+    }
+    // Recovery before threshold resets the miss counter.
     assert_eq!(db.update(4, 0x16), (4, 0x16, false));
-    assert_eq!(db.update(0, 0), (4, 0x16, false));
-    assert_eq!(db.update(0, 0), (4, 0x16, false));
+    for _ in 0..(SlotDebouncer::<u8>::ABSENT_THRESHOLD - 1) {
+        assert_eq!(db.update(0, 0), (4, 0x16, false));
+    }
     assert_eq!(db.update(0, 0), (0, 0, true));
+
+    // WS2812 GRB scaling & ESP32-S31 LDR normalization (both P-side odd & N-side even channels).
+    assert_eq!(scale_ws2812_grb(255, 128, 64, 255), [128, 255, 64]);
+    assert_eq!(scale_ws2812_grb(255, 128, 64, 0), [0, 0, 0]);
+    assert_eq!(scale_ws2812_grb(200, 100, 50, 128), [50, 100, 25]);
+    // P-side (odd ADC2_CH3 on H2): 2196 -> 0, 3295 -> ~500, 4393 -> 1000.
+    assert_eq!(normalize_s31_ldr_adc(0, false), 0);
+    assert_eq!(normalize_s31_ldr_adc(2196, false), 0);
+    assert!((normalize_s31_ldr_adc(3295, false) as i32 - 500).abs() <= 1);
+    assert_eq!(normalize_s31_ldr_adc(4393, false), 1000);
+    assert_eq!(normalize_s31_ldr_adc(5000, false), 1000);
+    // N-side (even ADC1_CH4 on H1): 2196 -> 0, 1098 -> 500, 0 -> 1000.
+    assert_eq!(normalize_s31_ldr_adc(2196, true), 0);
+    assert_eq!(normalize_s31_ldr_adc(3000, true), 0);
+    assert_eq!(normalize_s31_ldr_adc(1098, true), 500);
+    assert_eq!(normalize_s31_ldr_adc(0, true), 1000);
+
+    // NEC IR encoder: leader (9000/4500), addr=0x01 (~addr=0xFE), cmd=0x80 (~cmd=0x7F), trailer (560/560).
+    let nec = encode_ir_nec_frame(0x01, 0x80);
+    assert_eq!(nec[0], (9000, 4500));
+    assert_eq!(nec[1], (560, 1690)); // addr bit 0 = 1
+    assert_eq!(nec[2], (560, 560)); // addr bit 1 = 0
+    assert_eq!(nec[9], (560, 560)); // !addr bit 0 = 0
+    assert_eq!(nec[10], (560, 1690)); // !addr bit 1 = 1
+    assert_eq!(nec[24], (560, 1690)); // cmd bit 7 = 1
+    assert_eq!(nec[32], (560, 560)); // !cmd bit 7 = 0
+    assert_eq!(nec[33], (560, 560)); // stop pulse
+
+    // Camera YUV -> RGB565 & 4x4 downsamplers.
+    assert_eq!(u16::from_le_bytes(yuv_to_rgb565_le(16, 128, 128)), 0x0000); // black
+    assert_eq!(u16::from_le_bytes(yuv_to_rgb565_le(235, 128, 128)), 0xFFFF); // white
+    let mut src_uyvy = vec![0u8; 640 * 480 * 2];
+    for chunk in src_uyvy.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&[128, 235, 128, 235]); // white UYVY
+    }
+    let mut dst_cam = vec![0u8; 160 * 120 * 2];
+    downsample_uyvy_640x480_to_rgb565_160x120(&src_uyvy, &mut dst_cam);
+    assert!(
+        dst_cam
+            .chunks_exact(2)
+            .all(|p| u16::from_le_bytes([p[0], p[1]]) == 0xFFFF)
+    );
+    let src_rgb565 = vec![0x1F, 0xF8].repeat(640 * 480);
+    downsample_rgb565_640x480_to_160x120(&src_rgb565, &mut dst_cam);
+    assert!(dst_cam.chunks_exact(2).all(|p| p == [0x1F, 0xF8]));
 
     // Single-bit corruption must be rejected.
     let mut bad = img;

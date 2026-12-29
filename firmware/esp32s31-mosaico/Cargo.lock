@@ -1206,6 +1206,7 @@ dependencies = [
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-rtos",
+ "esp32s31",
  "mirui",
  "mirui-live",
  "mirui-mosaico",

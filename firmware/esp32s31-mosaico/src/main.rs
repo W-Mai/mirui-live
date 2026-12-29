@@ -17,6 +17,7 @@ extern crate alloc;
 
 mod audio;
 mod board;
+mod camera;
 mod nand;
 mod ppa_renderer;
 mod sensors;
@@ -74,7 +75,7 @@ use ppa_renderer::{
     PPA_SRM_PX, PpaEngine,
 };
 use sensors::{BoardSensors, ImuGesture};
-use subboard::{SlotBus, SubboardManager, format_slot_change};
+use subboard::{SlotBus, SubboardManager, SubboardPins, format_slot_change};
 use usb_stream::{
     clear_download_boot_flag, is_usb_online, reboot_to_bootloader, start_usb_live_stream,
 };
@@ -421,28 +422,36 @@ fn main() -> ! {
     esp_alloc::heap_allocator!(size: 48 * 1024);
     let psram = Psram::new(peripherals.PSRAM, PsramConfig::default());
     let (psram_ptr, psram_len) = psram.raw_parts();
-    // 128-byte aligned for ESP32-S31 PSRAM DMA2D / PPA cache-line requirements.
+    // 128-byte aligned for ESP32-S31 PSRAM DMA2D / PPA / AXI GDMA cache-line requirements.
     const PPA_BG_SCRATCH_BYTES: usize = 128 * 1024;
     let fb_stride_aligned = (FB_BYTES + 127) & !127;
+    let cam_dma_aligned = (camera::CAM_DMA_BYTES + 127) & !127;
     assert_eq!(
         (psram_ptr as usize) & 127,
         0,
         "PSRAM base must be 128-byte aligned for ESP32-S31 PPA DMA2D"
     );
-    assert!(psram_len > fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES + 256 * 1024);
+    assert!(
+        psram_len > fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES + cam_dma_aligned + 256 * 1024
+    );
     let psram_range = (psram_ptr as usize)..(psram_ptr as usize + psram_len);
 
-    // Zero-copy ping-pong 480x480 native little-endian `RGB565` framebuffers in 250 MHz PSRAM.
-    // Core 1 byte-swaps to CO5300 big-endian wire order on the fly during 80 MHz QSPI packing.
+    // Zero-copy ping-pong 480x480 native little-endian `RGB565` framebuffers, PPA blend
+    // scratchpad, and 640x480 DVP camera DMA buffer in 250 MHz Octal PSRAM.
     // SAFETY: `psram_ptr..psram_ptr + psram_len` is initialized static Octal PSRAM checked
-    // above to exceed `fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES`. The three slices
-    // (`fb_a`, `fb_b`, `ppa_bg_scratch`) occupy strictly disjoint 128-byte-aligned subranges,
-    // and the heap region added below starts at `heap_offset`, after all three.
+    // above to exceed all four buffers plus >= 256 KiB heap margin. Each slice occupies a
+    // strictly disjoint 128-byte-aligned subrange, and `HEAP` begins at `heap_offset`.
     let fb_a: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(psram_ptr, FB_BYTES) };
     let fb_b: &'static mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(psram_ptr.add(fb_stride_aligned), FB_BYTES) };
     let ppa_bg_scratch: &'static mut [u8] = unsafe {
         core::slice::from_raw_parts_mut(psram_ptr.add(fb_stride_aligned * 2), PPA_BG_SCRATCH_BYTES)
+    };
+    let cam_dma_buf: &'static mut [u8] = unsafe {
+        core::slice::from_raw_parts_mut(
+            psram_ptr.add(fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES),
+            camera::CAM_DMA_BYTES,
+        )
     };
 
     // Hardware ESP32-S31 PPA 2D Fill, SRM, and Blend engine shared across `LivePreview::rebuild`.
@@ -459,7 +468,7 @@ fn main() -> ! {
     fb_a.fill(0);
     fb_b.fill(0);
 
-    let heap_offset = fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES;
+    let heap_offset = fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES + cam_dma_aligned;
     unsafe {
         esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
             psram_ptr.add(heap_offset),
@@ -654,8 +663,36 @@ fn main() -> ! {
     let mut sensors = BoardSensors::new(Rc::clone(&i2c));
     let subboards = Rc::new(RefCell::new(SubboardManager::new(
         slot_bus,
-        peripherals.GPIO14.degrade(),
-        peripherals.GPIO39.degrade(),
+        SubboardPins {
+            left_addr: peripherals.GPIO14.degrade(),
+            right_addr: peripherals.GPIO39.degrade(),
+            rmt: peripherals.RMT,
+            rmt_tx_ch: peripherals.RMT_CH0,
+            left_ws2812: peripherals.GPIO15.degrade(),
+            right_ws2812: peripherals.GPIO38.degrade(),
+            left_key_l: peripherals.GPIO13.degrade(),
+            left_key_r: peripherals.GPIO12.degrade(),
+            left_pir: peripherals.GPIO4.degrade(),
+            right_key_l: peripherals.GPIO11.degrade(),
+            right_key_r: peripherals.GPIO10.degrade(),
+            right_pir: peripherals.GPIO5.degrade(),
+            right_ir: peripherals.GPIO47.degrade(),
+            adc2: peripherals.ADC2,
+            left_ldr: peripherals.GPIO53,
+            adc1: peripherals.ADC1,
+            right_ldr: peripherals.GPIO46,
+            cam_flash: peripherals.GPIO34.degrade(),
+            left_ir_or_pwdn: peripherals.GPIO48.degrade(),
+            cam_d0: peripherals.GPIO16.degrade(),
+            cam_d2: peripherals.GPIO33.degrade(),
+            cam_d6: peripherals.GPIO18.degrade(),
+            cam_pclk: peripherals.GPIO17.degrade(),
+            cam_vsync: peripherals.GPIO55.degrade(),
+            cam_de: peripherals.GPIO19.degrade(),
+            lcd_cam: peripherals.LCD_CAM,
+            dma_cam: peripherals.DMA_AXI_CH1,
+            cam_dma_buf,
+        },
     )));
     let nand = Rc::new(RefCell::new(Spi2Nand::new(
         peripherals.SPI2,
@@ -956,16 +993,35 @@ fn main() -> ! {
             let te_ok = TE_LOCKS.load(Ordering::Relaxed);
             let te_miss = TE_TIMEOUTS.load(Ordering::Relaxed);
             let (sl, slid, sr, srid) = subboards.borrow().summary();
+            let ldr_raw = subboards.borrow().last_ldr_raw();
+            let (t_mask, t_sl, t_bl, t_sr, t_br) = subboards.borrow().touch_diag();
+            let cam = subboards.borrow().camera_diag();
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls}/{blend_calls} cst=0x{:04x}/{} aud={aud_tx_r}/{aud_rx_r} sl={sl:?}#0x{slid:02x}/{sr:?}#0x{srid:02x}",
+                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls}/{blend_calls} cst=0x{:04x}/{} aud={aud_tx_r}/{aud_rx_r}",
                     us(t.input_ns()),
                     us(t.systems_ns()),
                     us(t.layout_ns()),
                     us(t.render_ns()),
                     touch.chip_id(),
                     touch.is_ready() as u8,
+                ),
+            );
+            live.send_log(
+                0,
+                &alloc::format!(
+                    "[SLOTS] L={sl:?}#0x{slid:02x} R={sr:?}#0x{srid:02x} ldr={ldr_raw} tch=0x{t_mask:x}({t_sl}/{t_bl},{t_sr}/{t_br}) cam={}({}/{}/{}/{}/{}:{} f=0x{:02x} y={}:{})",
+                    cam.sensor.label(),
+                    cam.ok,
+                    cam.partial,
+                    cam.timeout,
+                    cam.arm_err,
+                    cam.upd_fail,
+                    cam.last_rx,
+                    cam.last_flags,
+                    cam.luma_min,
+                    cam.luma_max,
                 ),
             );
         }

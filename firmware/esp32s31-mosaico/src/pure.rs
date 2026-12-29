@@ -429,7 +429,7 @@ pub fn extract_eeprom_board_name(raw: &[u8]) -> &str {
     core::str::from_utf8(&field[..end]).unwrap_or("").trim()
 }
 
-/// Magnetic pogo-pin slot debouncer matching `mosaico_module_mgr` (`debounce_count = 3`).
+/// Magnetic pogo-pin slot debouncer with 5-miss detach hysteresis (2.5 s at 2 Hz).
 ///
 /// - Any valid module detection latches immediately and clears the absence streak.
 /// - Transient I2C NACKs while attached require `ABSENT_THRESHOLD` consecutive misses
@@ -443,7 +443,7 @@ pub struct SlotDebouncer<K: Copy + Eq> {
 }
 
 impl<K: Copy + Eq> SlotDebouncer<K> {
-    pub const ABSENT_THRESHOLD: u8 = 3;
+    pub const ABSENT_THRESHOLD: u8 = 5;
 
     pub const fn new(empty_kind: K) -> Self {
         Self {
@@ -490,6 +490,143 @@ pub fn parse_aht30_sample(raw: &[u8; 7]) -> Option<(i16, u16)> {
     // T(°C) = t_raw / 2^20 * 200 - 50 => tenths of °C
     let temp_c10 = ((((u64::from(t_raw) * 2000) >> 20) as i32) - 500).clamp(-400, 1250) as i16;
     Some((temp_c10, hum_p10))
+}
+
+/// Scale an RGB color by overall brightness (`0..=255`) and pack into WS2812 wire order `[G, R, B]`.
+#[inline]
+pub const fn scale_ws2812_grb(r: u8, g: u8, b: u8, brightness: u8) -> [u8; 3] {
+    let br = brightness as u16;
+    let sr = ((r as u16 * br + 127) / 255) as u8;
+    let sg = ((g as u16 * br + 127) / 255) as u8;
+    let sb = ((b as u16 * br + 127) / 255) as u8;
+    [sg, sr, sb]
+}
+
+/// Normalize an ESP32-S31 single-ended SAR ADC reading from the Interaction Module's GL5506
+/// photoresistor into `0..=1000`.
+///
+/// Mirrors Espressif `mosaico_module_interact.c`: on ESP32-S31's differential SAR, even ADC
+/// channels (such as `ADC1_CH4` = `GPIO46` on right slot `H1`) are N-side inputs whose raw code
+/// **decreases** from `ZERO_CODE = 2196` down toward `0` as voltage rises, while odd channels
+/// (such as `ADC2_CH3` = `GPIO53` on left slot `H2`) are P-side inputs whose raw code increases
+/// from `2196` up toward `HIGH_CODE = 4393`.
+#[inline]
+pub const fn normalize_s31_ldr_adc(raw: u16, n_side: bool) -> u16 {
+    const ZERO_CODE: u32 = 2196;
+    const HIGH_CODE: u32 = 4393;
+    let r = raw as u32;
+    let (level, span) = if n_side {
+        (ZERO_CODE.saturating_sub(r), ZERO_CODE)
+    } else {
+        (r.saturating_sub(ZERO_CODE), HIGH_CODE - ZERO_CODE)
+    };
+    let scaled = (level * 1000 + span / 2) / span;
+    if scaled > 1000 { 1000 } else { scaled as u16 }
+}
+
+/// Encode one standard 38 kHz NEC IR frame (`address`, `command`, with bitwise inverses) into
+/// 34 `(high_us, low_us)` pulse pairs matching Espressif `mosaico_module_interact.c`.
+pub const fn encode_ir_nec_frame(address: u8, command: u8) -> [(u16, u16); 34] {
+    let mut out = [(0u16, 0u16); 34];
+    out[0] = (9000, 4500);
+    let words: [u16; 2] = [
+        (address as u16) | (((!address) as u16) << 8),
+        (command as u16) | (((!command) as u16) << 8),
+    ];
+    let mut idx = 1usize;
+    let mut w = 0usize;
+    while w < 2 {
+        let mut bit = 0u32;
+        while bit < 16 {
+            let one = ((words[w] >> bit) & 1) != 0;
+            out[idx] = (560, if one { 1690 } else { 560 });
+            idx += 1;
+            bit += 1;
+        }
+        w += 1;
+    }
+    out[33] = (560, 560);
+    out
+}
+
+/// Pure integer BT.601 YUV -> little-endian RGB565 conversion for DVP camera frames.
+#[inline]
+pub const fn yuv_to_rgb565_le(y: u8, u: u8, v: u8) -> [u8; 2] {
+    let c = (y as i32) - 16;
+    let d = (u as i32) - 128;
+    let e = (v as i32) - 128;
+    let r = (298 * c + 409 * e + 128) >> 8;
+    let g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+    let b = (298 * c + 516 * d + 128) >> 8;
+    let r = if r < 0 {
+        0
+    } else if r > 255 {
+        255
+    } else {
+        r
+    } as u16;
+    let g = if g < 0 {
+        0
+    } else if g > 255 {
+        255
+    } else {
+        g
+    } as u16;
+    let b = if b < 0 {
+        0
+    } else if b > 255 {
+        255
+    } else {
+        b
+    } as u16;
+    let px = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+    px.to_le_bytes()
+}
+
+/// Downsample a `640x480` little-endian RGB565 camera frame by 4x4 into `160x120` RGB565 (`dst.len() >= 38400`).
+pub fn downsample_rgb565_640x480_to_160x120(src: &[u8], dst: &mut [u8]) {
+    const SRC_W: usize = 640;
+    const DST_W: usize = 160;
+    const DST_H: usize = 120;
+    if src.len() < SRC_W * 480 * 2 || dst.len() < DST_W * DST_H * 2 {
+        return;
+    }
+    let mut out_i = 0usize;
+    for y in 0..DST_H {
+        let row_off = (y * 4) * SRC_W * 2;
+        for x in 0..DST_W {
+            let off = row_off + (x * 4) * 2;
+            dst[out_i] = src[off];
+            dst[out_i + 1] = src[off + 1];
+            out_i += 2;
+        }
+    }
+}
+
+/// Downsample and convert a `640x480` UYVY (YUV422) camera frame by 4x4 into `160x120`
+/// little-endian RGB565 (`dst.len() >= 38400`).
+pub fn downsample_uyvy_640x480_to_rgb565_160x120(src: &[u8], dst: &mut [u8]) {
+    const SRC_W: usize = 640;
+    const DST_W: usize = 160;
+    const DST_H: usize = 120;
+    if src.len() < SRC_W * 480 * 2 || dst.len() < DST_W * DST_H * 2 {
+        return;
+    }
+    let mut out_i = 0usize;
+    for y in 0..DST_H {
+        let row_off = (y * 4) * SRC_W * 2;
+        for x in 0..DST_W {
+            // Each 4-byte macropixel at `(x * 4)` holds `[U, Y0, V, Y1]` for pixels `4x` and `4x+1`.
+            let off = row_off + (x * 4) * 2;
+            let u = src[off];
+            let y0 = src[off + 1];
+            let v = src[off + 2];
+            let le = yuv_to_rgb565_le(y0, u, v);
+            dst[out_i] = le[0];
+            dst[out_i + 1] = le[1];
+            out_i += 2;
+        }
+    }
 }
 
 #[inline]
