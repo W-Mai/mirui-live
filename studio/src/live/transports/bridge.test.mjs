@@ -192,4 +192,14 @@ test('bridge supports queryApiDesc, setPowerLevel, and session-scoped display_ch
   // setPowerLevel sends clamped level wire command.
   link.setPowerLevel(2);
   assert.deepEqual(ws.sent.at(-1), { type: 'set_power_level', level: 2 });
+
+  // pinModule sends session-scoped pin_module and resolves pin_status.
+  const pinPromise = link.pinModule(true);
+  const pinReq = ws.sent.at(-1);
+  assert.equal(pinReq.type, 'pin_module');
+  assert.equal(pinReq.pin, true);
+  assert.equal(pinReq.session, 9);
+  ws.emit({ type: 'pin_status', session: 8, request: pinReq.request, ok: true, pinned: true, bytes: 1 });
+  ws.emit({ type: 'pin_status', session: 9, request: pinReq.request, ok: true, pinned: true, bytes: 8192 });
+  assert.deepEqual(await pinPromise, { pinned: true, bytes: 8192 });
 });

@@ -27,6 +27,7 @@ export const bridgeTransport = {
     let session = 0;
     let pending = null;
     let pendingApiDesc = null;
+    let pendingPin = null;
     let activation = null;
     let request = crypto.getRandomValues(new Uint32Array(1))[0];
 
@@ -42,6 +43,11 @@ export const bridgeTransport = {
         clearTimeout(pendingApiDesc.timer);
         pendingApiDesc.reject(new Error('Device session changed'));
         pendingApiDesc = null;
+      }
+      if (pendingPin) {
+        clearTimeout(pendingPin.timer);
+        pendingPin.reject(new Error('Device session changed'));
+        pendingPin = null;
       }
     }
 
@@ -77,6 +83,15 @@ export const bridgeTransport = {
       } catch (err) {
         reject(err);
       }
+    }
+
+    function acceptPinStatus(msg) {
+      if (!pendingPin || msg.request !== pendingPin.request || msg.session !== session) return;
+      const { resolve, reject, timer } = pendingPin;
+      pendingPin = null;
+      clearTimeout(timer);
+      if (!msg.ok) return reject(new Error(msg.error || 'PinModule failed'));
+      resolve({ pinned: Boolean(msg.pinned), bytes: Number(msg.bytes) || 0 });
     }
 
     const sendJson = (obj) => {
@@ -130,6 +145,7 @@ export const bridgeTransport = {
         if ((msg?.type === 'render_status' || msg?.type === 'log' || msg?.type === 'display_changed') && (!session || msg.session !== session)) return;
         if (msg?.type === 'caps_manifest') return acceptPage(msg);
         if (msg?.type === 'api_desc') return acceptApiDesc(msg);
+        if (msg?.type === 'pin_status') return acceptPinStatus(msg);
         if (msg?.type === 'module_status' || msg?.type === 'preview_status') {
           if (!activation || msg.session !== session || msg.request !== activation.request) return;
           const { valid } = activation;
@@ -209,6 +225,19 @@ export const bridgeTransport = {
       }),
       setPowerLevel: (level) =>
         sendJson({ type: 'set_power_level', level: Math.max(0, Math.min(4, Number(level) || 0)) }),
+      pinModule: (pin = true) => new Promise((resolve, reject) => {
+        if (!session || ws?.readyState !== WebSocket.OPEN || pendingPin) {
+          reject(new Error('Device session unavailable'));
+          return;
+        }
+        request = (request + 1) >>> 0;
+        const timer = setTimeout(() => {
+          pendingPin = null;
+          reject(new Error('PinModule timed out'));
+        }, 7000);
+        pendingPin = { request, resolve, reject, timer };
+        sendJson({ type: 'pin_module', session, request, pin: Boolean(pin) });
+      }),
       uploadMirx: (bytes, opts = {}) => {
         if (!session || session !== opts.session || !opts.beforeBegin?.()) return;
         activate({

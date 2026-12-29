@@ -34,6 +34,11 @@ enum ClientCmd {
     SetPowerLevel {
         level: u8,
     },
+    PinModule {
+        session: u32,
+        request: u32,
+        pin: bool,
+    },
     UploadMirx {
         session: u32,
         request: u32,
@@ -109,6 +114,7 @@ impl ClientCmd {
         match self {
             Self::QueryCaps { session, .. }
             | Self::QueryApiDesc { session, .. }
+            | Self::PinModule { session, .. }
             | Self::UploadMirx { session, .. }
             | Self::SelectPreview { session, .. } => active != 0 && active == *session,
             _ => true,
@@ -604,6 +610,34 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                     .set_power_level(level)
                     .map(|_| ())
                     .map_err(|e| e.to_string()),
+                ClientCmd::PinModule { request, pin, .. } => {
+                    let msg = match hc.pin_module_wait(pin, Duration::from_secs(6)) {
+                        Ok((status, bytes)) if status.is_ok() => json!({
+                            "type": "pin_status",
+                            "session": session,
+                            "request": request,
+                            "ok": true,
+                            "pinned": pin,
+                            "bytes": bytes,
+                        }),
+                        Ok((status, _)) => json!({
+                            "type": "pin_status",
+                            "session": session,
+                            "request": request,
+                            "ok": false,
+                            "error": format!("PinModule rejected ({status:?})"),
+                        }),
+                        Err(err) => json!({
+                            "type": "pin_status",
+                            "session": session,
+                            "request": request,
+                            "ok": false,
+                            "error": err.to_string(),
+                        }),
+                    };
+                    broadcast(&clients, msg.to_string());
+                    Ok(())
+                }
                 ClientCmd::UploadMirx {
                     session: _,
                     request,
