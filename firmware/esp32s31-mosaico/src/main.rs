@@ -484,13 +484,13 @@ fn main() -> ! {
             let mut applied_brightness = DEFAULT_BRIGHTNESS;
             FLUSH_Q.lcd_ready.store(true, Ordering::Release);
             loop {
-                let now = now_ms();
                 let desired = PowerLevel::from_u8(FLUSH_Q.desired_power.load(Ordering::Acquire))
                     .unwrap_or(PowerLevel::Active);
                 if desired != applied_power {
-                    lcd.apply_power_level(desired, now);
+                    lcd.apply_power_level(desired, now_ms());
                     applied_power = desired;
                 }
+                let now = now_ms();
                 let desired_br = FLUSH_Q.desired_brightness.load(Ordering::Acquire);
                 if desired_br != applied_brightness {
                     lcd.set_brightness(desired_br, now);

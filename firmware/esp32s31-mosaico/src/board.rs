@@ -245,7 +245,8 @@ impl Co5300 {
         self.write_cmd(0x36, &[0x00]); // MADCTL: RGB, upright
         self.write_cmd(0x35, &[0x00]); // TEON (V-blank)
         self.write_cmd(0x53, &[0x20]); // CTRL display dim/brightness enable
-        self.write_cmd(0x51, &[co5300_brightness_reg(self.brightness)]); // CIE 1931 WRDISBV
+        self.applied_brightness_reg = co5300_brightness_reg(self.brightness);
+        self.write_cmd(0x51, &[self.applied_brightness_reg]); // CIE 1931 WRDISBV
         self.write_cmd(0x63, &[0xFF]); // HBM brightness
         self.write_cmd(0x2A, &[0x00, 0x00, 0x01, 0xDF]); // CASET 0..479
         self.write_cmd(0x2B, &[0x00, 0x00, 0x01, 0xDF]); // RASET 0..479
