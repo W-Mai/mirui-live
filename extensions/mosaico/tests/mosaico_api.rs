@@ -5,15 +5,23 @@ use std::rc::Rc;
 use mirui::api::{ApiCatalog, Caps, NativeApi};
 use mirui::app::App;
 use mirui::app::power::{PowerLevel, PowerPolicy};
+use mirui::core::cache::Handle;
+use mirui::input::event::input::{Key, PhysicalKey, Rotary};
 use mirui::prelude::*;
+use mirui::render::texture::{ColorFormat, Texture};
 use mirui::surface::{InputEvent, PointerButton, PointerKind};
-use mirui::ui::{Children, ComputedRect, widgets::Text};
+use mirui::ui::{
+    Children, ComputedRect,
+    widgets::{Image, Text},
+};
 use mirui_live::device::LiveHost;
 use mirui_live::host::HostClient;
 use mirui_live::manifest::DeviceManifest;
 use mirui_live::wire::{API_FLAG_HAS_DESC, LinkError, LiveLink};
 use mirui_mosaico::{
-    HapticFeedback, Mosaico, MosaicoApi, MosaicoBackend, MosaicoPlugin, SideButton,
+    CAMERA_TEXTURE_TOKEN, HapticFeedback, Knock, MagnetChanged, MicControl, Mosaico, MosaicoApi,
+    MosaicoBackend, MosaicoCameraFeed, MosaicoPlugin, MosaicoSlotInput, MosaicoTelemetry,
+    PowerAlert, Shake, SideButton, SlotChanged, SlotControl, SlotModuleKind, SlotSide,
 };
 use mirui_schema::api::wire::{DecodeLimits, decode_checked, encode};
 use mirui_schema::api::{CallableRef, FieldFlags, ModelFlags};
@@ -125,13 +133,28 @@ fn mosaico_mrapi_wire_encodes_decodes_checked_and_preserves_singleton_and_owned_
         .find(|m| m.name == "Mosaico")
         .expect("Mosaico root model");
     assert!(root.flags.contains(ModelFlags::HOST_SINGLETON));
-    for child in ["display", "audio", "haptic", "board"] {
+    for child in [
+        "display", "audio", "haptic", "board", "power", "imu", "compass", "mic", "slots",
+    ] {
         let f = root
             .fields
             .iter()
             .find(|f| f.name == child)
             .unwrap_or_else(|| panic!("missing owned child field {child}"));
         assert!(f.flags.contains(FieldFlags::OWNED_CHILD));
+    }
+    for ev_name in [
+        "SideButton",
+        "Shake",
+        "Knock",
+        "MagnetChanged",
+        "SlotChanged",
+        "PowerAlert",
+    ] {
+        assert!(
+            desc.events.iter().any(|e| e.name == ev_name),
+            "missing exported event {ev_name}"
+        );
     }
 
     let wire = encode(desc);
@@ -553,4 +576,419 @@ fn live_host_exports_mosaico_api_with_has_desc_and_streams_valid_mrapi() {
     let decoded = decode_checked(&mrapi, DecodeLimits::default()).expect("valid streamed .mrapi");
     assert_eq!(decoded.namespace, "mosaico");
     assert_eq!(decoded.fingerprint, MosaicoApi::description().fingerprint);
+}
+
+#[derive(Clone, Default)]
+struct FullRecordingBackend {
+    events: Rc<RefCell<Vec<String>>>,
+}
+
+impl FullRecordingBackend {
+    fn events(&self) -> Vec<String> {
+        self.events.borrow().clone()
+    }
+    fn clear(&self) {
+        self.events.borrow_mut().clear();
+    }
+}
+
+impl MosaicoBackend for FullRecordingBackend {
+    fn board_revision(&self) -> &'static str {
+        "v1.0"
+    }
+    fn set_brightness(&mut self, brightness: u8) {
+        self.events.borrow_mut().push(format!("br:{brightness}"));
+    }
+    fn set_volume(&mut self, volume: u8) {
+        self.events.borrow_mut().push(format!("vol:{volume}"));
+    }
+    fn set_muted(&mut self, muted: bool) {
+        self.events.borrow_mut().push(format!("mute:{muted}"));
+    }
+    fn haptic_pulse(&mut self, duration_ms: u16) {
+        self.events.borrow_mut().push(format!("hap:{duration_ms}"));
+    }
+    fn set_led(&mut self, on: bool) {
+        self.events.borrow_mut().push(format!("led:{on}"));
+    }
+    fn request_power_off(&mut self) {
+        self.events.borrow_mut().push("power_off".into());
+    }
+    fn sync_mic(&mut self, control: MicControl) {
+        self.events.borrow_mut().push(format!(
+            "mic:l={},r={},c={},p={}",
+            control.listening, control.recording, control.clear_seq, control.play_seq
+        ));
+    }
+    fn sync_slots(&mut self, control: SlotControl) {
+        self.events.borrow_mut().push(format!(
+            "slots:rgb={}/{}/{},br={},cam={}",
+            control.led_r,
+            control.led_g,
+            control.led_b,
+            control.led_brightness,
+            control.camera_active
+        ));
+    }
+}
+
+#[model]
+struct EventLog {
+    #[observe]
+    pub shakes: u32,
+    #[observe]
+    pub knocks: u32,
+    #[observe]
+    pub magnets: u32,
+    #[observe]
+    pub slot_changes: u32,
+    #[observe]
+    pub power_alerts: u32,
+    #[observe]
+    pub rotary_delta: i32,
+    #[observe]
+    pub key_hits: u32,
+}
+
+#[model]
+impl EventLog {
+    fn add_shake(&mut self) {
+        self.shakes += 1;
+    }
+    fn add_knock(&mut self) {
+        self.knocks += 1;
+    }
+    fn add_magnet(&mut self) {
+        self.magnets += 1;
+    }
+    fn add_slot(&mut self) {
+        self.slot_changes += 1;
+    }
+    fn add_power_alert(&mut self) {
+        self.power_alerts += 1;
+    }
+    fn add_rotary(&mut self, delta: i32) {
+        self.rotary_delta += delta;
+    }
+    fn add_key(&mut self) {
+        self.key_hits += 1;
+    }
+}
+
+#[mirui::event]
+fn on_shake(_ev: event!(Shake), log: model!(EventLog)) {
+    log.add_shake();
+}
+
+#[mirui::event]
+fn on_knock(_ev: event!(Knock), log: model!(EventLog)) {
+    log.add_knock();
+}
+
+#[mirui::event]
+fn on_magnet(ev: event!(MagnetChanged), log: model!(EventLog)) {
+    if ev.side == SlotSide::Left {
+        log.add_magnet();
+    }
+}
+
+#[mirui::event]
+fn on_slot_changed(ev: event!(SlotChanged), log: model!(EventLog)) {
+    if ev.side == SlotSide::Left {
+        log.add_slot();
+    }
+}
+
+#[mirui::event]
+fn on_power_alert(_ev: event!(PowerAlert), log: model!(EventLog)) {
+    log.add_power_alert();
+}
+
+#[mirui::event]
+fn on_rotary(ev: event!(Rotary), log: model!(EventLog)) {
+    log.add_rotary(i32::from(ev.delta));
+}
+
+#[mirui::event]
+fn on_key(ev: event!(Key), log: model!(EventLog)) {
+    if ev.pressed {
+        log.add_key();
+    }
+}
+
+#[mirui::compose]
+fn sensor_and_slot_screen(dev: model!(Mosaico), log: model!(EventLog)) -> Entity {
+    ui! {
+        Column (width: Dimension::FULL, height: Dimension::FULL, gap: 2) {
+            Text (text: $ format!(
+                "bat={}% imu={} heading={} mic={} cam={}",
+                dev.power().percent(),
+                dev.imu().ready(),
+                dev.compass().heading_deg().to_int(),
+                dev.mic().band(3),
+                dev.slots().camera_frame_seq()
+            ))
+            Image (id: "cam", width: 64, height: 64, src: dev.slots().camera_token())
+        }
+            on Shake::EVENT(on_shake::callback(log))
+            on Knock::EVENT(on_knock::callback(log))
+            on MagnetChanged::EVENT(on_magnet::callback(log))
+            on SlotChanged::EVENT(on_slot_changed::callback(log))
+            on PowerAlert::EVENT(on_power_alert::callback(log))
+    }
+}
+
+#[test]
+fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_end() {
+    let backend = FullRecordingBackend::default();
+    let mut app = App::headless(240, 240);
+    app.set_power_policy(PowerPolicy::manual());
+    app.add_plugin(MosaicoPlugin::new(backend.clone()));
+
+    let dev = app.singleton_model::<Mosaico>().expect("Mosaico singleton");
+    let log = app
+        .add_model(EventLog {
+            shakes: 0,
+            knocks: 0,
+            magnets: 0,
+            slot_changes: 0,
+            power_alerts: 0,
+            rotary_delta: 0,
+            key_hits: 0,
+        })
+        .finish();
+    let root = app.spawn_root().id();
+    app.on_event(Rotary::EVENT, on_rotary::callback(log.clone()));
+    app.on_event(Key::EVENT, on_key::callback(log.clone()));
+    app.compose(root, sensor_and_slot_screen(dev.clone(), log.clone()));
+    app.step();
+    app.render().unwrap();
+    backend.clear();
+
+    // 1. Initial telemetry baseline populates power/imu/compass/mic/slots.
+    let mut sample = MosaicoTelemetry {
+        battery_valid: true,
+        battery_percent: 82,
+        battery_voltage_mv: 4050,
+        battery_current_ma: -120,
+        battery_charging: false,
+        battery_temp_c10: 295,
+        imu_ready: true,
+        roll_deg: Fixed::from_int(12),
+        pitch_deg: Fixed::from_int(-4),
+        accel_x_mg: 100,
+        accel_y_mg: -50,
+        accel_z_mg: 980,
+        gyro_x_dps: 0,
+        gyro_y_dps: 0,
+        gyro_z_dps: 0,
+        compass_ready: true,
+        heading_deg: Fixed::from_int(90),
+        left_field_ut: 45,
+        right_field_ut: 42,
+        left_magnet: false,
+        right_magnet: false,
+        mic_level: 18,
+        mic_spectrum_packed: u64::from_le_bytes([10, 20, 30, 77, 50, 60, 70, 80]),
+        mic_recorded_ms: 0,
+        left_slot_kind: SlotModuleKind::Empty,
+        left_slot_id: 0,
+        right_slot_kind: SlotModuleKind::Empty,
+        right_slot_id: 0,
+        joy_x: 0,
+        joy_y: 0,
+        joy_pressed: false,
+        env_temp_c10: 0,
+        env_humidity_p10: 0,
+    };
+    MosaicoPlugin::<FullRecordingBackend>::ingest_telemetry(&mut app, &sample);
+    assert_eq!(dev.power().percent(), 82);
+    assert!(dev.power().ready());
+    assert_eq!(dev.mic().band(3), 77);
+    assert_eq!(dev.mic().band(8), 0);
+    app.step();
+    app.render().unwrap();
+
+    // 2. Sub-deadband jitter must NOT trigger dirty updates or transition events.
+    sample.roll_deg = Fixed::from_int(12) + Fixed::from_ratio(1, 4); // < 0.5 deg deadband
+    sample.accel_x_mg = 110; // < 25 mg deadband
+    sample.left_field_ut = 52; // < 15 uT deadband
+    sample.battery_voltage_mv = 4055; // < 15 mV deadband
+    sample.mic_level = 19; // < 3 deadband
+    MosaicoPlugin::<FullRecordingBackend>::ingest_telemetry(&mut app, &sample);
+    assert_eq!(dev.imu().roll_deg(), Fixed::from_int(12));
+    assert_eq!(dev.imu().accel_x_mg(), 100);
+    assert_eq!(dev.compass().left_field_ut(), 45);
+    assert_eq!(dev.power().voltage_mv(), 4050);
+    assert_eq!(log.magnets(), 0);
+    assert_eq!(log.slot_changes(), 0);
+    assert_eq!(log.power_alerts(), 0);
+
+    // 3. Significant transitions emit PowerAlert, MagnetChanged, SlotChanged, Shake, and Knock.
+    sample.battery_percent = 12;
+    sample.left_magnet = true;
+    sample.left_field_ut = 310;
+    sample.left_slot_kind = SlotModuleKind::Rotary;
+    sample.left_slot_id = 0x0016;
+    sample.joy_x = 450;
+    MosaicoPlugin::<FullRecordingBackend>::ingest_telemetry(&mut app, &sample);
+    assert_eq!(log.power_alerts(), 1);
+    assert_eq!(log.magnets(), 1);
+    assert_eq!(log.slot_changes(), 1);
+    assert_eq!(dev.slots().left_kind(), SlotModuleKind::Rotary);
+    assert_eq!(dev.slots().joy_x(), 450);
+
+    MosaicoPlugin::<FullRecordingBackend>::emit_shake(&mut app, 2400);
+    MosaicoPlugin::<FullRecordingBackend>::emit_knock(&mut app, 2, 1850);
+    assert_eq!(log.shakes(), 1);
+    assert_eq!(log.knocks(), 1);
+
+    // 4. Tier 3 slot inputs dispatch directly into standard mirui Rotary / Key events
+    //    and zero-copy Handle<Texture<'static>> camera frames.
+    MosaicoPlugin::<FullRecordingBackend>::dispatch_slot_input(
+        &mut app,
+        MosaicoSlotInput::Rotary { id: 0, delta: 3 },
+    );
+    MosaicoPlugin::<FullRecordingBackend>::dispatch_slot_input(
+        &mut app,
+        MosaicoSlotInput::Key {
+            key: PhysicalKey::Enter,
+            pressed: true,
+        },
+    );
+    app.step();
+    assert_eq!(log.rotary_delta(), 3);
+    assert_eq!(log.key_hits(), 1);
+
+    static CAM_PIXELS: [u8; 4 * 4 * 4] = [0xAA; 4 * 4 * 4];
+    let cam_tex = Texture::from_static(&CAM_PIXELS, 4, 4, ColorFormat::RGBA8888).unwrap();
+    MosaicoPlugin::<FullRecordingBackend>::dispatch_slot_input(
+        &mut app,
+        MosaicoSlotInput::CameraFrame(Handle::new(cam_tex)),
+    );
+    assert_eq!(dev.slots().camera_frame_seq(), 1);
+    assert_eq!(dev.slots().camera_token(), CAMERA_TEXTURE_TOKEN);
+    assert!(
+        app.world
+            .resource::<MosaicoCameraFeed>()
+            .and_then(MosaicoCameraFeed::latest)
+            .is_some()
+    );
+    let cam_entity = app.world.find_by_id("cam").expect("cam Image widget");
+    assert!(app.world.get::<Image>(cam_entity).is_some());
+
+    // 5. Outbound hardware controls: LED, mic listening/record/play, slot RGB/camera, and DeepSleep power-off.
+    dev.board().set_led(true);
+    dev.mic().start_recording();
+    dev.mic().play_recording(Fixed::from_ratio(3, 2));
+    dev.slots().set_led_rgb(255, 64, 16);
+    dev.slots().set_led_brightness(200);
+    dev.slots().set_camera_active(true);
+    app.step();
+    let evs = backend.events();
+    assert!(evs.iter().any(|e| e == "led:true"), "{evs:?}");
+    assert!(
+        evs.iter().any(|e| e == "mic:l=true,r=true,c=0,p=1"),
+        "{evs:?}"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e == "slots:rgb=255/64/16,br=200,cam=true"),
+        "{evs:?}"
+    );
+
+    backend.clear();
+    dev.power().power_off();
+    app.step();
+    assert_eq!(app.power_level(), PowerLevel::DeepSleep);
+    assert!(
+        backend.events().iter().any(|e| e == "power_off"),
+        "{:?}",
+        backend.events()
+    );
+}
+
+#[derive(Clone, Default)]
+struct MemPinStore(Rc<RefCell<Option<Vec<u8>>>>);
+
+impl mirui_live::device::ModulePinStore for MemPinStore {
+    fn save_pinned(&mut self, mirx_bytes: &[u8]) -> Result<(), mirui_live::wire::StatusCode> {
+        *self.0.borrow_mut() = Some(mirx_bytes.to_vec());
+        Ok(())
+    }
+    fn clear_pinned(&mut self) -> Result<(), mirui_live::wire::StatusCode> {
+        *self.0.borrow_mut() = None;
+        Ok(())
+    }
+    fn load_pinned(&mut self) -> Result<Option<Vec<u8>>, mirui_live::wire::StatusCode> {
+        Ok(self.0.borrow().clone())
+    }
+}
+
+#[test]
+fn live_host_advertises_pin_module_capability_and_round_trips_pin_clear() {
+    let h2d = Rc::new(RefCell::new(VecDeque::new()));
+    let d2h = Rc::new(RefCell::new(VecDeque::new()));
+    let dev_link = PipeSide {
+        tx: Rc::clone(&d2h),
+        rx: Rc::clone(&h2d),
+    };
+    let host_link = PipeSide {
+        tx: Rc::clone(&h2d),
+        rx: Rc::clone(&d2h),
+    };
+
+    let pin_store = MemPinStore::default();
+    let mut app = App::headless(240, 240);
+    app.add_plugin(MosaicoPlugin::new(RecordingBackend::default()));
+    app.add_resource(
+        VmRuntime::new()
+            .with_native_api::<MosaicoApi>()
+            .expect("register MosaicoApi"),
+    );
+
+    let mut live = LiveHost::new(dev_link)
+        .with_pin_store(pin_store.clone())
+        .export_api::<MosaicoApi>();
+    live.attach(&mut app);
+
+    // No module pinned initially -> mount_pinned returns Ok(false).
+    assert_eq!(live.mount_pinned(&mut app), Ok(false));
+
+    let mut client = HostClient::new(host_link).with_poll_sleep(std::time::Duration::ZERO);
+    client
+        .send(&mirui_live::wire::Hello {
+            proto_version: mirui_live::wire::PROTOCOL_VERSION,
+            max_frame: 300,
+            window_size: 4,
+        })
+        .unwrap();
+    live.poll(&mut app, 0);
+    let mut evs = Vec::new();
+    client.drain_events(&mut evs).unwrap();
+    let welcome = evs
+        .iter()
+        .find_map(|e| match e {
+            mirui_live::host::HostEvent::Welcome(info) => Some(info),
+            _ => None,
+        })
+        .expect("Welcome with CAP_PIN_MODULE");
+    assert!(welcome.caps.contains(mirui_live::wire::Caps::PIN_MODULE));
+
+    // Pin without active module returns NotFound cleanly.
+    client.pin_module(true).unwrap();
+    live.poll(&mut app, 10);
+    let raw = d2h.borrow_mut().pop_front().expect("PinModule Ack");
+    let (_, ack) =
+        mirui_live::wire::decode_message::<mirui_live::wire::Ack>(&raw).expect("decode Ack");
+    assert_eq!(ack.status, mirui_live::wire::StatusCode::NotFound);
+
+    // Clear pinned succeeds even when empty.
+    client.pin_module(false).unwrap();
+    live.poll(&mut app, 20);
+    let raw = d2h.borrow_mut().pop_front().expect("Clear PinModule Ack");
+    let (_, ack) =
+        mirui_live::wire::decode_message::<mirui_live::wire::Ack>(&raw).expect("decode Ack");
+    assert_eq!(ack.status, mirui_live::wire::StatusCode::Ok);
+    assert!(pin_store.0.borrow().is_none());
 }

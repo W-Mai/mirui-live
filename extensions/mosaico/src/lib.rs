@@ -2,12 +2,17 @@
 //!
 //! Pure `#![no_std]` + `alloc` with zero `esp-hal` dependency:
 //! - Exposes a single nested host singleton model [`Mosaico`] (`display()`, `audio()`,
-//!   `haptic()`, `board()`) registered automatically by [`MosaicoPlugin`].
-//! - Delegates display sleep / wake cleanly to `mirui`'s system [`PowerLevel`] so
-//!   there is only one sleep state machine across core `App`, `PersistencePlugin`,
-//!   Studio previews, and hardware drivers.
+//!   `haptic()`, `board()`, `power()`, `imu()`, `compass()`, `mic()`, `slots()`)
+//!   registered automatically by [`MosaicoPlugin`].
+//! - Delegates display sleep / wake and power-off cleanly to `mirui`'s system
+//!   [`PowerLevel`] so there is only one sleep state machine across core `App`,
+//!   `PersistencePlugin`, Studio previews, and hardware drivers.
 //! - Exposes declarative [`HapticFeedback`] ECS component (`[HapticFeedback::Click]`)
-//!   and standard [`SideButton`] entity notification event (`on SideButton(...)`).
+//!   and entity notification events (`SideButton`, `Shake`, `Knock`, `MagnetChanged`,
+//!   `SlotChanged`, `PowerAlert`).
+//! - Maps Tier 3 magnetic expansion slot rotary encoders & D-pads directly into
+//!   standard `mirui` `InputEvent::Rotary` / `InputEvent::Key` events, and carries
+//!   camera frames over a zero-copy `Handle<Texture<'static>>` data plane.
 //! - Exports [`MosaicoApi`] (`namespace = "mosaico"`) for `VmRuntime` and
 //!   `LiveHost::export_api::<MosaicoApi>()`, enabling zero-special-casing Studio
 //!   auto-discovery and offline `.mrapi` authoring.
@@ -20,11 +25,15 @@ use alloc::string::String;
 use mirui::app::plugin::{Plugin, PluginContext};
 use mirui::app::power::PowerLevel;
 use mirui::app::{App, RendererFactory};
+use mirui::core::cache::Handle;
 use mirui::ecs::{Entity, World};
 use mirui::input::event::contract::{EntityNotification, EntitySource, Event};
 use mirui::input::event::hit_test::hit_test;
+use mirui::input::event::input::PhysicalKey;
 use mirui::prelude::*;
+use mirui::render::texture::Texture;
 use mirui::surface::{DisplayInfo, InputEvent, PointerButton, Surface};
+use mirui::ui::widgets::{Image, ImageSource};
 use mirui::ui::{Parent, WidgetRoot};
 
 /// Default hardware display brightness (`0..=255`).
@@ -35,6 +44,140 @@ pub const MIN_BRIGHTNESS: u8 = 12;
 pub const DEFAULT_VOLUME: u8 = 80;
 /// Maximum single haptic pulse duration in milliseconds.
 pub const MAX_HAPTIC_MS: u16 = 500;
+/// Resource token used for zero-copy Tier 3 camera texture frames (`Image (src: dev.slots().camera_token())`).
+pub const CAMERA_TEXTURE_TOKEN: &str = "mosaico.camera";
+
+/// Dead-band threshold for IMU orientation updates (`0.5°`, prevents idle redraws).
+pub const IMU_ANGLE_DEADBAND: Fixed = Fixed::from_ratio(1, 2);
+/// Dead-band threshold for IMU linear acceleration (`25 mg`).
+pub const IMU_ACCEL_DEADBAND_MG: i16 = 25;
+/// Dead-band threshold for IMU angular rate (`2 deg/s`).
+pub const IMU_GYRO_DEADBAND_DPS: i16 = 2;
+/// Dead-band threshold for compass heading (`1.0°`).
+pub const COMPASS_HEADING_DEADBAND: Fixed = Fixed::ONE;
+/// Dead-band threshold for magnetometer field magnitude (`15 uT`).
+pub const COMPASS_FIELD_DEADBAND_UT: i32 = 15;
+/// Dead-band threshold for magnetic slot analog joystick (`15 / 1000`).
+pub const SLOT_JOY_DEADBAND: i16 = 15;
+/// Low-battery alert threshold percentage when discharging.
+pub const LOW_BATTERY_PERCENT: u8 = 15;
+
+/// Left or right 2x10P magnetic expansion slot side.
+#[mirui::native(namespace = "mosaico")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SlotSide {
+    #[default]
+    Left = 0,
+    Right = 1,
+}
+
+/// Identified hardware module class read from the magnetic slot's AT24C02 EEPROM.
+#[mirui::native(namespace = "mosaico")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SlotModuleKind {
+    #[default]
+    Empty = 0,
+    Unknown = 1,
+    Joystick = 2,
+    Rotary = 3,
+    Interaction = 4,
+    Environment = 5,
+    LedMatrix = 6,
+    Camera = 7,
+}
+
+/// Outbound microphone control state synced from `MosaicoMic` to firmware audio/I2S RX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MicControl {
+    pub listening: bool,
+    pub recording: bool,
+    pub clear_seq: u32,
+    pub play_seq: u32,
+    pub play_rate: Fixed,
+}
+
+/// Outbound expansion-slot actuator state synced from `MosaicoSlots` to firmware subboard drivers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotControl {
+    pub led_r: u8,
+    pub led_g: u8,
+    pub led_b: u8,
+    pub led_brightness: u8,
+    pub camera_active: bool,
+}
+
+/// Snapshot of board sensor, fuel-gauge, magnetometer, mic, and magnetic-slot readings
+/// passed into [`MosaicoPlugin::ingest_telemetry`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MosaicoTelemetry {
+    pub battery_valid: bool,
+    pub battery_percent: u8,
+    pub battery_voltage_mv: u16,
+    pub battery_current_ma: i16,
+    pub battery_charging: bool,
+    pub battery_temp_c10: i16,
+
+    pub imu_ready: bool,
+    pub roll_deg: Fixed,
+    pub pitch_deg: Fixed,
+    pub accel_x_mg: i16,
+    pub accel_y_mg: i16,
+    pub accel_z_mg: i16,
+    pub gyro_x_dps: i16,
+    pub gyro_y_dps: i16,
+    pub gyro_z_dps: i16,
+
+    pub compass_ready: bool,
+    pub heading_deg: Fixed,
+    pub left_field_ut: i32,
+    pub right_field_ut: i32,
+    pub left_magnet: bool,
+    pub right_magnet: bool,
+
+    pub mic_level: u8,
+    pub mic_spectrum_packed: u64,
+    pub mic_recorded_ms: u32,
+
+    pub left_slot_kind: SlotModuleKind,
+    pub left_slot_id: u16,
+    pub right_slot_kind: SlotModuleKind,
+    pub right_slot_id: u16,
+    pub joy_x: i16,
+    pub joy_y: i16,
+    pub joy_pressed: bool,
+    pub env_temp_c10: i16,
+    pub env_humidity_p10: u16,
+}
+
+/// Standard `mirui` input or zero-copy camera frame produced by a Tier 3 magnetic slot.
+#[derive(Clone)]
+pub enum MosaicoSlotInput {
+    /// Magnetic rotary knob detent delta -> standard `InputEvent::Rotary`.
+    Rotary { id: u8, delta: i16 },
+    /// Magnetic D-pad / button press or release -> standard `InputEvent::Key`.
+    Key { key: PhysicalKey, pressed: bool },
+    /// Zero-copy camera frame handle -> bound directly to `ImageSource::Handle` & [`MosaicoCameraFeed`].
+    CameraFrame(Handle<Texture<'static>>),
+}
+
+/// ECS resource retaining the latest zero-copy camera `Handle<Texture<'static>>`
+/// (zero pixel copies through VM or resource cache).
+pub struct MosaicoCameraFeed {
+    latest: Option<Handle<Texture<'static>>>,
+}
+
+impl MosaicoCameraFeed {
+    fn new() -> Self {
+        Self { latest: None }
+    }
+
+    /// Borrow the latest zero-copy camera frame handle if active.
+    pub fn latest(&self) -> Option<&Handle<Texture<'static>>> {
+        self.latest.as_ref()
+    }
+}
 
 /// Hardware abstraction injected into [`MosaicoPlugin`] by board firmware or host mocks.
 pub trait MosaicoBackend: 'static {
@@ -52,6 +195,18 @@ pub trait MosaicoBackend: 'static {
 
     /// Trigger a non-blocking haptic motor pulse for `duration_ms` milliseconds.
     fn haptic_pulse(&mut self, duration_ms: u16);
+
+    /// Control onboard status LED (`GPIO3` active-low on v1.0; no-op on v1.2).
+    fn set_led(&mut self, _on: bool) {}
+
+    /// Request board power-off (SAM8108 `GPIO57` open-drain low) when `DeepSleep` is committed.
+    fn request_power_off(&mut self) {}
+
+    /// Apply on-demand microphone listening/recording/playback controls to ES8311 I2S RX.
+    fn sync_mic(&mut self, _control: MicControl) {}
+
+    /// Apply magnetic expansion-slot RGB LED & camera stream state to subboard hardware.
+    fn sync_slots(&mut self, _control: SlotControl) {}
 }
 
 /// Zero-cost no-op [`MosaicoBackend`] for headless previews and host tests.
@@ -105,6 +260,80 @@ pub struct SideButton {
 }
 
 impl Event for SideButton {
+    type Route = EntityNotification;
+    type Source = EntitySource;
+    type Options = ();
+}
+
+/// Notification delivered when the BMI270 IMU detects a device shake gesture.
+#[mirui::native(event(no_emit), namespace = "mosaico")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shake {
+    /// Peak shake acceleration magnitude in milli-g.
+    pub intensity: u16,
+}
+
+impl Event for Shake {
+    type Route = EntityNotification;
+    type Source = EntitySource;
+    type Options = ();
+}
+
+/// Notification delivered when the BMI270 IMU detects a sharp knock / tap impulse.
+#[mirui::native(event(no_emit), namespace = "mosaico")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Knock {
+    /// Dominant axis (`0 = X`, `1 = Y`, `2 = Z`).
+    pub axis: u8,
+    /// Peak impulse magnitude in milli-g.
+    pub intensity: u16,
+}
+
+impl Event for Knock {
+    type Route = EntityNotification;
+    type Source = EntitySource;
+    type Options = ();
+}
+
+/// Notification delivered when a dual-BMM150 magnetometer detects magnetic attachment/detachment.
+#[mirui::native(event(no_emit), namespace = "mosaico")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MagnetChanged {
+    pub side: SlotSide,
+    pub present: bool,
+    pub field_ut: i32,
+}
+
+impl Event for MagnetChanged {
+    type Route = EntityNotification;
+    type Source = EntitySource;
+    type Options = ();
+}
+
+/// Notification delivered when a Tier 3 2x10P magnetic expansion module is attached or detached.
+#[mirui::native(event(no_emit), namespace = "mosaico")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotChanged {
+    pub side: SlotSide,
+    pub kind: SlotModuleKind,
+    pub module_id: u16,
+}
+
+impl Event for SlotChanged {
+    type Route = EntityNotification;
+    type Source = EntitySource;
+    type Options = ();
+}
+
+/// Notification delivered on low-battery or charger plug/unplug state transitions.
+#[mirui::native(event(no_emit), namespace = "mosaico")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PowerAlert {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+impl Event for PowerAlert {
     type Route = EntityNotification;
     type Source = EntitySource;
     type Options = ();
@@ -235,7 +464,7 @@ impl MosaicoHaptic {
     }
 }
 
-/// Static board identity and side-button telemetry bound under `Mosaico::board()`.
+/// Static board identity, status LED, and side-button telemetry bound under `Mosaico::board()`.
 #[model(export, namespace = "mosaico")]
 pub struct MosaicoBoard {
     /// Hardware board revision label (e.g. `"v1.0"`, `"v1.2"`, or `"sim"`).
@@ -244,16 +473,458 @@ pub struct MosaicoBoard {
     /// Cumulative count of side-button short clicks since boot.
     #[observe]
     pub side_clicks: u32,
+    /// Onboard status LED (`GPIO3` active-low on v1.0; no-op on v1.2).
+    #[observe]
+    pub led: bool,
 }
 
 #[model]
 impl MosaicoBoard {
+    /// Set onboard status LED state.
+    pub fn set_led(&mut self, on: bool) {
+        self.led = on;
+    }
+
+    /// Toggle onboard status LED state.
+    pub fn toggle_led(&mut self) {
+        self.led = !self.led;
+    }
+
     fn record_side_click(&mut self) {
         self.side_clicks = self.side_clicks.wrapping_add(1);
     }
 }
 
-/// Root host-singleton model for ESP-Mosaico hardware controls.
+/// BQ27220 battery fuel gauge telemetry and shutdown request bound under `Mosaico::power()`.
+#[model(export, namespace = "mosaico")]
+pub struct MosaicoPower {
+    /// State of charge (`0..=100%`).
+    #[observe]
+    pub percent: u8,
+    /// Battery terminal voltage in millivolts.
+    #[observe]
+    pub voltage_mv: u16,
+    /// Signed battery current in milliamps (`> 0` charging, `< 0` discharging).
+    #[observe]
+    pub current_ma: i16,
+    /// `true` while charging / external USB power is supplying current.
+    #[observe]
+    pub charging: bool,
+    /// Battery / IC temperature in tenths of °C (e.g. `254` = `25.4 °C`).
+    #[observe]
+    pub temperature_c10: i16,
+    /// `true` when discharging at or below [`LOW_BATTERY_PERCENT`].
+    #[observe]
+    pub low_battery: bool,
+    /// `true` when a real BQ27220 fuel gauge responded on `I2C0`.
+    #[observe]
+    pub ready: bool,
+    /// Monotonic counter bumped by [`Self::power_off`] to trigger `PowerLevel::DeepSleep`.
+    #[observe]
+    pub shutdown_seq: u32,
+}
+
+#[model]
+impl MosaicoPower {
+    /// Request deep sleep / power-off through `App`'s single [`PowerLevel`] state machine.
+    pub fn power_off(&mut self) {
+        self.shutdown_seq = self.shutdown_seq.wrapping_add(1);
+    }
+
+    fn sync_from_sample(
+        &mut self,
+        percent: u8,
+        voltage_mv: u16,
+        current_ma: i16,
+        charging: bool,
+        temp_c10: i16,
+    ) {
+        let clamped_pct = percent.min(100);
+        let low = clamped_pct <= LOW_BATTERY_PERCENT && !charging;
+
+        if !self.ready {
+            self.ready = true;
+        }
+        if self.percent != clamped_pct {
+            self.percent = clamped_pct;
+        }
+        if self.voltage_mv.abs_diff(voltage_mv) >= 15 || self.voltage_mv == 0 {
+            self.voltage_mv = voltage_mv;
+        }
+        if self.current_ma.abs_diff(current_ma) >= 10 || self.current_ma == 0 {
+            self.current_ma = current_ma;
+        }
+        if self.charging != charging {
+            self.charging = charging;
+        }
+        if self.temperature_c10.abs_diff(temp_c10) >= 3 || self.temperature_c10 == 0 {
+            self.temperature_c10 = temp_c10;
+        }
+        if self.low_battery != low {
+            self.low_battery = low;
+        }
+    }
+}
+
+/// BMI270 6-axis IMU orientation & motion telemetry bound under `Mosaico::imu()`.
+#[model(export, namespace = "mosaico")]
+pub struct MosaicoImu {
+    /// Complementary-filtered roll angle in degrees.
+    #[observe]
+    pub roll_deg: Fixed,
+    /// Complementary-filtered pitch angle in degrees.
+    #[observe]
+    pub pitch_deg: Fixed,
+    /// Linear acceleration along X in milli-g.
+    #[observe]
+    pub accel_x_mg: i16,
+    /// Linear acceleration along Y in milli-g.
+    #[observe]
+    pub accel_y_mg: i16,
+    /// Linear acceleration along Z in milli-g.
+    #[observe]
+    pub accel_z_mg: i16,
+    /// Angular rate around X in deg/s.
+    #[observe]
+    pub gyro_x_dps: i16,
+    /// Angular rate around Y in deg/s.
+    #[observe]
+    pub gyro_y_dps: i16,
+    /// Angular rate around Z in deg/s.
+    #[observe]
+    pub gyro_z_dps: i16,
+    /// `true` when BMI270 responded on `I2C0 (0x69)`.
+    #[observe]
+    pub ready: bool,
+}
+
+#[model]
+impl MosaicoImu {
+    #[allow(clippy::too_many_arguments)]
+    fn sync_from_sample(
+        &mut self,
+        ready: bool,
+        roll: Fixed,
+        pitch: Fixed,
+        ax: i16,
+        ay: i16,
+        az: i16,
+        gx: i16,
+        gy: i16,
+        gz: i16,
+    ) {
+        if self.ready != ready {
+            self.ready = ready;
+        }
+        if !ready {
+            return;
+        }
+        if (self.roll_deg - roll).abs() >= IMU_ANGLE_DEADBAND {
+            self.roll_deg = roll;
+        }
+        if (self.pitch_deg - pitch).abs() >= IMU_ANGLE_DEADBAND {
+            self.pitch_deg = pitch;
+        }
+        if self.accel_x_mg.abs_diff(ax) >= IMU_ACCEL_DEADBAND_MG as u16 {
+            self.accel_x_mg = ax;
+        }
+        if self.accel_y_mg.abs_diff(ay) >= IMU_ACCEL_DEADBAND_MG as u16 {
+            self.accel_y_mg = ay;
+        }
+        if self.accel_z_mg.abs_diff(az) >= IMU_ACCEL_DEADBAND_MG as u16 {
+            self.accel_z_mg = az;
+        }
+        if self.gyro_x_dps.abs_diff(gx) >= IMU_GYRO_DEADBAND_DPS as u16 {
+            self.gyro_x_dps = gx;
+        }
+        if self.gyro_y_dps.abs_diff(gy) >= IMU_GYRO_DEADBAND_DPS as u16 {
+            self.gyro_y_dps = gy;
+        }
+        if self.gyro_z_dps.abs_diff(gz) >= IMU_GYRO_DEADBAND_DPS as u16 {
+            self.gyro_z_dps = gz;
+        }
+    }
+}
+
+/// Dual-BMM150 magnetometer heading and left/right near-field detection bound under `Mosaico::compass()`.
+#[model(export, namespace = "mosaico")]
+pub struct MosaicoCompass {
+    /// Tilt-compensated heading in degrees (`0..360°`).
+    #[observe]
+    pub heading_deg: Fixed,
+    /// Left magnetometer (`0x11`) total field magnitude in microtesla.
+    #[observe]
+    pub left_field_ut: i32,
+    /// Right magnetometer (`0x12`) total field magnitude in microtesla.
+    #[observe]
+    pub right_field_ut: i32,
+    /// `true` when a strong magnetic field (magnetic accessory) is near the left side.
+    #[observe]
+    pub left_magnet: bool,
+    /// `true` when a strong magnetic field (magnetic accessory) is near the right side.
+    #[observe]
+    pub right_magnet: bool,
+    /// `true` when at least one BMM150 responded on `I2C0`.
+    #[observe]
+    pub ready: bool,
+}
+
+#[model]
+impl MosaicoCompass {
+    fn sync_from_sample(
+        &mut self,
+        ready: bool,
+        heading: Fixed,
+        left_ut: i32,
+        right_ut: i32,
+        left_mag: bool,
+        right_mag: bool,
+    ) {
+        if self.ready != ready {
+            self.ready = ready;
+        }
+        if !ready {
+            return;
+        }
+        if (self.heading_deg - heading).abs() >= COMPASS_HEADING_DEADBAND {
+            self.heading_deg = heading;
+        }
+        if self.left_field_ut.abs_diff(left_ut) >= COMPASS_FIELD_DEADBAND_UT as u32 {
+            self.left_field_ut = left_ut;
+        }
+        if self.right_field_ut.abs_diff(right_ut) >= COMPASS_FIELD_DEADBAND_UT as u32 {
+            self.right_field_ut = right_ut;
+        }
+        if self.left_magnet != left_mag {
+            self.left_magnet = left_mag;
+        }
+        if self.right_magnet != right_mag {
+            self.right_magnet = right_mag;
+        }
+    }
+}
+
+/// On-demand ES8311 microphone spectrum, PSRAM recording, and pitch-shifted playback
+/// controls bound under `Mosaico::mic()`.
+#[model(export, namespace = "mosaico")]
+pub struct MosaicoMic {
+    /// Enable live microphone monitoring (I2S RX DMA only runs while `listening || recording`).
+    #[observe]
+    pub listening: bool,
+    /// Capture microphone PCM into the bounded PSRAM circular recording buffer.
+    #[observe]
+    pub recording: bool,
+    /// Duration of captured audio currently stored in the PSRAM recording buffer (ms).
+    #[observe]
+    pub recorded_ms: u32,
+    /// Live envelope amplitude (`0..=255`).
+    #[observe]
+    pub level: u8,
+    /// Low 4 frequency bands (`0..=3`, 1 byte per band).
+    #[observe]
+    pub spectrum_lo: u32,
+    /// High 4 frequency bands (`4..=7`, 1 byte per band).
+    #[observe]
+    pub spectrum_hi: u32,
+    /// Monotonic counter incremented by [`Self::clear_recording`].
+    #[observe]
+    pub clear_seq: u32,
+    /// Monotonic counter incremented by [`Self::play_recording`].
+    #[observe]
+    pub play_seq: u32,
+    /// Playback speed / pitch multiplier requested by [`Self::play_recording`].
+    #[observe]
+    pub play_rate: Fixed,
+}
+
+#[model]
+impl MosaicoMic {
+    /// Enable or disable live microphone listening.
+    pub fn set_listening(&mut self, listening: bool) {
+        self.listening = listening;
+    }
+
+    /// Start recording microphone audio into PSRAM (also enables RX capture).
+    pub fn start_recording(&mut self) {
+        self.listening = true;
+        self.recording = true;
+    }
+
+    /// Stop recording while preserving the captured audio buffer in PSRAM.
+    pub fn stop_recording(&mut self) {
+        self.recording = false;
+    }
+
+    /// Clear the PSRAM recording buffer.
+    pub fn clear_recording(&mut self) {
+        self.recording = false;
+        self.recorded_ms = 0;
+        self.clear_seq = self.clear_seq.wrapping_add(1);
+    }
+
+    /// Play the captured PSRAM recording through `AudioMixer` at speed/pitch `rate`
+    /// (for example `Fixed::from_ratio(3, 2)` for 1.5x chipmunk pitch shift).
+    pub fn play_recording(&mut self, rate: Fixed) {
+        self.play_rate = rate.clamp(Fixed::from_ratio(1, 4), Fixed::from_int(4));
+        self.play_seq = self.play_seq.wrapping_add(1);
+    }
+
+    /// Read one of the 8 microphone spectrum bands (`0..=7`, clamped to `0..=255`).
+    pub fn band(&self, index: u8) -> u8 {
+        if index < 4 {
+            ((self.spectrum_lo >> (u32::from(index) * 8)) & 0xFF) as u8
+        } else if index < 8 {
+            ((self.spectrum_hi >> (u32::from(index - 4) * 8)) & 0xFF) as u8
+        } else {
+            0
+        }
+    }
+
+    fn sync_from_sample(&mut self, level: u8, spectrum_packed: u64, recorded_ms: u32) {
+        if self.level.abs_diff(level) >= 3 || (level == 0 && self.level != 0) {
+            self.level = level;
+        }
+        let lo = (spectrum_packed & 0xFFFF_FFFF) as u32;
+        let hi = (spectrum_packed >> 32) as u32;
+        if self.spectrum_lo != lo {
+            self.spectrum_lo = lo;
+        }
+        if self.spectrum_hi != hi {
+            self.spectrum_hi = hi;
+        }
+        if self.recorded_ms != recorded_ms {
+            self.recorded_ms = recorded_ms;
+        }
+    }
+}
+
+/// Tier 3 left/right 2x10P magnetic expansion slots (I2C EEPROM auto-detection, analog joystick,
+/// environment telemetry, RGB LED control, and zero-copy camera texture seam) bound under `Mosaico::slots()`.
+#[model(export, namespace = "mosaico")]
+pub struct MosaicoSlots {
+    /// Detected module type on the left 2x10P magnetic slot (`0x50`).
+    #[observe]
+    pub left_kind: SlotModuleKind,
+    /// Raw EEPROM module ID on the left magnetic slot (`0` when empty).
+    #[observe]
+    pub left_id: u16,
+    /// Detected module type on the right 2x10P magnetic slot (`0x51`).
+    #[observe]
+    pub right_kind: SlotModuleKind,
+    /// Raw EEPROM module ID on the right magnetic slot (`0` when empty).
+    #[observe]
+    pub right_id: u16,
+    /// Analog joystick X axis (`-1000..=1000`, dead-band filtered).
+    #[observe]
+    pub joy_x: i16,
+    /// Analog joystick Y axis (`-1000..=1000`, dead-band filtered).
+    #[observe]
+    pub joy_y: i16,
+    /// Analog joystick center button state.
+    #[observe]
+    pub joy_pressed: bool,
+    /// Expansion environment sensor temperature in tenths of °C.
+    #[observe]
+    pub env_temp_c10: i16,
+    /// Expansion environment sensor relative humidity in tenths of `%RH`.
+    #[observe]
+    pub env_humidity_p10: u16,
+    /// Expansion RGB LED red channel (`0..=255`).
+    #[observe]
+    pub led_r: u8,
+    /// Expansion RGB LED green channel (`0..=255`).
+    #[observe]
+    pub led_g: u8,
+    /// Expansion RGB LED blue channel (`0..=255`).
+    #[observe]
+    pub led_b: u8,
+    /// Expansion RGB LED brightness (`0..=255`).
+    #[observe]
+    pub led_brightness: u8,
+    /// Enable zero-copy camera frame capture when a camera module is mounted on the left slot.
+    #[observe]
+    pub camera_active: bool,
+    /// Monotonic counter incremented whenever a new zero-copy camera frame is published.
+    #[observe]
+    pub camera_frame_seq: u32,
+    /// Texture resource token (`"mosaico.camera"`) for binding zero-copy camera frames to `Image`.
+    #[observe]
+    pub camera_token: String,
+}
+
+#[model]
+impl MosaicoSlots {
+    /// Set RGB color on an attached LED / Interaction magnetic module.
+    pub fn set_led_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.led_r = r;
+        self.led_g = g;
+        self.led_b = b;
+    }
+
+    /// Set overall LED brightness (`0..=255`) on an attached LED / Interaction magnetic module.
+    pub fn set_led_brightness(&mut self, brightness: u8) {
+        self.led_brightness = brightness;
+    }
+
+    /// Enable or disable zero-copy camera capture on the left magnetic slot.
+    pub fn set_camera_active(&mut self, active: bool) {
+        self.camera_active = active;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_from_sample(
+        &mut self,
+        left_kind: SlotModuleKind,
+        left_id: u16,
+        right_kind: SlotModuleKind,
+        right_id: u16,
+        joy_x: i16,
+        joy_y: i16,
+        joy_pressed: bool,
+        env_temp_c10: i16,
+        env_humidity_p10: u16,
+    ) {
+        if self.left_kind != left_kind {
+            self.left_kind = left_kind;
+        }
+        if self.left_id != left_id {
+            self.left_id = left_id;
+        }
+        if self.right_kind != right_kind {
+            self.right_kind = right_kind;
+        }
+        if self.right_id != right_id {
+            self.right_id = right_id;
+        }
+        let jx = joy_x.clamp(-1000, 1000);
+        let jy = joy_y.clamp(-1000, 1000);
+        if self.joy_x.abs_diff(jx) >= SLOT_JOY_DEADBAND as u16 || (jx == 0 && self.joy_x != 0) {
+            self.joy_x = jx;
+        }
+        if self.joy_y.abs_diff(jy) >= SLOT_JOY_DEADBAND as u16 || (jy == 0 && self.joy_y != 0) {
+            self.joy_y = jy;
+        }
+        if self.joy_pressed != joy_pressed {
+            self.joy_pressed = joy_pressed;
+        }
+        if self.env_temp_c10.abs_diff(env_temp_c10) >= 2
+            || (env_temp_c10 != 0 && self.env_temp_c10 == 0)
+        {
+            self.env_temp_c10 = env_temp_c10;
+        }
+        if self.env_humidity_p10.abs_diff(env_humidity_p10) >= 5
+            || (env_humidity_p10 != 0 && self.env_humidity_p10 == 0)
+        {
+            self.env_humidity_p10 = env_humidity_p10;
+        }
+    }
+
+    fn bump_camera_frame(&mut self) {
+        self.camera_frame_seq = self.camera_frame_seq.wrapping_add(1);
+    }
+}
+
+/// Root host-singleton model for ESP-Mosaico hardware controls and sensors.
 ///
 /// Scripts bind it declaratively via `model!(Mosaico)` in `#[compose]`, `#[preview]`,
 /// `#[event]`, `#[system]`, or `#[timer]`.
@@ -263,6 +934,11 @@ pub struct Mosaico {
     pub audio: model!(owned MosaicoAudio),
     pub haptic: model!(owned MosaicoHaptic),
     pub board: model!(owned MosaicoBoard),
+    pub power: model!(owned MosaicoPower),
+    pub imu: model!(owned MosaicoImu),
+    pub compass: model!(owned MosaicoCompass),
+    pub mic: model!(owned MosaicoMic),
+    pub slots: model!(owned MosaicoSlots),
 }
 
 #[model]
@@ -291,26 +967,98 @@ impl Mosaico {
             board: MosaicoBoard {
                 revision: String::from(revision),
                 side_clicks: 0,
+                led: false,
+            }
+            .into(),
+            power: MosaicoPower {
+                percent: 100,
+                voltage_mv: 0,
+                current_ma: 0,
+                charging: false,
+                temperature_c10: 0,
+                low_battery: false,
+                ready: false,
+                shutdown_seq: 0,
+            }
+            .into(),
+            imu: MosaicoImu {
+                roll_deg: Fixed::ZERO,
+                pitch_deg: Fixed::ZERO,
+                accel_x_mg: 0,
+                accel_y_mg: 0,
+                accel_z_mg: 0,
+                gyro_x_dps: 0,
+                gyro_y_dps: 0,
+                gyro_z_dps: 0,
+                ready: false,
+            }
+            .into(),
+            compass: MosaicoCompass {
+                heading_deg: Fixed::ZERO,
+                left_field_ut: 0,
+                right_field_ut: 0,
+                left_magnet: false,
+                right_magnet: false,
+                ready: false,
+            }
+            .into(),
+            mic: MosaicoMic {
+                listening: false,
+                recording: false,
+                recorded_ms: 0,
+                level: 0,
+                spectrum_lo: 0,
+                spectrum_hi: 0,
+                clear_seq: 0,
+                play_seq: 0,
+                play_rate: Fixed::ONE,
+            }
+            .into(),
+            slots: MosaicoSlots {
+                left_kind: SlotModuleKind::Empty,
+                left_id: 0,
+                right_kind: SlotModuleKind::Empty,
+                right_id: 0,
+                joy_x: 0,
+                joy_y: 0,
+                joy_pressed: false,
+                env_temp_c10: 0,
+                env_humidity_p10: 0,
+                led_r: 0,
+                led_g: 0,
+                led_b: 0,
+                led_brightness: 128,
+                camera_active: false,
+                camera_frame_seq: 0,
+                camera_token: String::from(CAMERA_TEXTURE_TOKEN),
             }
             .into(),
         }
     }
 }
 
-/// Internal state tracking the last display `awake` state synced to `App`'s
+/// Internal state tracking the last display `awake` and `power_off` state synced to `App`'s
 /// [`PowerLevel`] state machine.
 struct MosaicoPowerSync {
     last_awake: bool,
+    last_shutdown_seq: u32,
 }
 
-/// Reconciles `MosaicoDisplay::awake` writes into `App`'s single [`PowerLevel`]
-/// state machine through standard deferred `commands.set_power_level(...)`.
+/// Reconciles `MosaicoDisplay::awake` and `MosaicoPower::power_off()` writes into `App`'s
+/// single [`PowerLevel`] state machine through standard deferred `commands.set_power_level(...)`.
 #[mirui::system(order = PreRender)]
 fn sync_mosaico_power(
     dev: model!(Mosaico),
     sync: res!(mut MosaicoPowerSync),
     commands: commands!(),
 ) {
+    let shutdown_seq = dev.power().shutdown_seq();
+    if shutdown_seq != sync.last_shutdown_seq {
+        sync.last_shutdown_seq = shutdown_seq;
+        sync.last_awake = false;
+        commands.set_power_level(PowerLevel::DeepSleep);
+        return;
+    }
     let awake = dev.display().awake();
     if awake != sync.last_awake {
         sync.last_awake = awake;
@@ -323,11 +1071,12 @@ fn sync_mosaico_power(
 }
 
 /// Plugin installing the [`Mosaico`] host singleton, syncing its reactive controls
-/// to a [`MosaicoBackend`], delegating display sleep/wake to [`PowerLevel`], and
-/// triggering declarative [`HapticFeedback`] pulses on pointer press.
+/// to a [`MosaicoBackend`], delegating display sleep/wake and power-off to [`PowerLevel`],
+/// triggering declarative [`HapticFeedback`] pulses on pointer press, and providing
+/// zero-copy camera frame binding for Tier 3 expansion slots.
 ///
 /// **Inserts**
-/// - resource: `HostSingletonModel<Mosaico>`, `MosaicoPowerSync`
+/// - resource: `HostSingletonModel<Mosaico>`, `MosaicoPowerSync`, `MosaicoCameraFeed`
 /// - system:   `sync_mosaico_power` (`PreRender`)
 /// - hooks:    `build`, `on_tick`, `on_event`, `on_power_level`
 pub struct MosaicoPlugin<B: MosaicoBackend> {
@@ -337,6 +1086,9 @@ pub struct MosaicoPlugin<B: MosaicoBackend> {
     last_volume: u8,
     last_muted: bool,
     last_pulse_seq: u32,
+    last_led: bool,
+    last_mic: MicControl,
+    last_slots: SlotControl,
 }
 
 impl<B: MosaicoBackend> MosaicoPlugin<B> {
@@ -349,6 +1101,15 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
             last_volume: DEFAULT_VOLUME,
             last_muted: false,
             last_pulse_seq: 0,
+            last_led: false,
+            last_mic: MicControl {
+                play_rate: Fixed::ONE,
+                ..MicControl::default()
+            },
+            last_slots: SlotControl {
+                led_brightness: 128,
+                ..SlotControl::default()
+            },
         }
     }
 
@@ -368,6 +1129,222 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
             })
             .unwrap_or(1);
         app.broadcast_entity_event(SideButton { clicks })
+    }
+
+    /// Broadcast a [`Shake`] event to visible UI listeners.
+    pub fn emit_shake<S, F>(app: &mut App<S, F>, intensity: u16) -> usize
+    where
+        S: Surface,
+        F: RendererFactory<S>,
+    {
+        app.broadcast_entity_event(Shake { intensity })
+    }
+
+    /// Broadcast a [`Knock`] event to visible UI listeners.
+    pub fn emit_knock<S, F>(app: &mut App<S, F>, axis: u8, intensity: u16) -> usize
+    where
+        S: Surface,
+        F: RendererFactory<S>,
+    {
+        app.broadcast_entity_event(Knock { axis, intensity })
+    }
+
+    /// Apply a hardware telemetry snapshot into [`Mosaico`] with strict dead-band filtering
+    /// (zero dirty frames during idle jitter) and broadcast transition events
+    /// ([`PowerAlert`], [`MagnetChanged`], [`SlotChanged`]).
+    pub fn ingest_telemetry<S, F>(app: &mut App<S, F>, sample: &MosaicoTelemetry)
+    where
+        S: Surface,
+        F: RendererFactory<S>,
+    {
+        let Some(dev) = app.singleton_model::<Mosaico>() else {
+            return;
+        };
+
+        let power_alert = if sample.battery_valid {
+            let pwr = dev.power();
+            let was_ready = pwr.ready();
+            let prev_low = pwr.low_battery();
+            let prev_charging = pwr.charging();
+            pwr.sync_from_sample(
+                sample.battery_percent,
+                sample.battery_voltage_mv,
+                sample.battery_current_ma,
+                sample.battery_charging,
+                sample.battery_temp_c10,
+            );
+            let now_low = pwr.low_battery();
+            let now_charging = pwr.charging();
+            was_ready && ((now_low && !prev_low) || (now_charging != prev_charging))
+        } else {
+            false
+        };
+
+        dev.imu().sync_from_sample(
+            sample.imu_ready,
+            sample.roll_deg,
+            sample.pitch_deg,
+            sample.accel_x_mg,
+            sample.accel_y_mg,
+            sample.accel_z_mg,
+            sample.gyro_x_dps,
+            sample.gyro_y_dps,
+            sample.gyro_z_dps,
+        );
+
+        let (left_mag_changed, right_mag_changed) = {
+            let compass = dev.compass();
+            let was_ready = compass.ready();
+            let prev_l = compass.left_magnet();
+            let prev_r = compass.right_magnet();
+            compass.sync_from_sample(
+                sample.compass_ready,
+                sample.heading_deg,
+                sample.left_field_ut,
+                sample.right_field_ut,
+                sample.left_magnet,
+                sample.right_magnet,
+            );
+            (
+                was_ready && sample.compass_ready && prev_l != sample.left_magnet,
+                was_ready && sample.compass_ready && prev_r != sample.right_magnet,
+            )
+        };
+
+        dev.mic().sync_from_sample(
+            sample.mic_level,
+            sample.mic_spectrum_packed,
+            sample.mic_recorded_ms,
+        );
+
+        let (left_slot_changed, right_slot_changed) = {
+            let slots = dev.slots();
+            let prev_lk = slots.left_kind();
+            let prev_li = slots.left_id();
+            let prev_rk = slots.right_kind();
+            let prev_ri = slots.right_id();
+            slots.sync_from_sample(
+                sample.left_slot_kind,
+                sample.left_slot_id,
+                sample.right_slot_kind,
+                sample.right_slot_id,
+                sample.joy_x,
+                sample.joy_y,
+                sample.joy_pressed,
+                sample.env_temp_c10,
+                sample.env_humidity_p10,
+            );
+            (
+                prev_lk != sample.left_slot_kind || prev_li != sample.left_slot_id,
+                prev_rk != sample.right_slot_kind || prev_ri != sample.right_slot_id,
+            )
+        };
+
+        if power_alert {
+            app.broadcast_entity_event(PowerAlert {
+                percent: sample.battery_percent.min(100),
+                charging: sample.battery_charging,
+            });
+        }
+        if left_mag_changed {
+            app.broadcast_entity_event(MagnetChanged {
+                side: SlotSide::Left,
+                present: sample.left_magnet,
+                field_ut: sample.left_field_ut,
+            });
+        }
+        if right_mag_changed {
+            app.broadcast_entity_event(MagnetChanged {
+                side: SlotSide::Right,
+                present: sample.right_magnet,
+                field_ut: sample.right_field_ut,
+            });
+        }
+        if left_slot_changed {
+            app.broadcast_entity_event(SlotChanged {
+                side: SlotSide::Left,
+                kind: sample.left_slot_kind,
+                module_id: sample.left_slot_id,
+            });
+        }
+        if right_slot_changed {
+            app.broadcast_entity_event(SlotChanged {
+                side: SlotSide::Right,
+                kind: sample.right_slot_kind,
+                module_id: sample.right_slot_id,
+            });
+        }
+    }
+
+    /// Dispatch a Tier 3 magnetic expansion-slot input directly into standard `mirui`
+    /// `InputEvent::Rotary` / `InputEvent::Key` events, or publish a zero-copy camera
+    /// `Handle<Texture<'static>>` frame into [`MosaicoCameraFeed`] and [`CAMERA_TEXTURE_TOKEN`].
+    pub fn dispatch_slot_input<S, F>(app: &mut App<S, F>, input: MosaicoSlotInput)
+    where
+        S: Surface,
+        F: RendererFactory<S>,
+    {
+        match input {
+            MosaicoSlotInput::Rotary { id, delta } => {
+                if delta != 0 {
+                    app.send_input(InputEvent::Rotary { id, delta });
+                }
+            }
+            MosaicoSlotInput::Key { key, pressed } => {
+                app.send_input(InputEvent::Key {
+                    code: key as u32,
+                    physical: Some(key),
+                    pressed,
+                    modifiers: None,
+                    repeat: Some(false),
+                });
+            }
+            MosaicoSlotInput::CameraFrame(handle) => {
+                Self::publish_camera_frame(app, handle);
+            }
+        }
+    }
+
+    /// Publish a zero-copy camera frame `Handle<Texture<'static>>` for both native
+    /// `MosaicoCameraFeed` readers and VM `Image (src: dev.slots().camera_token())` widgets.
+    ///
+    /// Binds `ImageSource::Handle(handle.clone())` directly onto matching `Image` widgets
+    /// with zero pixel copies and zero heap allocations per frame.
+    pub fn publish_camera_frame<S, F>(app: &mut App<S, F>, handle: Handle<Texture<'static>>)
+    where
+        S: Surface,
+        F: RendererFactory<S>,
+    {
+        if let Some(dev) = app.singleton_model::<Mosaico>() {
+            dev.slots().bump_camera_frame();
+        }
+        let prev = app
+            .world
+            .resource_mut::<MosaicoCameraFeed>()
+            .and_then(|feed| feed.latest.replace(handle.clone()));
+
+        let mut bound: [Option<Entity>; 16] = [None; 16];
+        let mut count = 0usize;
+        app.world.for_each_stable::<Image>(|world, entity| {
+            if count >= bound.len() {
+                return;
+            }
+            let matches = match world.get::<Image>(entity).map(|img| &img.src) {
+                Some(ImageSource::Texture(token)) => token.as_ref() == CAMERA_TEXTURE_TOKEN,
+                Some(ImageSource::Handle(cur)) => prev.as_ref().is_some_and(|p| p.ptr_eq(cur)),
+                _ => false,
+            };
+            if matches {
+                bound[count] = Some(entity);
+                count += 1;
+            }
+        });
+        for entity in bound[..count].iter().flatten().copied() {
+            if let Some(img) = app.world.get_mut::<Image>(entity) {
+                img.src = ImageSource::Handle(handle.clone());
+            }
+            app.world.mark_subtree_dirty(entity);
+        }
     }
 
     fn sync_backend(&mut self) {
@@ -404,6 +1381,38 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
                 }
             }
         }
+
+        let led = handle.board().led();
+        if led != self.last_led {
+            self.last_led = led;
+            self.backend.set_led(led);
+        }
+
+        let mic = handle.mic();
+        let mic_ctl = MicControl {
+            listening: mic.listening(),
+            recording: mic.recording(),
+            clear_seq: mic.clear_seq(),
+            play_seq: mic.play_seq(),
+            play_rate: mic.play_rate(),
+        };
+        if mic_ctl != self.last_mic {
+            self.last_mic = mic_ctl;
+            self.backend.sync_mic(mic_ctl);
+        }
+
+        let slots = handle.slots();
+        let slot_ctl = SlotControl {
+            led_r: slots.led_r(),
+            led_g: slots.led_g(),
+            led_b: slots.led_b(),
+            led_brightness: slots.led_brightness(),
+            camera_active: slots.camera_active(),
+        };
+        if slot_ctl != self.last_slots {
+            self.last_slots = slot_ctl;
+            self.backend.sync_slots(slot_ctl);
+        }
     }
 
     fn find_haptic_feedback(world: &World, start: Entity) -> Option<HapticFeedback> {
@@ -431,15 +1440,34 @@ impl<B: MosaicoBackend> Plugin for MosaicoPlugin<B> {
         };
         self.last_brightness = handle.display().brightness().max(MIN_BRIGHTNESS);
         let initial_awake = handle.display().awake();
+        let initial_shutdown_seq = handle.power().shutdown_seq();
         self.last_volume = handle.audio().volume().min(100);
         self.last_muted = handle.audio().muted();
         self.last_pulse_seq = handle.haptic().pulse_seq();
+        self.last_led = handle.board().led();
+        self.last_mic = MicControl {
+            listening: handle.mic().listening(),
+            recording: handle.mic().recording(),
+            clear_seq: handle.mic().clear_seq(),
+            play_seq: handle.mic().play_seq(),
+            play_rate: handle.mic().play_rate(),
+        };
+        self.last_slots = SlotControl {
+            led_r: handle.slots().led_r(),
+            led_g: handle.slots().led_g(),
+            led_b: handle.slots().led_b(),
+            led_brightness: handle.slots().led_brightness(),
+            camera_active: handle.slots().camera_active(),
+        };
         self.backend.set_brightness(self.last_brightness);
         self.backend.set_volume(self.last_volume);
         self.backend.set_muted(self.last_muted);
+        self.backend.set_led(self.last_led);
         app.add_resource(MosaicoPowerSync {
             last_awake: initial_awake,
+            last_shutdown_seq: initial_shutdown_seq,
         });
+        app.add_resource(MosaicoCameraFeed::new());
         app.add_system(sync_mosaico_power::system(handle.clone()));
         self.handle = Some(handle);
     }
@@ -455,6 +1483,9 @@ impl<B: MosaicoBackend> Plugin for MosaicoPlugin<B> {
         }
         if let Some(handle) = self.handle.as_ref() {
             handle.display().sync_awake(awake);
+        }
+        if new == PowerLevel::DeepSleep {
+            self.backend.request_power_off();
         }
     }
 
@@ -500,7 +1531,14 @@ mod native_api {
         version = 1;
         types: [
             crate::HapticFeedback,
+            crate::SlotSide,
+            crate::SlotModuleKind,
             crate::SideButton,
+            crate::Shake,
+            crate::Knock,
+            crate::MagnetChanged,
+            crate::SlotChanged,
+            crate::PowerAlert,
         ];
         impls: [
             crate::HapticFeedback,
@@ -510,12 +1548,22 @@ mod native_api {
         ];
         events: [
             crate::SideButton,
+            crate::Shake,
+            crate::Knock,
+            crate::MagnetChanged,
+            crate::SlotChanged,
+            crate::PowerAlert,
         ];
         models: [
             crate::MosaicoDisplay,
             crate::MosaicoAudio,
             crate::MosaicoHaptic,
             crate::MosaicoBoard,
+            crate::MosaicoPower,
+            crate::MosaicoImu,
+            crate::MosaicoCompass,
+            crate::MosaicoMic,
+            crate::MosaicoSlots,
             crate::Mosaico,
         ];
     }
