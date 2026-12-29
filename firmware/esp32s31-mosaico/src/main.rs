@@ -607,32 +607,34 @@ fn main() -> ! {
         core::hint::spin_loop();
     }
 
-    let (i2c, slot_bus, status_led_pin, _codec_pwr) = if variant.is_v1_0() {
+    let (i2c, i2c0_rec, slot_bus, status_led_pin, _codec_pwr) = if variant.is_v1_0() {
         // v1.0 gates ES8311 CODEC_3V3 via GPIO56 (active-high), status LED on GPIO3 (active-low),
         // and shares I2C0 (GPIO0/GPIO1) between onboard sensors and expansion slots.
         let codec_pwr = Output::new(peripherals.GPIO56, Level::High, OutputConfig::default());
         let led = Output::new(peripherals.GPIO3, Level::High, OutputConfig::default());
-        let i2c = Rc::new(RefCell::new(init_i2c0(
+        let (raw_i2c, rec) = init_i2c0(
             peripherals.I2C0,
             peripherals.GPIO0.degrade(),
             peripherals.GPIO1.degrade(),
-        )));
+        );
+        let i2c = Rc::new(RefCell::new(raw_i2c));
         let slot_bus = SlotBus::Shared(Rc::clone(&i2c));
-        (i2c, slot_bus, Some(led), Some(codec_pwr))
+        (i2c, rec, slot_bus, Some(led), Some(codec_pwr))
     } else {
         // v1.2 ties CODEC_3V3 to VCC_3V3, uses GPIO56/GPIO3 for onboard I2C0, and dedicates
         // I2C1 (GPIO0/GPIO1) to the left/right 2x10P magnetic expansion slots.
-        let i2c = Rc::new(RefCell::new(init_i2c0(
+        let (raw_i2c, rec) = init_i2c0(
             peripherals.I2C0,
             peripherals.GPIO56.degrade(),
             peripherals.GPIO3.degrade(),
-        )));
+        );
+        let i2c = Rc::new(RefCell::new(raw_i2c));
         let slot_bus = SlotBus::dedicated_i2c1(
             peripherals.I2C1,
             peripherals.GPIO0.degrade(),
             peripherals.GPIO1.degrade(),
         );
-        (i2c, slot_bus, None, None)
+        (i2c, rec, slot_bus, None, None)
     };
     let status_led = Rc::new(RefCell::new(status_led_pin));
 
@@ -757,8 +759,11 @@ fn main() -> ! {
     let (slot_l, slot_lid, slot_r, slot_rid) = subboards.borrow().summary();
     let mut preview = LivePreview::new(app, build_preview);
     let boot_log = alloc::format!(
-        "{DEVICE_NAME} {} ready (ES8311=0x{:04x}/{}, CST=0x{:04x}/{}, IMU=0x{:02x}/{}, BQ={}, BMM={}/{}, NAND=0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, ppa_rgba={:?}/{:?}, pin={}, free={}K)",
+        "{DEVICE_NAME} {} ready (i2c0={}/{}/{}, ES8311=0x{:04x}/{}, CST=0x{:04x}/{}, IMU=0x{:02x}/{}, BQ={}, BMM={}/{}, NAND=0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, ppa_rgba={:?}/{:?}, pin={}, free={}K)",
         variant.label(),
+        i2c0_rec.0 as u8,
+        i2c0_rec.1 as u8,
+        i2c0_rec.2,
         speaker.codec_id(),
         speaker.is_ready() as u8,
         touch.chip_id(),
@@ -783,6 +788,7 @@ fn main() -> ! {
     live.send_log(0, &boot_log);
     live.send_log(0, &boot_subboard_log);
     let mut prev_usb_online = is_usb_online();
+    let mut host_boot_log_sent = false;
 
     let mut last_perf_log_ms = now_ms();
     let mut last_telemetry_ingest_ms = now_ms();
@@ -801,7 +807,9 @@ fn main() -> ! {
     let idle_delay = Delay::new();
     loop {
         let usb_now = is_usb_online();
-        if usb_now && !prev_usb_online {
+        if !usb_now {
+            host_boot_log_sent = false;
+        } else if !prev_usb_online {
             live.send_log(0, &boot_log);
             live.send_log(0, &boot_subboard_log);
             let live_slots = subboards.borrow_mut().slot_diagnostic();
@@ -898,6 +906,11 @@ fn main() -> ! {
         paced_ns = paced_ns.saturating_add(sim_dt_ns);
 
         let report = preview.tick(&mut live, paced_ns);
+        if !host_boot_log_sent && report.frames_handled > 0 {
+            host_boot_log_sent = true;
+            live.send_log(0, &boot_log);
+            live.send_log(0, &boot_subboard_log);
+        }
         speaker.pump();
         if matches!(report.step, Some(Ok(StepOutcome::Presented))) {
             prev_presented = true;
@@ -946,11 +959,13 @@ fn main() -> ! {
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls}/{blend_calls} aud={aud_tx_r}/{aud_rx_r} sl={sl:?}#0x{slid:02x}/{sr:?}#0x{srid:02x}",
+                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls}/{blend_calls} cst=0x{:04x}/{} aud={aud_tx_r}/{aud_rx_r} sl={sl:?}#0x{slid:02x}/{sr:?}#0x{srid:02x}",
                     us(t.input_ns()),
                     us(t.systems_ns()),
                     us(t.layout_ns()),
                     us(t.render_ns()),
+                    touch.chip_id(),
+                    touch.is_ready() as u8,
                 ),
             );
         }

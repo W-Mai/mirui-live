@@ -78,7 +78,12 @@ enum I2cProbeResult {
 }
 
 impl SlotBus {
-    pub fn dedicated_i2c1(i2c1: I2C1<'static>, sda: AnyPin<'static>, scl: AnyPin<'static>) -> Self {
+    pub fn dedicated_i2c1(
+        i2c1: I2C1<'static>,
+        mut sda: AnyPin<'static>,
+        mut scl: AnyPin<'static>,
+    ) -> Self {
+        let _ = crate::board::recover_i2c_bus(&mut sda, &mut scl);
         // Match official `esp-mosaico-bsp` (`EEPROM_I2C_FREQ_HZ = 100000U`): magnetic pogo pins
         // have higher capacitance and contact resistance than onboard traces, so 100 kHz with
         // a 40 ms transaction timeout is dramatically more reliable than 400 kHz.

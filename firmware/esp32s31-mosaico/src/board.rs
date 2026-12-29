@@ -16,7 +16,10 @@ use esp_hal::{
     delay::Delay,
     dma::DmaTxBuf,
     efuse,
-    gpio::{AnyPin, DriveStrength, Input, InputConfig, Level, Output, OutputConfig, Pull},
+    gpio::{
+        AnyPin, DriveMode, DriveStrength, Flex, Input, InputConfig, Level, Output, OutputConfig,
+        Pull,
+    },
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
     spi::{
         Mode as SpiMode,
@@ -77,10 +80,15 @@ impl BoardVariant {
     }
 }
 
-/// Enable the active-low `VCC_3V3` peripheral rail (`GPIO60`) with a ~24 ms
+/// Enable the active-low `VCC_3V3` peripheral rail (`GPIO60`) with a brief
+/// discharge hold (ensuring clean POR across warm resets) followed by a ~24 ms
 /// software PWM duty sweep so the high-side FET opens smoothly without brownout.
 pub fn enable_vcc_3v3_soft_start(vcc_en: &mut Output<'_>) {
     let delay = Delay::new();
+    // Hold VCC_3V3 OFF for 60 ms first so warm resets cleanly discharge peripherals
+    // (CO5300, ES8311, CST9220, BMI270, BMM150) instead of browning them out.
+    vcc_en.set_high();
+    delay.delay_millis(60);
     // 24 steps x 10 cycles x 100 us = 24 ms soft-start ramp (duty 0% -> 100% ON).
     // Remember VCC_3V3 is active-LOW: LOW = ON, HIGH = OFF.
     for step in 1..=24u32 {
@@ -1245,13 +1253,65 @@ pub fn init_co5300(
     lcd
 }
 
-/// Construct the shared `I2C0` @ 400 kHz bus (used by ES8311 codec init and CST9220 touch).
+/// Standard UM10204 §3.1.16 open-drain I2C bus recovery before attaching the
+/// hardware I2C peripheral: clocks SCL up to 16 times if a slave (such as the
+/// VBAT-powered BQ27220 or a mid-read CST9220/BMI270 interrupted by a warm
+/// reset) is holding SDA low, then emits a clean STOP condition.
+/// Returns `(sda_was_high, sda_now_high, pulses_sent)`.
+pub fn recover_i2c_bus(sda: &mut AnyPin<'static>, scl: &mut AnyPin<'static>) -> (bool, bool, u8) {
+    let delay = Delay::new();
+    let od_cfg = OutputConfig::default()
+        .with_drive_mode(DriveMode::OpenDrain)
+        .with_pull(Pull::Up);
+    let mut sda_pin = Flex::new(sda.reborrow());
+    let mut scl_pin = Flex::new(scl.reborrow());
+    sda_pin.apply_output_config(&od_cfg);
+    scl_pin.apply_output_config(&od_cfg);
+    sda_pin.set_high();
+    scl_pin.set_high();
+    sda_pin.set_output_enable(true);
+    scl_pin.set_output_enable(true);
+    sda_pin.set_input_enable(true);
+    scl_pin.set_input_enable(true);
+    delay.delay_micros(10);
+
+    let sda_before = sda_pin.is_high();
+    let mut pulses = 0u8;
+    if !sda_before {
+        for _ in 0..16 {
+            scl_pin.set_low();
+            delay.delay_micros(6);
+            scl_pin.set_high();
+            delay.delay_micros(6);
+            pulses += 1;
+            if sda_pin.is_high() {
+                break;
+            }
+        }
+    }
+    // Emit a clean STOP condition (SCL low -> SDA low -> SCL high -> SDA high)
+    // without generating a spurious START so any wedged slave returns to idle.
+    scl_pin.set_low();
+    delay.delay_micros(6);
+    sda_pin.set_low();
+    delay.delay_micros(6);
+    scl_pin.set_high();
+    delay.delay_micros(6);
+    sda_pin.set_high();
+    delay.delay_micros(10);
+    let sda_after = sda_pin.is_high();
+    (sda_before, sda_after, pulses)
+}
+
+/// Construct the shared `I2C0` @ 400 kHz bus (used by ES8311 codec init and CST9220 touch),
+/// running open-drain 16-clock bus recovery first to clear slaves wedged across warm resets.
 pub fn init_i2c0(
     i2c0: esp_hal::peripherals::I2C0<'static>,
-    sda: AnyPin<'static>,
-    scl: AnyPin<'static>,
-) -> I2c<'static, esp_hal::Blocking> {
-    I2c::new(
+    mut sda: AnyPin<'static>,
+    mut scl: AnyPin<'static>,
+) -> (I2c<'static, esp_hal::Blocking>, (bool, bool, u8)) {
+    let rec = recover_i2c_bus(&mut sda, &mut scl);
+    let bus = I2c::new(
         i2c0,
         I2cConfig::default()
             .with_frequency(Rate::from_khz(400))
@@ -1259,7 +1319,8 @@ pub fn init_i2c0(
     )
     .expect("I2C0 init")
     .with_sda(sda)
-    .with_scl(scl)
+    .with_scl(scl);
+    (bus, rec)
 }
 
 /// Construct the CST9220 touch driver on an already-initialized shared `I2C0` bus.
