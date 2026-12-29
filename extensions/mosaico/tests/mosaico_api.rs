@@ -763,6 +763,17 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     app.compose(root, sensor_and_slot_screen(dev.clone(), log.clone()));
     app.step();
     app.render().unwrap();
+    let boot_evs = backend.events();
+    assert!(
+        boot_evs.iter().any(|e| e == "mic:l=false,r=false,c=0,p=0"),
+        "MosaicoPlugin::build must reset mic RX state on mount: {boot_evs:?}"
+    );
+    assert!(
+        boot_evs
+            .iter()
+            .any(|e| e == "slots:rgb=0/0/0,br=128,cam=false"),
+        "MosaicoPlugin::build must reset slot control state on mount: {boot_evs:?}"
+    );
     backend.clear();
 
     // 1. Initial telemetry baseline populates power/imu/compass/mic/slots.

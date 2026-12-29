@@ -1499,6 +1499,8 @@ impl<B: MosaicoBackend> Plugin for MosaicoPlugin<B> {
         self.backend.set_volume(self.last_volume);
         self.backend.set_muted(self.last_muted);
         self.backend.set_led(self.last_led);
+        self.backend.sync_mic(self.last_mic);
+        self.backend.sync_slots(self.last_slots);
         app.add_resource(MosaicoPowerSync {
             last_awake: initial_awake,
             last_shutdown_seq: initial_shutdown_seq,

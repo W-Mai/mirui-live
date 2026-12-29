@@ -4,8 +4,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::pure::{
-    MicPlayback, MicSpectrum, atan2_deg, decode_kv_map, encode_kv_map, is_gen_newer_or_eq,
-    isqrt_u32, sht4x_crc8,
+    MicPlayback, MicSpectrum, atan2_deg, crc16_modbus, decode_kv_map, encode_kv_map,
+    is_gen_newer_or_eq, isqrt_u32, parse_aht30_sample, parse_mosaico_eeprom_v1, sht4x_crc8,
 };
 use mirui::prelude::Fixed;
 
@@ -105,4 +105,43 @@ fn sht4x_crc8_isqrt_and_atan2_match_reference_vectors() {
     assert_eq!(atan2_deg(-100, 0).to_int(), -90);
     assert!((atan2_deg(100, 100).to_int() - 45).abs() <= 1);
     assert!((atan2_deg(-100, -100).to_int() + 135).abs() <= 1);
+}
+
+#[test]
+fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
+    // Standard CRC-16/MODBUS check value: "123456789" -> 0x4B37.
+    assert_eq!(crc16_modbus(b"123456789"), 0x4B37);
+
+    // Build an official ESP-Mosaico V1 EEPROM header (e.g. Interaction board 0x16, id=1).
+    let mut img = [0u8; 0x36];
+    img[0..3].copy_from_slice(b"ESP");
+    img[0x03] = 0x16;
+    img[0x04..0x06].copy_from_slice(&1u16.to_le_bytes());
+    let crc = crc16_modbus(&img[0..0x34]);
+    img[0x34..0x36].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(parse_mosaico_eeprom_v1(&img), Some((0x16, 1)));
+
+    // Single-bit corruption must be rejected.
+    let mut bad = img;
+    bad[0x10] ^= 0x01;
+    assert_eq!(parse_mosaico_eeprom_v1(&bad), None);
+
+    // Non-ESP magic must be rejected.
+    let mut bad_magic = img;
+    bad_magic[0] = b'X';
+    assert_eq!(parse_mosaico_eeprom_v1(&bad_magic), None);
+
+    // AHT30 mid-scale sample: RH = 50.0% (0x80000), T = 25.0°C ((75/200)*2^20 = 0x60000).
+    let mut aht = [0x18u8, 0x80, 0x00, 0x06, 0x00, 0x00, 0x00];
+    aht[6] = sht4x_crc8(&aht[0..6]);
+    assert_eq!(parse_aht30_sample(&aht), Some((250, 500)));
+
+    // Busy bit set -> None; bad CRC -> None.
+    let mut busy = aht;
+    busy[0] |= 0x80;
+    busy[6] = sht4x_crc8(&busy[0..6]);
+    assert_eq!(parse_aht30_sample(&busy), None);
+    let mut bad_crc = aht;
+    bad_crc[6] ^= 0xFF;
+    assert_eq!(parse_aht30_sample(&bad_crc), None);
 }

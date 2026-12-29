@@ -622,7 +622,11 @@ fn main() -> ! {
     );
     let mut touch = init_touch_on_i2c(Rc::clone(&i2c), peripherals.GPIO6.degrade());
     let mut sensors = BoardSensors::new(Rc::clone(&i2c));
-    let subboards = Rc::new(RefCell::new(SubboardManager::new(slot_bus)));
+    let subboards = Rc::new(RefCell::new(SubboardManager::new(
+        slot_bus,
+        peripherals.GPIO14.degrade(),
+        peripherals.GPIO39.degrade(),
+    )));
     let nand = Rc::new(RefCell::new(Spi2Nand::new(
         peripherals.SPI2,
         peripherals.GPIO20,

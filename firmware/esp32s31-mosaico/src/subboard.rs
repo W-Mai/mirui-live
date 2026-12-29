@@ -17,13 +17,13 @@
 
 use esp_hal::{
     Blocking,
-    gpio::AnyPin,
+    gpio::{AnyPin, Level, Output, OutputConfig},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
     peripherals::I2C1,
     time::{Duration, Rate},
 };
 use mirui::input::event::input::PhysicalKey;
-use mirui_live_esp32s31_mosaico::pure::sht4x_crc8;
+use mirui_live_esp32s31_mosaico::pure::{parse_aht30_sample, parse_mosaico_eeprom_v1, sht4x_crc8};
 use mirui_mosaico::{MosaicoSlotInput, MosaicoTelemetry, SlotControl, SlotModuleKind};
 
 use crate::audio::SharedI2c;
@@ -32,17 +32,28 @@ use crate::board::now_ms;
 const EEPROM_LEFT_ADDR: u8 = 0x50;
 const EEPROM_RIGHT_ADDR: u8 = 0x51;
 
-// Known ESP-Mosaico subboard EEPROM module type identifiers.
-const MOD_ID_INTERACTION: u16 = 0x0016;
-const MOD_ID_JOYSTICK: u16 = 0x0011;
-const MOD_ID_ROTARY: u16 = 0x0012;
-const MOD_ID_ENVIRONMENT: u16 = 0x0013;
-const MOD_ID_LED_MATRIX: u16 = 0x0014;
-const MOD_ID_CAMERA: u16 = 0x0015;
+// Official `mosaico_board_type_t` identifiers from `esp-mosaico-bsp/mosaico_module_mgr.h`.
+const BOARD_TYPE_HANDLE: u8 = 0x04;
+const BOARD_TYPE_CAMERA: u8 = 0x07;
+const BOARD_TYPE_SENSOR: u8 = 0x08;
+const BOARD_TYPE_MATRIX_LED: u8 = 0x11;
+const BOARD_TYPE_INTERACT: u8 = 0x16;
+const BOARD_TYPE_KEY_ARRAY: u8 = 0x20;
+const BOARD_TYPE_ROTARY_KNOB: u8 = 0x21;
+const BOARD_TYPE_LIGHTING_CTRL: u8 = 0x22;
+const BOARD_TYPE_IR_ENV: u8 = 0x26;
 
 // Common I2C device addresses on ESP-Mosaico expansion modules.
+const ENV_AHT30_ADDR: u8 = 0x38;
 const ENV_SHT4X_ADDR: u8 = 0x44;
 const INTERACTION_MCU_ADDR: u8 = 0x24;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvPending {
+    None,
+    Aht30(u64),
+    Sht4x(u64),
+}
 
 pub enum SlotBus {
     Shared(SharedI2c),
@@ -55,7 +66,7 @@ impl SlotBus {
             i2c1,
             I2cConfig::default()
                 .with_frequency(Rate::from_khz(400))
-                .with_software_timeout(SoftwareTimeout::Transaction(Duration::from_millis(4))),
+                .with_software_timeout(SoftwareTimeout::Transaction(Duration::from_millis(8))),
         )
         .expect("I2C1 subboard init")
         .with_sda(sda)
@@ -87,6 +98,10 @@ impl SlotBus {
 
 pub struct SubboardManager {
     bus: SlotBus,
+    /// Left slot AT24C02 A0 (`GPIO14` driven LOW -> `0x50`).
+    _left_addr_sel: Output<'static>,
+    /// Right slot AT24C02 A0 (`GPIO39` driven HIGH -> `0x51`).
+    _right_addr_sel: Output<'static>,
     left_kind: SlotModuleKind,
     left_id: u16,
     right_kind: SlotModuleKind,
@@ -94,7 +109,7 @@ pub struct SubboardManager {
     last_probe_ms: u64,
     last_poll_ms: u64,
     last_env_ms: u64,
-    env_measure_sent_ms: Option<u64>,
+    env_pending: EnvPending,
     prev_keys_mask: u8,
     slot_ctl: SlotControl,
 }
@@ -109,9 +124,17 @@ const KEY_MAP: [(u8, PhysicalKey); 6] = [
 ];
 
 impl SubboardManager {
-    pub fn new(bus: SlotBus) -> Self {
+    pub fn new(
+        bus: SlotBus,
+        left_addr_pin: AnyPin<'static>,
+        right_addr_pin: AnyPin<'static>,
+    ) -> Self {
+        let left_addr_sel = Output::new(left_addr_pin, Level::Low, OutputConfig::default());
+        let right_addr_sel = Output::new(right_addr_pin, Level::High, OutputConfig::default());
         let mut this = Self {
             bus,
+            _left_addr_sel: left_addr_sel,
+            _right_addr_sel: right_addr_sel,
             left_kind: SlotModuleKind::Empty,
             left_id: 0,
             right_kind: SlotModuleKind::Empty,
@@ -119,7 +142,7 @@ impl SubboardManager {
             last_probe_ms: 0,
             last_poll_ms: 0,
             last_env_ms: 0,
-            env_measure_sent_ms: None,
+            env_pending: EnvPending::None,
             prev_keys_mask: 0,
             slot_ctl: SlotControl::default(),
         };
@@ -225,24 +248,45 @@ impl SubboardManager {
             telemetry.joy_pressed = false;
         }
 
-        // 3. Non-blocking 2-phase SHT4x environment polling @ 1 Hz (zero Core 0 delay stalls).
+        // 3. Non-blocking 2-phase AHT30 (0x38) / SHT4x (0x44) environment polling @ 1 Hz.
         if !self.has_any(&[SlotModuleKind::Environment]) {
-            self.env_measure_sent_ms = None;
+            self.env_pending = EnvPending::None;
             telemetry.env_temp_c10 = 0;
             telemetry.env_humidity_p10 = 0;
-        } else if let Some(sent_at) = self.env_measure_sent_ms {
-            if now.saturating_sub(sent_at) >= 10 {
-                self.env_measure_sent_ms = None;
-                self.last_env_ms = now;
-                if let Some((temp_c10, hum_p10)) = self.read_sht4x_result() {
-                    telemetry.env_temp_c10 = temp_c10;
-                    telemetry.env_humidity_p10 = hum_p10;
+        } else {
+            match self.env_pending {
+                EnvPending::Aht30(sent_at) => {
+                    if now.saturating_sub(sent_at) >= 85 {
+                        self.env_pending = EnvPending::None;
+                        self.last_env_ms = now;
+                        if let Some((temp_c10, hum_p10)) = self.read_aht30_result() {
+                            telemetry.env_temp_c10 = temp_c10;
+                            telemetry.env_humidity_p10 = hum_p10;
+                        }
+                    }
+                }
+                EnvPending::Sht4x(sent_at) => {
+                    if now.saturating_sub(sent_at) >= 10 {
+                        self.env_pending = EnvPending::None;
+                        self.last_env_ms = now;
+                        if let Some((temp_c10, hum_p10)) = self.read_sht4x_result() {
+                            telemetry.env_temp_c10 = temp_c10;
+                            telemetry.env_humidity_p10 = hum_p10;
+                        }
+                    }
+                }
+                EnvPending::None => {
+                    if now.saturating_sub(self.last_env_ms) >= 1000 {
+                        if self.bus.write(ENV_AHT30_ADDR, &[0xAC, 0x33, 0x00]) {
+                            self.env_pending = EnvPending::Aht30(now);
+                        } else if self.bus.write(ENV_SHT4X_ADDR, &[0xF6]) {
+                            self.env_pending = EnvPending::Sht4x(now);
+                        } else {
+                            self.last_env_ms = now;
+                        }
+                    }
                 }
             }
-        } else if now.saturating_sub(self.last_env_ms) >= 1000
-            && self.bus.write(ENV_SHT4X_ADDR, &[0xF6])
-        {
-            self.env_measure_sent_ms = Some(now);
         }
 
         emitted
@@ -262,31 +306,53 @@ impl SubboardManager {
     }
 
     fn probe_eeprom(&mut self, addr: u8) -> (SlotModuleKind, u16) {
-        let mut hdr = [0u8; 8];
-        if !self.bus.write_read(addr, &[0x00], &mut hdr) {
-            return (SlotModuleKind::Empty, 0);
+        // Read the 54-byte (0x36) V1 descriptor in <=16-byte chunks so each transaction stays
+        // well below ESP32-S31's 32-byte I2C hardware FIFO (`Error::FifoExceeded`).
+        let mut raw = [0u8; 0x36];
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let end = (offset + 16).min(raw.len());
+            if !self
+                .bus
+                .write_read(addr, &[offset as u8], &mut raw[offset..end])
+            {
+                return (SlotModuleKind::Empty, 0);
+            }
+            offset = end;
         }
-        // Parse ESP-Mosaico AT24C02 descriptor header: supports both compact 1-byte board type
-        // (e.g. 0x16 Interaction at byte 0 or byte 2) and 16-bit LE module ID.
-        let id = if hdr[0] == 0xFF && hdr[1] == 0xFF {
+        if raw[0] == 0xFF && raw[1] == 0xFF {
             return (SlotModuleKind::Unknown, 0);
-        } else if hdr[0] == b'M' && hdr[1] == b'O' {
-            u16::from_le_bytes([hdr[2], hdr[3]])
-        } else if hdr[1] == 0x00 || hdr[1] == 0xFF {
-            u16::from(hdr[0])
+        }
+        // Official ESP-Mosaico V1 AT24C02 descriptor ("ESP" magic + CRC-16/MODBUS).
+        let board_type = if let Some((btype, _board_id)) = parse_mosaico_eeprom_v1(&raw) {
+            btype
+        } else if &raw[0..3] == b"ESP" {
+            // Unverified/custom "ESP" header with mismatched CRC still reports raw board_type as Unknown.
+            return (SlotModuleKind::Unknown, u16::from(raw[0x03]));
         } else {
-            u16::from_le_bytes([hdr[0], hdr[1]])
+            return (
+                SlotModuleKind::Unknown,
+                u16::from_le_bytes([raw[0], raw[1]]),
+            );
         };
-        let kind = match id {
-            MOD_ID_INTERACTION => SlotModuleKind::Interaction,
-            MOD_ID_JOYSTICK => SlotModuleKind::Joystick,
-            MOD_ID_ROTARY => SlotModuleKind::Rotary,
-            MOD_ID_ENVIRONMENT => SlotModuleKind::Environment,
-            MOD_ID_LED_MATRIX => SlotModuleKind::LedMatrix,
-            MOD_ID_CAMERA => SlotModuleKind::Camera,
+        let kind = match board_type {
+            BOARD_TYPE_INTERACT | BOARD_TYPE_KEY_ARRAY => SlotModuleKind::Interaction,
+            BOARD_TYPE_HANDLE => SlotModuleKind::Joystick,
+            BOARD_TYPE_ROTARY_KNOB => SlotModuleKind::Rotary,
+            BOARD_TYPE_SENSOR | BOARD_TYPE_IR_ENV => SlotModuleKind::Environment,
+            BOARD_TYPE_MATRIX_LED | BOARD_TYPE_LIGHTING_CTRL => SlotModuleKind::LedMatrix,
+            BOARD_TYPE_CAMERA => SlotModuleKind::Camera,
             _ => SlotModuleKind::Unknown,
         };
-        (kind, id)
+        (kind, u16::from(board_type))
+    }
+
+    fn read_aht30_result(&mut self) -> Option<(i16, u16)> {
+        let mut raw = [0u8; 7];
+        if !self.bus.read(ENV_AHT30_ADDR, &mut raw) {
+            return None;
+        }
+        parse_aht30_sample(&raw)
     }
 
     fn read_sht4x_result(&mut self) -> Option<(i16, u16)> {

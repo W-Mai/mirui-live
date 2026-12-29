@@ -265,7 +265,7 @@ pub fn decode_kv_map(blob: &[u8], out: &mut BTreeMap<String, Vec<u8>>) {
     }
 }
 
-/// Sensirion SHT4x CRC-8 (polynomial `0x31`, init `0xFF`).
+/// Sensirion SHT4x / Asair AHT30 CRC-8 (polynomial `0x31`, init `0xFF`).
 pub const fn sht4x_crc8(bytes: &[u8]) -> u8 {
     let mut crc = 0xFFu8;
     let mut i = 0;
@@ -283,6 +283,61 @@ pub const fn sht4x_crc8(bytes: &[u8]) -> u8 {
         i += 1;
     }
     crc
+}
+
+/// CRC-16/MODBUS (reflected polynomial `0xA001`, init `0xFFFF`), used by ESP-Mosaico AT24C02 V1 EEPROMs.
+pub const fn crc16_modbus(bytes: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i] as u16;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xA001
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc
+}
+
+/// Parse an official ESP-Mosaico V1 AT24C02 expansion-module descriptor header (`0x36` bytes).
+///
+/// Format (`esp-mosaico-bsp/components/mosaico_module_mgr`):
+/// - `0x00..0x03`: ASCII magic `"ESP"`
+/// - `0x03`: `board_type` (`mosaico_board_type_t`)
+/// - `0x04..0x06`: `board_id` (`u16` LE)
+/// - `0x34..0x36`: CRC-16/MODBUS (`u16` LE) over `raw[0x00..0x34]`
+pub fn parse_mosaico_eeprom_v1(raw: &[u8]) -> Option<(u8, u16)> {
+    if raw.len() < 0x36 || &raw[0..3] != b"ESP" {
+        return None;
+    }
+    let expected_crc = u16::from_le_bytes([raw[0x34], raw[0x35]]);
+    if crc16_modbus(&raw[0..0x34]) != expected_crc {
+        return None;
+    }
+    let board_type = raw[0x03];
+    let board_id = u16::from_le_bytes([raw[0x04], raw[0x05]]);
+    Some((board_type, board_id))
+}
+
+/// Decode a 7-byte AHT30 measurement response (`[status, rh19..12, rh11..4, rh3..0|t19..16, t15..8, t7..0, crc8]`).
+/// Returns `Some((temp_c10, hum_p10))` when not busy and CRC-8 matches.
+pub fn parse_aht30_sample(raw: &[u8; 7]) -> Option<(i16, u16)> {
+    if (raw[0] & 0x80) != 0 || sht4x_crc8(&raw[0..6]) != raw[6] {
+        return None;
+    }
+    let rh_raw = (u32::from(raw[1]) << 12) | (u32::from(raw[2]) << 4) | u32::from(raw[3] >> 4);
+    let t_raw = (u32::from(raw[3] & 0x0F) << 16) | (u32::from(raw[4]) << 8) | u32::from(raw[5]);
+    // RH(%) = rh_raw / 2^20 * 100 => tenths of %RH
+    let hum_p10 = (((u64::from(rh_raw) * 1000) >> 20) as u32).min(1000) as u16;
+    // T(°C) = t_raw / 2^20 * 200 - 50 => tenths of °C
+    let temp_c10 = ((((u64::from(t_raw) * 2000) >> 20) as i32) - 500).clamp(-400, 1250) as i16;
+    Some((temp_c10, hum_p10))
 }
 
 #[inline]
