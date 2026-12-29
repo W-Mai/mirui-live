@@ -694,6 +694,7 @@ fn main() -> ! {
         );
         app.add_plugin(PersistencePlugin::new(nand_kv.clone()).autosave(5000));
         app.add_plugin(MosaicoPowerPlugin);
+        speaker_for_preview.reset_mic();
         app.add_plugin(MosaicoPlugin::new(mosaico_backend.clone()));
         app.add_plugin(SpriteStackPlugin);
         app.add_plugin(speaker_for_preview.plugin());

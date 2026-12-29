@@ -180,6 +180,51 @@ impl MicPlayback {
     }
 }
 
+/// Target-independent snapshot of microphone control fields for [`plan_mic_sync`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MicSyncState {
+    pub listening: bool,
+    pub recording: bool,
+    pub clear_seq: u32,
+    pub play_seq: u32,
+}
+
+/// Side effects to apply when reconciling a new [`MicSyncState`] against the previous state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MicSyncActions {
+    pub stop_playback: bool,
+    pub clear_pcm: bool,
+    pub start_recording: bool,
+    pub start_playback: bool,
+    pub want_rx: bool,
+}
+
+/// Pure transition table for [`Speaker::sync_mic`].
+///
+/// Guarantees:
+/// - Stopping recording (`recording: true -> false`) preserves the captured PCM buffer so the
+///   same module can play it back next.
+/// - Mounting a fresh module (whose sequence counters reset to `0`) NEVER triggers unsolicited
+///   speaker playback even if the previous module had `play_seq > 0` and retained PCM samples;
+///   instead it stops active playback cleanly.
+pub const fn plan_mic_sync(prev: MicSyncState, ctl: MicSyncState, has_pcm: bool) -> MicSyncActions {
+    let clear_requested = ctl.clear_seq != 0 && ctl.clear_seq != prev.clear_seq;
+    let play_reset = ctl.play_seq == 0 && prev.play_seq != 0;
+    let clear_reset = ctl.clear_seq == 0 && prev.clear_seq != 0;
+    let start_recording = ctl.recording && !prev.recording;
+    let clear_pcm = clear_requested || play_reset || clear_reset || start_recording;
+    let stop_playback = clear_pcm;
+    let start_playback =
+        !clear_pcm && ctl.play_seq != 0 && ctl.play_seq != prev.play_seq && has_pcm;
+    MicSyncActions {
+        stop_playback,
+        clear_pcm,
+        start_recording,
+        start_playback,
+        want_rx: ctl.listening || ctl.recording,
+    }
+}
+
 /// Compare two wrapping A/B ping-pong generation IDs; returns `true` when `gb` is newer or equal.
 #[inline]
 pub const fn is_gen_newer_or_eq(gb: u32, ga: u32) -> bool {

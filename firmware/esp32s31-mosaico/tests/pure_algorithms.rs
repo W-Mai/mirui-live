@@ -4,8 +4,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::pure::{
-    MicPlayback, MicSpectrum, atan2_deg, crc16_modbus, decode_kv_map, encode_kv_map,
-    is_gen_newer_or_eq, isqrt_u32, parse_aht30_sample, parse_mosaico_eeprom_v1, sht4x_crc8,
+    MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, atan2_deg, crc16_modbus, decode_kv_map,
+    encode_kv_map, is_gen_newer_or_eq, isqrt_u32, parse_aht30_sample, parse_mosaico_eeprom_v1,
+    plan_mic_sync, sht4x_crc8,
 };
 use mirui::prelude::Fixed;
 
@@ -144,4 +145,85 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     let mut bad_crc = aht;
     bad_crc[6] ^= 0xFF;
     assert_eq!(parse_aht30_sample(&bad_crc), None);
+}
+
+#[test]
+fn plan_mic_sync_prevents_unsolicited_playback_on_hot_reload_and_preserves_normal_record_play() {
+    let idle = MicSyncState::default();
+
+    // 1. Start recording clears prior PCM and enables RX.
+    let rec = MicSyncState {
+        listening: true,
+        recording: true,
+        clear_seq: 0,
+        play_seq: 0,
+    };
+    assert_eq!(
+        plan_mic_sync(idle, rec, false),
+        MicSyncActions {
+            stop_playback: true,
+            clear_pcm: true,
+            start_recording: true,
+            start_playback: false,
+            want_rx: true,
+        }
+    );
+
+    // 2. Stopping recording keeps captured PCM intact and shuts down RX.
+    assert_eq!(
+        plan_mic_sync(rec, idle, true),
+        MicSyncActions {
+            stop_playback: false,
+            clear_pcm: false,
+            start_recording: false,
+            start_playback: false,
+            want_rx: false,
+        }
+    );
+
+    // 3. Explicit play_seq 0 -> 1 plays captured PCM.
+    let played = MicSyncState {
+        play_seq: 1,
+        ..idle
+    };
+    assert_eq!(
+        plan_mic_sync(idle, played, true),
+        MicSyncActions {
+            stop_playback: false,
+            clear_pcm: false,
+            start_recording: false,
+            start_playback: true,
+            want_rx: false,
+        }
+    );
+
+    // 4. Regression for P1-1: hot-reloading a new module resets play_seq 1 -> 0 while
+    //    `has_pcm == true`. Must stop playback and clear PCM, NEVER start unsolicited audio!
+    assert_eq!(
+        plan_mic_sync(played, idle, true),
+        MicSyncActions {
+            stop_playback: true,
+            clear_pcm: true,
+            start_recording: false,
+            start_playback: false,
+            want_rx: false,
+        }
+    );
+
+    // 5. Explicit clear_seq 0 -> 1 stops playback and clears PCM.
+    let cleared = MicSyncState {
+        clear_seq: 1,
+        play_seq: 1,
+        ..idle
+    };
+    assert_eq!(
+        plan_mic_sync(played, cleared, true),
+        MicSyncActions {
+            stop_playback: true,
+            clear_pcm: true,
+            start_recording: false,
+            start_playback: false,
+            want_rx: false,
+        }
+    );
 }

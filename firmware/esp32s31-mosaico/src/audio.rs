@@ -40,7 +40,7 @@ use mirui::{
     },
     prelude::Fixed,
 };
-use mirui_live_esp32s31_mosaico::pure::{MicPlayback, MicSpectrum};
+use mirui_live_esp32s31_mosaico::pure::{MicPlayback, MicSpectrum, MicSyncState, plan_mic_sync};
 use mirui_mosaico::MicControl;
 
 const ES8311_ADDR: u8 = 0x19;
@@ -219,29 +219,55 @@ impl Speaker {
         out.sync_codec_gain();
     }
 
+    /// Reset microphone RX, spectrum, playback, and PSRAM recording buffer on module hot-reload.
+    pub fn reset_mic(&self) {
+        let mut out = self.0.borrow_mut();
+        out.stop_mic_rx();
+        out.mic_spectrum.reset();
+        out.mic_play.active = false;
+        out.mic_pcm.clear();
+        out.mic_ctl = MicControl {
+            play_rate: Fixed::ONE,
+            ..MicControl::default()
+        };
+    }
+
     /// Apply microphone listening/recording/clear/playback requests from `MosaicoMic`.
     pub fn sync_mic(&self, ctl: MicControl) {
         let mut out = self.0.borrow_mut();
         let prev = out.mic_ctl;
         out.mic_ctl = ctl;
 
-        if ctl.clear_seq != prev.clear_seq {
+        let actions = plan_mic_sync(
+            MicSyncState {
+                listening: prev.listening,
+                recording: prev.recording,
+                clear_seq: prev.clear_seq,
+                play_seq: prev.play_seq,
+            },
+            MicSyncState {
+                listening: ctl.listening,
+                recording: ctl.recording,
+                clear_seq: ctl.clear_seq,
+                play_seq: ctl.play_seq,
+            },
+            !out.mic_pcm.is_empty(),
+        );
+        if actions.stop_playback {
             out.mic_play.active = false;
+        }
+        if actions.clear_pcm {
             out.mic_pcm.clear();
         }
-        if ctl.recording && !prev.recording {
-            out.mic_play.active = false;
-            out.mic_pcm.clear();
-            if out.mic_pcm.capacity() < MAX_MIC_RECORD_SAMPLES {
-                let _ = out.mic_pcm.try_reserve(MAX_MIC_RECORD_SAMPLES);
-            }
+        if actions.start_recording && out.mic_pcm.capacity() < MAX_MIC_RECORD_SAMPLES {
+            let _ = out.mic_pcm.try_reserve(MAX_MIC_RECORD_SAMPLES);
         }
-        if ctl.play_seq != prev.play_seq && !out.mic_pcm.is_empty() {
+        if actions.start_playback {
             let len = out.mic_pcm.len();
             out.mic_play.start(ctl.play_rate, len);
         }
 
-        let want_rx = out.codec_ready && (ctl.listening || ctl.recording);
+        let want_rx = out.codec_ready && actions.want_rx;
         if !want_rx {
             out.stop_mic_rx();
             out.mic_spectrum.reset();
