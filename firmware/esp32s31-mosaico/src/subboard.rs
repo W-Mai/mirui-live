@@ -704,6 +704,9 @@ pub struct SubboardManager {
     cam_flash: Output<'static>,
     /// Live 8-bit DVP camera driver (`H2` left slot only).
     camera: DvpCamera,
+    /// Tracks whether `probe_slots` early-stopped the camera on a transient `0x50` miss
+    /// so recovery re-invokes `apply_slot_pin_modes()` even when debouncer state did not flip.
+    camera_early_stopped: bool,
     suspended: bool,
     left: SlotDebouncer<SlotModuleKind>,
     right: SlotDebouncer<SlotModuleKind>,
@@ -811,6 +814,7 @@ impl SubboardManager {
             left_ldr,
             cam_flash,
             camera,
+            camera_early_stopped: false,
             suspended: false,
             left: SlotDebouncer::new(SlotModuleKind::Empty),
             right: SlotDebouncer::new(SlotModuleKind::Empty),
@@ -948,14 +952,18 @@ impl SubboardManager {
             self.cam_flash.set_high();
             let (lk, _) = self.left.current();
             let (rk, _) = self.right.current();
-            let mut reset = Flex::new(self.left_ldr.pin.reborrow());
-            let mut pwdn = Flex::new(self.left_ir_or_pwdn.reborrow());
-            self.camera.stop(
-                &mut reset,
-                &mut pwdn,
-                &mut self.left_addr_sel,
-                lk == SlotModuleKind::Camera,
-            );
+            // Keep `GPIO48` (`H2` IR MOSFET gate) actively driven LOW when `H2 == Interaction`.
+            if lk != SlotModuleKind::Interaction {
+                let mut reset = Flex::new(self.left_ldr.pin.reborrow());
+                let mut pwdn = Flex::new(self.left_ir_or_pwdn.reborrow());
+                self.camera.stop(
+                    &mut reset,
+                    &mut pwdn,
+                    &mut self.left_addr_sel,
+                    lk == SlotModuleKind::Camera,
+                );
+            }
+            self.camera_early_stopped = false;
             self.touch_pads.configure_mask(0);
             if let Some(count) = Self::led_count_for(lk) {
                 self.transmit_ws2812_on_slot(true, count, [0, 0, 0]);
@@ -1159,12 +1167,15 @@ impl SubboardManager {
 
         if led_changed {
             self.led_dirty = true;
-            self.flush_ws2812_if_needed();
+            if !self.suspended {
+                self.flush_ws2812_if_needed();
+            }
         }
         if cam_changed {
+            self.camera_early_stopped = false;
             self.apply_slot_pin_modes();
         }
-        if ir_triggered {
+        if ir_triggered && !self.suspended {
             let (lk, _) = self.left.current();
             let (rk, _) = self.right.current();
             if lk == SlotModuleKind::Interaction {
@@ -1191,12 +1202,16 @@ impl SubboardManager {
         // 1. Periodic hot-plug EEPROM presence scan (~2 Hz, lightweight 4-byte check when mounted).
         if now.saturating_sub(self.last_probe_ms) >= 500 {
             self.last_probe_ms = now;
-            slot_changed = self.probe_slots();
-            if slot_changed {
+            let (changed, resync_pins) = self.probe_slots();
+            slot_changed = changed;
+            if changed {
                 self.ldr_filter_valid = false;
+                self.camera_early_stopped = false;
                 self.apply_slot_pin_modes();
                 self.led_dirty = true;
                 self.flush_ws2812_if_needed();
+            } else if resync_pins {
+                self.apply_slot_pin_modes();
             }
         }
 
@@ -1399,24 +1414,40 @@ impl SubboardManager {
         self.probe_eeprom(addr)
     }
 
-    fn probe_slots(&mut self) -> bool {
+    fn probe_slots(&mut self) -> (bool, bool) {
         let cur_l = self.left.current();
         let (lk, lid) = self.probe_slot_smart(EEPROM_LEFT_ADDR, cur_l);
+        let mut resync_pins = false;
         // Hot-unplug / swap electrical guard: if Camera misses even one EEPROM presence poll,
         // release `GPIO48` (`CAM_PWDN` / `H2` IR MOSFET gate) and `GPIO53` (`CAM_RESET`)
-        // immediately so swapping to an Interaction module cannot bias its IR LED ON.
+        // immediately so swapping to an Interaction module cannot bias its IR LED ON, and
+        // re-enable `H1` `LP_TOUCH` while camera streaming is paused.
         if cur_l.0 == SlotModuleKind::Camera && lk != SlotModuleKind::Camera {
             let mut reset = Flex::new(self.left_ldr.pin.reborrow());
             let mut pwdn = Flex::new(self.left_ir_or_pwdn.reborrow());
             self.camera
                 .stop(&mut reset, &mut pwdn, &mut self.left_addr_sel, false);
+            self.left_gpio.set_mode_floating();
+            self.camera_early_stopped = true;
+            // Re-enable `H1` LP_TOUCH immediately since DVP is no longer clocking.
+            if !self.suspended && self.right.current().0 == SlotModuleKind::Interaction {
+                self.touch_pads
+                    .configure_mask((1 << TOUCH_CH_H1_KEY_L) | (1 << TOUCH_CH_H1_KEY_R));
+            }
+        } else if cur_l.0 == SlotModuleKind::Camera
+            && lk == SlotModuleKind::Camera
+            && self.camera_early_stopped
+        {
+            // Transient I2C glitch recovered before detach threshold: re-apply Camera pin modes.
+            self.camera_early_stopped = false;
+            resync_pins = true;
         }
         let (_, _, l_changed) = self.left.update(lk, lid);
 
         let cur_r = self.right.current();
         let (rk, rid) = self.probe_slot_smart(EEPROM_RIGHT_ADDR, cur_r);
         let (_, _, r_changed) = self.right.update(rk, rid);
-        l_changed || r_changed
+        (l_changed || r_changed, resync_pins)
     }
 
     /// Read the 54-byte (`0x36`) V1 AT24C02 descriptor in `<=16`-byte chunks (safe below
