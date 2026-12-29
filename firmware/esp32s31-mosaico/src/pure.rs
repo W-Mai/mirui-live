@@ -552,26 +552,34 @@ pub const fn co5300_brightness_reg(perceptual: u8) -> u8 {
     cie1931_lightness_to_u8_clamped(clamped, 6)
 }
 
-/// Compute the CIE 1931 linear `0x51 WRDISBV` value for `(perceptual, power_level)`.
-/// Scaling happens in **perceptual lightness space** before applying CIE 1931 so
-/// `Dimmed` looks genuinely half as bright and `Ambient` stays crisp for AOD,
-/// while clamping readability floors against `perceptual` so dimmed/ambient
-/// states can never exceed the user's active brightness.
+/// Compute the target perceptual lightness ($L^*$, `1..=255`) for
+/// `(perceptual, power_level)` before applying the CIE 1931 curve.
+/// Clamps readability floors against `perceptual` so `Dimmed` / `Ambient`
+/// states can never brighten past the user's active brightness.
 #[inline]
-pub const fn co5300_power_brightness(perceptual: u8, level: PowerLevel) -> Option<u8> {
+pub const fn co5300_power_perceptual(perceptual: u8, level: PowerLevel) -> Option<u8> {
     let p = if perceptual == 0 { 1 } else { perceptual };
     match level {
-        PowerLevel::Active => Some(co5300_brightness_reg(p)),
+        PowerLevel::Active => Some(p),
         PowerLevel::Dimmed => {
             let floor = if p < 40 { p } else { 40 };
             let dim = p / 2;
-            Some(co5300_brightness_reg(if dim < floor { floor } else { dim }))
+            Some(if dim < floor { floor } else { dim })
         }
         PowerLevel::Ambient => {
             let floor = if p < 24 { p } else { 24 };
             let aod = p / 4;
-            Some(co5300_brightness_reg(if aod < floor { floor } else { aod }))
+            Some(if aod < floor { floor } else { aod })
         }
         PowerLevel::Standby | PowerLevel::DeepSleep => None,
+    }
+}
+
+/// Compute the CIE 1931 linear `0x51 WRDISBV` value for `(perceptual, power_level)`.
+#[inline]
+pub const fn co5300_power_brightness(perceptual: u8, level: PowerLevel) -> Option<u8> {
+    match co5300_power_perceptual(perceptual, level) {
+        Some(p) => Some(co5300_brightness_reg(p)),
+        None => None,
     }
 }

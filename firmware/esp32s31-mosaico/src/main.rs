@@ -484,17 +484,19 @@ fn main() -> ! {
             let mut applied_brightness = DEFAULT_BRIGHTNESS;
             FLUSH_Q.lcd_ready.store(true, Ordering::Release);
             loop {
+                let now = now_ms();
                 let desired = PowerLevel::from_u8(FLUSH_Q.desired_power.load(Ordering::Acquire))
                     .unwrap_or(PowerLevel::Active);
                 if desired != applied_power {
-                    lcd.apply_power_level(desired);
+                    lcd.apply_power_level(desired, now);
                     applied_power = desired;
                 }
                 let desired_br = FLUSH_Q.desired_brightness.load(Ordering::Acquire);
                 if desired_br != applied_brightness {
-                    lcd.set_brightness(desired_br);
+                    lcd.set_brightness(desired_br, now);
                     applied_brightness = desired_br;
                 }
+                lcd.tick_brightness(now);
                 if FLUSH_Q.busy.load(Ordering::Acquire) {
                     // SAFETY: Core 0 transferred exclusive read ownership of `ptr..ptr+len` via
                     // `Core1Transfer` until we clear `busy` with `Release`.

@@ -5,12 +5,13 @@ use alloc::vec::Vec;
 
 use crate::pure::{
     MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, atan2_deg,
-    co5300_brightness_reg, co5300_power_brightness, crc16_modbus, decode_kv_map, encode_kv_map,
-    es8311_volume_reg, extract_eeprom_board_name, is_gen_newer_or_eq, isqrt_u32,
-    parse_aht30_sample, parse_mosaico_eeprom_v1, plan_mic_sync, sht4x_crc8,
+    co5300_brightness_reg, co5300_power_brightness, co5300_power_perceptual, crc16_modbus,
+    decode_kv_map, encode_kv_map, es8311_volume_reg, extract_eeprom_board_name, is_gen_newer_or_eq,
+    isqrt_u32, parse_aht30_sample, parse_mosaico_eeprom_v1, plan_mic_sync, sht4x_crc8,
 };
 use mirui::app::power::PowerLevel;
 use mirui::prelude::Fixed;
+use mirui::surface::BrightnessRamp;
 
 #[test]
 fn mic_playback_converts_q24_8_fixed_rates_removes_dc_and_fades_edges() {
@@ -339,4 +340,26 @@ fn perceptual_es8311_volume_and_co5300_brightness_follow_stevens_and_cie1931() {
             "dimming brightened panel at perceptual={p}: active={a} dimmed={d} ambient={m}"
         );
     }
+
+    // Perceptual brightness transitions glide smoothly through CIE 1931 register values.
+    let mut ramp = BrightnessRamp::new(255, BrightnessRamp::DEFAULT_DURATION_MS);
+    let target = co5300_power_perceptual(90, PowerLevel::Active).unwrap();
+    ramp.set_target(target, 100);
+    let mut reg_steps = 0usize;
+    let mut prev_reg = co5300_brightness_reg(255);
+    for t in (108u64..=360).step_by(8) {
+        if let Some(l_star) = ramp.advance(t) {
+            let reg = co5300_brightness_reg(l_star);
+            assert!(reg <= prev_reg);
+            if reg < prev_reg {
+                prev_reg = reg;
+                reg_steps += 1;
+            }
+        }
+    }
+    assert!(
+        reg_steps >= 8,
+        "expected smooth CO5300 0x51 steps, got {reg_steps}"
+    );
+    assert_eq!(prev_reg, co5300_brightness_reg(90));
 }

@@ -26,9 +26,9 @@ use esp_hal::{
 };
 use mirui::app::power::PowerLevel;
 use mirui::prelude::{Fixed, PhysicalRect};
-use mirui::surface::{DisplayRotation, InputEvent, PointerButton, PointerKind};
+use mirui::surface::{BrightnessRamp, DisplayRotation, InputEvent, PointerButton, PointerKind};
 use mirui_live::wire::{XrayRect, XrayState};
-use mirui_live_esp32s31_mosaico::pure::{co5300_brightness_reg, co5300_power_brightness};
+use mirui_live_esp32s31_mosaico::pure::{co5300_brightness_reg, co5300_power_perceptual};
 
 /// Diagnostic counters for CO5300 hardware TE (`GPIO43`) V-Sync lock on Core 1.
 pub static TE_WAIT_US: AtomicU32 = AtomicU32::new(0);
@@ -112,11 +112,18 @@ pub struct Co5300 {
     te_miss_streak: u8,
     te_probe_countdown: u8,
     brightness: u8,
+    brightness_ramp: BrightnessRamp,
+    applied_brightness_reg: u8,
+    last_ramp_ms: u64,
     power_level: PowerLevel,
+    pending_sleep: Option<PowerLevel>,
     sleeping: bool,
 }
 
 impl Co5300 {
+    const SLEEP_FADE_MS: u32 = 140;
+    const RAMP_STEP_MS: u64 = 8;
+
     pub fn new(
         spi: SpiDma<'static, esp_hal::Blocking>,
         ping_a: DmaTxBuf,
@@ -135,7 +142,11 @@ impl Co5300 {
             te_miss_streak: 0,
             te_probe_countdown: 0,
             brightness: 0xFF,
+            brightness_ramp: BrightnessRamp::new(0xFF, BrightnessRamp::DEFAULT_DURATION_MS),
+            applied_brightness_reg: co5300_brightness_reg(0xFF),
+            last_ramp_ms: 0,
             power_level: PowerLevel::Active,
+            pending_sleep: None,
             sleeping: false,
         }
     }
@@ -256,33 +267,85 @@ impl Co5300 {
         }
     }
 
-    /// Update perceptual AMOLED brightness (`0..=255`, CIE 1931 $L^*$) via CO5300 register `0x51`.
-    pub fn set_brightness(&mut self, level: u8) {
+    fn write_brightness_reg(&mut self, reg: u8) {
+        if self.applied_brightness_reg != reg {
+            self.applied_brightness_reg = reg;
+            self.write_cmd(0x51, &[reg]);
+        }
+    }
+
+    /// Retarget perceptual AMOLED brightness (`0..=255`, CIE 1931 $L^*$) smoothly
+    /// via [`BrightnessRamp`]. Actual `0x51 WRDISBV` register steps are emitted at
+    /// up to ~120 Hz by [`Self::tick_brightness`].
+    pub fn set_brightness(&mut self, level: u8, now: u64) {
         let clamped = level.max(1);
         if self.brightness != clamped {
             self.brightness = clamped;
-            if let Some(reg) = co5300_power_brightness(clamped, self.power_level) {
-                self.write_cmd(0x51, &[reg]);
+            if self.pending_sleep.is_none()
+                && let Some(target_l) = co5300_power_perceptual(clamped, self.power_level)
+            {
+                self.brightness_ramp.set_target(target_l, now);
+                if !self.brightness_ramp.is_active() && !self.sleeping {
+                    self.write_brightness_reg(co5300_brightness_reg(
+                        self.brightness_ramp.current(),
+                    ));
+                }
             }
         }
     }
 
-    /// Apply a system [`PowerLevel`] transition to the CO5300 AMOLED panel:
+    /// Advance any in-flight perceptual brightness glide (or sleep fade-out) at ~120 Hz.
+    pub fn tick_brightness(&mut self, now: u64) {
+        if self.sleeping {
+            return;
+        }
+        if self.brightness_ramp.is_active()
+            && now.saturating_sub(self.last_ramp_ms) >= Self::RAMP_STEP_MS
+        {
+            self.last_ramp_ms = now;
+            if let Some(l_star) = self.brightness_ramp.advance(now) {
+                let reg = if l_star == 0 {
+                    0
+                } else {
+                    co5300_brightness_reg(l_star)
+                };
+                self.write_brightness_reg(reg);
+            }
+        }
+        if !self.brightness_ramp.is_active()
+            && let Some(sleep_level) = self.pending_sleep.take()
+        {
+            self.write_cmd(0x28, &[]); // DISPOFF
+            if !self.sleeping {
+                self.write_cmd(0x10, &[]); // SLPIN
+                self.sleeping = true;
+            }
+            self.power_level = sleep_level;
+        }
+    }
+
+    /// Apply a system [`PowerLevel`] transition to the CO5300 AMOLED panel with
+    /// smooth CIE 1931 $L^*$ perceptual transitions:
     /// - `Active`: full perceptual brightness, normal color mode (`0x38` IDMOFF, `0x29` DISPON)
-    /// - `Dimmed`: half perceptual brightness (CIE 1931 $L^*$), normal color mode
-    /// - `Ambient`: hardware AOD idle mode (`0x39` IDMON) + low perceptual brightness
-    /// - `Standby` / `DeepSleep`: display off (`0x28`) + panel sleep (`0x10` SLPIN)
-    pub fn apply_power_level(&mut self, level: PowerLevel) {
-        if self.power_level == level {
+    /// - `Dimmed`: smooth fade to half perceptual brightness, normal color mode
+    /// - `Ambient`: hardware AOD idle mode (`0x39` IDMON) + smooth fade to low AOD lightness
+    /// - `Standby` / `DeepSleep`: non-blocking smooth fade to black, then `0x28` DISPOFF + `0x10` SLPIN
+    pub fn apply_power_level(&mut self, level: PowerLevel, now: u64) {
+        if self.power_level == level && self.pending_sleep.is_none() {
             return;
         }
         let delay = Delay::new();
         match level {
             PowerLevel::Active | PowerLevel::Dimmed | PowerLevel::Ambient => {
+                self.pending_sleep = None;
+                let woke_from_sleep = self.sleeping;
                 if self.sleeping {
                     self.write_cmd(0x11, &[]); // SLPOUT
                     delay.delay_millis(120);
                     self.sleeping = false;
+                    // Begin wake fade-in from the lowest lit floor before DISPON to avoid a harsh flash.
+                    self.brightness_ramp.snap(1);
+                    self.write_brightness_reg(co5300_brightness_reg(1));
                 }
                 if level == PowerLevel::Ambient {
                     self.write_cmd(0x39, &[]); // IDMON (Always-On Display low-power mode)
@@ -293,20 +356,37 @@ impl Co5300 {
                     self.te_miss_streak = 0;
                     self.te_probe_countdown = 0;
                 }
-                if let Some(reg) = co5300_power_brightness(self.brightness, level) {
-                    self.write_cmd(0x51, &[reg]);
-                }
                 self.write_cmd(0x29, &[]); // DISPON
+                self.power_level = level;
+                if let Some(target_l) = co5300_power_perceptual(self.brightness, level) {
+                    if woke_from_sleep {
+                        let wake_now = now_ms();
+                        self.brightness_ramp.set_target_with_duration(
+                            target_l,
+                            wake_now,
+                            BrightnessRamp::DEFAULT_DURATION_MS,
+                        );
+                    } else {
+                        self.brightness_ramp.set_target(target_l, now);
+                    }
+                    self.last_ramp_ms = 0;
+                    if !self.brightness_ramp.is_active() {
+                        self.write_brightness_reg(co5300_brightness_reg(target_l));
+                    }
+                }
             }
             PowerLevel::Standby | PowerLevel::DeepSleep => {
-                self.write_cmd(0x28, &[]); // DISPOFF
-                if !self.sleeping {
-                    self.write_cmd(0x10, &[]); // SLPIN
-                    self.sleeping = true;
+                if self.sleeping {
+                    self.pending_sleep = None;
+                    self.power_level = level;
+                } else {
+                    self.pending_sleep = Some(level);
+                    self.brightness_ramp
+                        .set_target_with_duration(0, now, Self::SLEEP_FADE_MS);
+                    self.last_ramp_ms = 0;
                 }
             }
         }
-        self.power_level = level;
     }
 
     #[inline]
