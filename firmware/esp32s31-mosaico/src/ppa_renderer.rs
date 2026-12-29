@@ -3,13 +3,17 @@
 //!
 //! Attached directly to `SwRendererFactory::affine().with_blitter(EspPpaBlitter::new(...))`:
 //! - `fill_rect` -> `PPA::fill` (212 MB/s solid RGB565 fills, including rounded-rect interior bands)
-//! - `copy_rect` -> `PPA::srm` 1:1 DMA2D copy (`RGBA8888` via `Argb8888 + rgb_swap`, `BGRA8888`, `RGB888`, `RGB565`)
-//! - `scale_blit` -> `PPA::srm` hardware Q4 scaled blit (exact integer output width/height match)
+//! - `copy_rect` -> `PPA::srm` 1:1 DMA2D copy (`BGRA8888`, `RGB888`, `RGB565`, plus `RGBA8888`
+//!   only when verified bit-exact by the boot-time silicon probe)
+//! - `scale_blit` -> `PPA::srm` hardware Q4 scaled blit (for `sw >= 2 && sh >= 2` with exact
+//!   integer output width/height match)
 //! - `blend_blit` -> `PPA::blend` hardware 1:1 Porter-Duff source-over alpha blending via a
-//!   reusable 128-byte-aligned PSRAM background staging buffer (zero per-frame heap allocation)
+//!   reusable 128-byte-aligned PSRAM background staging buffer (zero per-frame heap allocation;
+//!   `RGBA8888` gated by the boot-time silicon alpha & channel-order probe)
 
 use alloc::rc::Rc;
 use core::cell::RefCell;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use esp_hal::{
@@ -34,6 +38,9 @@ use mirui::types::{Color, PhysicalRect};
 
 use crate::board::{LCD_H, LCD_W};
 
+/// ESP32-S31 internal HP SRAM (DRAM) address range accessible to DMA2D.
+const ESP32S31_DRAM_RANGE: Range<usize> = 0x2F00_0000..0x2F08_0000;
+
 /// Diagnostic counters for live `[PERF]` telemetry (reset every perf print).
 pub static PPA_FILL_CALLS: AtomicU32 = AtomicU32::new(0);
 pub static PPA_FILL_PX: AtomicU32 = AtomicU32::new(0);
@@ -42,15 +49,26 @@ pub static PPA_SRM_PX: AtomicU32 = AtomicU32::new(0);
 pub static PPA_BLEND_CALLS: AtomicU32 = AtomicU32::new(0);
 pub static PPA_BLEND_PX: AtomicU32 = AtomicU32::new(0);
 
+/// `(byte_swap, rgb_swap)` pair verified on actual ESP32-S31 silicon at boot.
+type SwapPair = (bool, bool);
+
 /// Shared ESP32-S31 PPA + DMA2D hardware peripheral bundle.
 pub struct PpaEngine {
     ppa: PPA<'static>,
     tx0: DMA2D_TX_CH0<'static>,
     tx1: DMA2D_TX_CH1<'static>,
     rx0: DMA2D_RX_CH0<'static>,
-    /// Reusable PSRAM background staging buffer for `PPA::blend` so `Background(&[u8])`
-    /// and `Output(&mut [u8])` never alias across Rust references.
+    /// Reusable 128-byte-aligned PSRAM background staging buffer for `PPA::blend` so
+    /// `Background(&[u8])` and `Output(&mut [u8])` never alias across Rust references.
     bg_scratch: &'static mut [u8],
+    /// Initialized PSRAM virtual address range (used to reject Flash `.rodata` upfront).
+    psram_range: Range<usize>,
+    /// Boot-verified `(byte_swap, rgb_swap)` that makes `PPA::srm(Argb8888)` match
+    /// `mirui`'s byte-order `RGBA8888` (`[R, G, B, A]`), or `None` to stay on SW fast path.
+    rgba8888_srm_swap: Option<SwapPair>,
+    /// Boot-verified `(byte_swap, rgb_swap)` that makes `PPA::blend(Argb8888)` match
+    /// `mirui`'s straight-alpha `RGBA8888` (`[R, G, B, A]`), or `None` to stay on SW fast path.
+    rgba8888_blend_swap: Option<SwapPair>,
 }
 
 impl PpaEngine {
@@ -60,14 +78,222 @@ impl PpaEngine {
         tx1: DMA2D_TX_CH1<'static>,
         rx0: DMA2D_RX_CH0<'static>,
         bg_scratch: &'static mut [u8],
+        psram_range: Range<usize>,
     ) -> Self {
-        Self {
+        let mut eng = Self {
             ppa,
             tx0,
             tx1,
             rx0,
             bg_scratch,
+            psram_range,
+            rgba8888_srm_swap: None,
+            rgba8888_blend_swap: None,
+        };
+        eng.probe_rgba8888_silicon();
+        eng
+    }
+
+    /// Return boot-verified `(srm_swap, blend_swap)` capabilities for `RGBA8888`.
+    pub fn rgba8888_caps(&self) -> (Option<SwapPair>, Option<SwapPair>) {
+        (self.rgba8888_srm_swap, self.rgba8888_blend_swap)
+    }
+
+    /// Fast upfront check matching `esp-hal`'s `validate_memory_region` (`DRAM` or initialized
+    /// `PSRAM`), preventing wasted PSRAM staging copies for Flash `.rodata` textures.
+    #[inline]
+    fn slice_in_dma_ram(&self, slice: &[u8]) -> bool {
+        let start = slice.as_ptr() as usize;
+        let Some(end) = start.checked_add(slice.len()) else {
+            return false;
+        };
+        (start >= ESP32S31_DRAM_RANGE.start && end <= ESP32S31_DRAM_RANGE.end)
+            || (start >= self.psram_range.start && end <= self.psram_range.end)
+    }
+
+    /// Run a <100 us zero-heap boot-time silicon self-test using the first 384 bytes of
+    /// `bg_scratch` (three disjoint 128-byte-aligned PSRAM blocks) to empirically verify
+    /// whether any `(byte_swap, rgb_swap)` combination on ESP32-S31 PPA `Argb8888` produces
+    /// exact `mirui` `RGBA8888` (`[R, G, B, A]`) channels and straight alpha in `srm` and `blend`.
+    fn probe_rgba8888_silicon(&mut self) {
+        if self.bg_scratch.len() < 384 || ((self.bg_scratch.as_ptr() as usize) & 127) != 0 {
+            return;
         }
+        const CANDIDATES: [SwapPair; 4] =
+            [(false, true), (true, true), (true, false), (false, false)];
+
+        // Layout inside `bg_scratch[0..384]`:
+        // - `[0..128]`   : `out` (4x16 RGB565 = 128 B, 128-byte aligned for DMA2D RX invalidate)
+        // - `[128..256]` : `bg`  (4x2 RGB565 = 16 B)
+        // - `[256..384]` : `fg`  (4x2 RGBA8888 = 32 B)
+        let (out_blk, rest) = self.bg_scratch[..384].split_at_mut(128);
+        let (bg_blk, fg_blk) = rest.split_at_mut(128);
+
+        // 1. Probe `PPA::srm`: Red, Green, Blue, White in `[R, G, B, A]` byte order.
+        let srm_pixels: [[u8; 4]; 4] = [
+            [0xF8, 0x00, 0x00, 0xFF], // Red   -> RGB565 0xF800
+            [0x00, 0xFC, 0x00, 0xFF], // Green -> RGB565 0x07E0
+            [0x00, 0x00, 0xF8, 0xFF], // Blue  -> RGB565 0x001F
+            [0xFF, 0xFF, 0xFF, 0xFF], // White -> RGB565 0xFFFF
+        ];
+        for row in 0..2 {
+            for (col, px) in srm_pixels.iter().enumerate() {
+                let off = (row * 4 + col) * 4;
+                fg_blk[off..off + 4].copy_from_slice(px);
+            }
+        }
+        for &(byte_swap, rgb_swap) in &CANDIDATES {
+            out_blk.fill(0);
+            let cfg = PpaSrmConfig::default()
+                .with_crop_size(PpaSize {
+                    width: 4,
+                    height: 2,
+                })
+                .with_byte_swap(byte_swap)
+                .with_rgb_swap(rgb_swap);
+            let mut srm = PpaSrm::new(
+                self.ppa.reborrow(),
+                self.tx0.reborrow(),
+                self.rx0.reborrow(),
+            );
+            let ok = srm
+                .run(
+                    PpaSrmInput {
+                        data: &fg_blk[..32],
+                        size: PpaSize {
+                            width: 4,
+                            height: 2,
+                        },
+                        format: SrmPixelFormat::Argb8888,
+                    },
+                    PpaSrmOut {
+                        data: out_blk,
+                        size: PpaSize {
+                            width: 4,
+                            height: 16,
+                        },
+                        format: SrmPixelFormat::Rgb565,
+                        offset: PpaOffset::default(),
+                    },
+                    cfg,
+                )
+                .is_ok();
+            if ok {
+                let p0 = u16::from_le_bytes([out_blk[0], out_blk[1]]);
+                let p1 = u16::from_le_bytes([out_blk[2], out_blk[3]]);
+                let p2 = u16::from_le_bytes([out_blk[4], out_blk[5]]);
+                let p3 = u16::from_le_bytes([out_blk[6], out_blk[7]]);
+                if p0 == 0xF800 && p1 == 0x07E0 && p2 == 0x001F && p3 == 0xFFFF {
+                    self.rgba8888_srm_swap = Some((byte_swap, rgb_swap));
+                    break;
+                }
+            }
+        }
+
+        // 2. Probe `PPA::blend`: verify R/G/B channel order, alpha=0 preservation,
+        //    alpha=255 overwrite, and alpha=128 straight-alpha blending.
+        let bg_row0: [u16; 4] = [0x001F, 0x001F, 0x001F, 0x0000]; // Blue, Blue, Blue, Black
+        let bg_row1: [u16; 4] = [0xF800, 0xF800, 0xF800, 0xF800]; // Red
+        for (col, &px) in bg_row0.iter().enumerate() {
+            bg_blk[col * 2..col * 2 + 2].copy_from_slice(&px.to_le_bytes());
+        }
+        for (col, &px) in bg_row1.iter().enumerate() {
+            bg_blk[(4 + col) * 2..(4 + col) * 2 + 2].copy_from_slice(&px.to_le_bytes());
+        }
+        let fg_blend: [[u8; 4]; 8] = [
+            [0xF8, 0x00, 0x00, 0xFF], // (0,0) opaque red over blue       -> 0xF800
+            [0x00, 0xFC, 0x00, 0xFF], // (1,0) opaque green over blue     -> 0x07E0
+            [0xF8, 0x00, 0x00, 0x00], // (2,0) transparent red over blue  -> 0x001F
+            [0xF8, 0x00, 0x00, 0x80], // (3,0) 50% red over black         -> r5 in 14..=17, g=0, b=0
+            [0x00, 0x00, 0xF8, 0xFF], // (0,1) opaque blue over red       -> 0x001F
+            [0x00, 0x00, 0xF8, 0x00], // (1,1) transparent blue over red  -> 0xF800
+            [0x00, 0xFC, 0x00, 0x80], // (2,1) 50% green over red         -> r5 in 14..=17, g6 in 30..=34, b=0
+            [0xFF, 0xFF, 0xFF, 0xFF], // (3,1) opaque white over red      -> 0xFFFF
+        ];
+        for (i, px) in fg_blend.iter().enumerate() {
+            fg_blk[i * 4..i * 4 + 4].copy_from_slice(px);
+        }
+        for &(byte_swap, rgb_swap) in &CANDIDATES {
+            out_blk.fill(0);
+            let cfg = PpaBlendConfig::default()
+                .with_foreground_byte_swap(byte_swap)
+                .with_foreground_rgb_swap(rgb_swap)
+                .with_foreground_alpha_update(AlphaUpdate::Preserve);
+            let mut blend = PpaBlend::new(
+                self.ppa.reborrow(),
+                self.tx0.reborrow(),
+                self.tx1.reborrow(),
+                self.rx0.reborrow(),
+            );
+            let ok = blend
+                .run(
+                    PpaBlendBg {
+                        data: &bg_blk[..16],
+                        size: PpaSize {
+                            width: 4,
+                            height: 2,
+                        },
+                        format: BlendBgFormat::Rgb565,
+                        offset: PpaOffset::default(),
+                    },
+                    PpaBlendFg {
+                        data: &fg_blk[..32],
+                        size: PpaSize {
+                            width: 4,
+                            height: 2,
+                        },
+                        format: BlendFgFormat::Argb8888,
+                        offset: PpaOffset::default(),
+                    },
+                    PpaBlendOut {
+                        data: out_blk,
+                        size: PpaSize {
+                            width: 4,
+                            height: 16,
+                        },
+                        format: BlendOutFormat::Rgb565,
+                        offset: PpaOffset::default(),
+                    },
+                    PpaSize {
+                        width: 4,
+                        height: 2,
+                    },
+                    cfg,
+                )
+                .is_ok();
+            if ok {
+                let px = |idx: usize| u16::from_le_bytes([out_blk[idx * 2], out_blk[idx * 2 + 1]]);
+                let p0 = px(0);
+                let p1 = px(1);
+                let p2 = px(2);
+                let p3 = px(3);
+                let p4 = px(4);
+                let p5 = px(5);
+                let p6 = px(6);
+                let p7 = px(7);
+                let p3_ok =
+                    (14..=17).contains(&(p3 >> 11)) && ((p3 >> 5) & 0x3F) == 0 && (p3 & 0x1F) == 0;
+                let p6_ok = (14..=17).contains(&(p6 >> 11))
+                    && (30..=34).contains(&((p6 >> 5) & 0x3F))
+                    && (p6 & 0x1F) == 0;
+                if p0 == 0xF800
+                    && p1 == 0x07E0
+                    && p2 == 0x001F
+                    && p3_ok
+                    && p4 == 0x001F
+                    && p5 == 0xF800
+                    && p6_ok
+                    && p7 == 0xFFFF
+                {
+                    self.rgba8888_blend_swap = Some((byte_swap, rgb_swap));
+                    break;
+                }
+            }
+        }
+
+        out_blk.fill(0);
+        bg_blk.fill(0);
+        fg_blk.fill(0);
     }
 }
 
@@ -136,14 +362,16 @@ fn dst_band_slice<'a>(
 }
 
 /// Map `mirui` source pixel format to ESP32-S31 `PPA::srm` `(format, byte_swap, rgb_swap)`.
-///
-/// ESP32-S31 PPA `Argb8888` stores `[B, G, R, A]` and `Rgb888` stores `[B, G, R]`;
-/// enabling `rgb_swap = true` swaps only Red and Blue (`B <-> R`), matching `mirui`'s
-/// byte-order `RGBA8888` (`[R, G, B, A]`) and `RGB888` (`[R, G, B]`) bit-for-bit.
+/// `RGBA8888` is enabled only when empirically verified by [`PpaEngine::probe_rgba8888_silicon`].
 #[inline]
-fn map_srm_format(format: ColorFormat) -> Option<(SrmPixelFormat, bool, bool)> {
+fn map_srm_format(
+    format: ColorFormat,
+    rgba_swap: Option<SwapPair>,
+) -> Option<(SrmPixelFormat, bool, bool)> {
     match format {
-        ColorFormat::RGBA8888 => Some((SrmPixelFormat::Argb8888, false, true)),
+        ColorFormat::RGBA8888 => {
+            rgba_swap.map(|(byte_swap, rgb_swap)| (SrmPixelFormat::Argb8888, byte_swap, rgb_swap))
+        }
         ColorFormat::BGRA8888 => Some((SrmPixelFormat::Argb8888, false, false)),
         ColorFormat::RGB888 => Some((SrmPixelFormat::Rgb888, false, true)),
         ColorFormat::RGB565 => Some((SrmPixelFormat::Rgb565, false, false)),
@@ -152,10 +380,16 @@ fn map_srm_format(format: ColorFormat) -> Option<(SrmPixelFormat, bool, bool)> {
 }
 
 /// Map `mirui` source pixel format to ESP32-S31 `PPA::blend` foreground `(format, byte_swap, rgb_swap)`.
+/// `RGBA8888` is enabled only when empirically verified by [`PpaEngine::probe_rgba8888_silicon`].
 #[inline]
-fn map_blend_fg_format(format: ColorFormat) -> Option<(BlendFgFormat, bool, bool)> {
+fn map_blend_fg_format(
+    format: ColorFormat,
+    rgba_swap: Option<SwapPair>,
+) -> Option<(BlendFgFormat, bool, bool)> {
     match format {
-        ColorFormat::RGBA8888 => Some((BlendFgFormat::Argb8888, false, true)),
+        ColorFormat::RGBA8888 => {
+            rgba_swap.map(|(byte_swap, rgb_swap)| (BlendFgFormat::Argb8888, byte_swap, rgb_swap))
+        }
         ColorFormat::BGRA8888 => Some((BlendFgFormat::Argb8888, false, false)),
         ColorFormat::RGB888 => Some((BlendFgFormat::Rgb888, false, true)),
         ColorFormat::RGB565 => Some((BlendFgFormat::Rgb565, false, false)),
@@ -186,9 +420,15 @@ impl EspPpaBlitter {
         if dw < 32 || dh < 16 || dw * dh < 4096 || !src_is_tightly_packed(src, src_format) {
             return false;
         }
-        let Some((in_fmt, byte_swap, rgb_swap)) = map_srm_format(src_format) else {
+        let sx0 = usize::from(src_rect.x());
+        let sy0 = usize::from(src_rect.y());
+        let sw = usize::from(src_rect.width());
+        let sh = usize::from(src_rect.height());
+        let src_w = usize::from(src.width());
+        let src_h = usize::from(src.height());
+        if sx0.saturating_add(sw) > src_w || sy0.saturating_add(sh) > src_h {
             return false;
-        };
+        }
         let dx0 = usize::from(dst_rect.x());
         let dy0 = usize::from(dst_rect.y());
         let dy1 = dy0 + dh;
@@ -198,8 +438,6 @@ impl EspPpaBlitter {
         let src_bytes = src.bytes();
         let src_ptr = src_bytes.as_ptr();
         let src_len = src_bytes.len();
-        let src_w = usize::from(src.width());
-        let src_h = usize::from(src.height());
 
         let Some((slice, band_y0, band_h)) = dst_band_slice(dst, dy0, dy1) else {
             return false;
@@ -208,22 +446,27 @@ impl EspPpaBlitter {
             return false;
         }
 
+        let mut guard = self.ppa.borrow_mut();
+        let eng = &mut *guard;
+        if !eng.slice_in_dma_ram(src_bytes) {
+            return false;
+        }
+        let Some((in_fmt, byte_swap, rgb_swap)) = map_srm_format(src_format, eng.rgba8888_srm_swap)
+        else {
+            return false;
+        };
+
         let cfg = PpaSrmConfig::default()
             .with_scale_x(scale_x_q4 as f32 / 16.0)
             .with_scale_y(scale_y_q4 as f32 / 16.0)
-            .with_crop_offset(PpaOffset {
-                x: usize::from(src_rect.x()),
-                y: usize::from(src_rect.y()),
-            })
+            .with_crop_offset(PpaOffset { x: sx0, y: sy0 })
             .with_crop_size(PpaSize {
-                width: usize::from(src_rect.width()),
-                height: usize::from(src_rect.height()),
+                width: sw,
+                height: sh,
             })
             .with_byte_swap(byte_swap)
             .with_rgb_swap(rgb_swap);
 
-        let mut guard = self.ppa.borrow_mut();
-        let eng = &mut *guard;
         let mut srm = PpaSrm::new(eng.ppa.reborrow(), eng.tx0.reborrow(), eng.rx0.reborrow());
         if srm
             .run(
@@ -353,22 +596,22 @@ impl PixelBlitter for EspPpaBlitter {
         if w < 32 || h < 16 || w * h < 4096 || !src_is_tightly_packed(src, src_format) {
             return false;
         }
-        let Some((fg_fmt, byte_swap, rgb_swap)) = map_blend_fg_format(src_format) else {
+        let sx0 = usize::from(src_rect.x());
+        let sy0 = usize::from(src_rect.y());
+        let src_w = usize::from(src.width());
+        let src_h = usize::from(src.height());
+        if sx0.saturating_add(w) > src_w || sy0.saturating_add(h) > src_h {
             return false;
-        };
+        }
         let dx0 = usize::from(dst_origin.0);
         let dy0 = usize::from(dst_origin.1);
         let dy1 = dy0 + h;
         if dx0 + w > usize::from(LCD_W) || dy1 > usize::from(LCD_H) {
             return false;
         }
-        let sx0 = usize::from(src_rect.x());
-        let sy0 = usize::from(src_rect.y());
         let src_bytes = src.bytes();
         let src_ptr = src_bytes.as_ptr();
         let src_len = src_bytes.len();
-        let src_w = usize::from(src.width());
-        let src_h = usize::from(src.height());
 
         let Some((slice, band_y0, band_h)) = dst_band_slice(dst, dy0, dy1) else {
             return false;
@@ -376,6 +619,18 @@ impl PixelBlitter for EspPpaBlitter {
         if ranges_overlap(slice.as_ptr(), slice.len(), src_ptr, src_len) {
             return false;
         }
+
+        let mut guard = self.ppa.borrow_mut();
+        let eng = &mut *guard;
+        // Reject Flash `.rodata` sources and unverified formats upfront before copying into PSRAM.
+        if !eng.slice_in_dma_ram(src_bytes) {
+            return false;
+        }
+        let Some((fg_fmt, byte_swap, rgb_swap)) =
+            map_blend_fg_format(src_format, eng.rgba8888_blend_swap)
+        else {
+            return false;
+        };
 
         let fg_alpha_update = match alpha_mode {
             AlphaMode::Opaque => AlphaUpdate::Replace(opa),
@@ -389,9 +644,6 @@ impl PixelBlitter for EspPpaBlitter {
 
         let row_bytes = usize::from(LCD_W) * 2;
         let row_copy_bytes = w * 2;
-
-        let mut guard = self.ppa.borrow_mut();
-        let eng = &mut *guard;
         let max_strip_h = (eng.bg_scratch.len() / row_copy_bytes).min(h);
         if max_strip_h == 0 {
             return false;
@@ -489,7 +741,9 @@ impl PixelBlitter for EspPpaBlitter {
         let sh = usize::from(src_rect.height());
         let dw = usize::from(dst_rect.width());
         let dh = usize::from(dst_rect.height());
-        if sw == 0 || sh == 0 {
+        // Require at least 2x2 source taps for bilinear PPA SRM; 1px stretched
+        // 9-slice spans fall back to the fast SW `fill_565_opaque_span` + row-memcpy path.
+        if sw < 2 || sh < 2 {
             return false;
         }
         // PPA SRM truncates transformed output size to `floor(src * scale_q4 / 16)`.

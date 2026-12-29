@@ -424,10 +424,20 @@ fn main() -> ! {
     // 128-byte aligned for ESP32-S31 PSRAM DMA2D / PPA cache-line requirements.
     const PPA_BG_SCRATCH_BYTES: usize = 128 * 1024;
     let fb_stride_aligned = (FB_BYTES + 127) & !127;
+    assert_eq!(
+        (psram_ptr as usize) & 127,
+        0,
+        "PSRAM base must be 128-byte aligned for ESP32-S31 PPA DMA2D"
+    );
     assert!(psram_len > fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES + 256 * 1024);
+    let psram_range = (psram_ptr as usize)..(psram_ptr as usize + psram_len);
 
     // Zero-copy ping-pong 480x480 native little-endian `RGB565` framebuffers in 250 MHz PSRAM.
     // Core 1 byte-swaps to CO5300 big-endian wire order on the fly during 80 MHz QSPI packing.
+    // SAFETY: `psram_ptr..psram_ptr + psram_len` is initialized static Octal PSRAM checked
+    // above to exceed `fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES`. The three slices
+    // (`fb_a`, `fb_b`, `ppa_bg_scratch`) occupy strictly disjoint 128-byte-aligned subranges,
+    // and the heap region added below starts at `heap_offset`, after all three.
     let fb_a: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(psram_ptr, FB_BYTES) };
     let fb_b: &'static mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(psram_ptr.add(fb_stride_aligned), FB_BYTES) };
@@ -442,7 +452,9 @@ fn main() -> ! {
         peripherals.DMA2D_TX_CH1,
         peripherals.DMA2D_RX_CH0,
         ppa_bg_scratch,
+        psram_range,
     )));
+    let (ppa_rgba_srm, ppa_rgba_blend) = ppa_engine.borrow().rgba8888_caps();
 
     fb_a.fill(0);
     fb_b.fill(0);
@@ -745,7 +757,7 @@ fn main() -> ! {
     let (slot_l, slot_lid, slot_r, slot_rid) = subboards.borrow().summary();
     let mut preview = LivePreview::new(app, build_preview);
     let boot_log = alloc::format!(
-        "{DEVICE_NAME} {} ready (ES8311=0x{:04x}/{}, CST=0x{:04x}/{}, IMU=0x{:02x}/{}, BQ={}, BMM={}/{}, NAND=0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, pin={}, free={}K)",
+        "{DEVICE_NAME} {} ready (ES8311=0x{:04x}/{}, CST=0x{:04x}/{}, IMU=0x{:02x}/{}, BQ={}, BMM={}/{}, NAND=0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, ppa_rgba={:?}/{:?}, pin={}, free={}K)",
         variant.label(),
         speaker.codec_id(),
         speaker.is_ready() as u8,
@@ -762,6 +774,8 @@ fn main() -> ! {
         slot_lid,
         slot_r,
         slot_rid,
+        ppa_rgba_srm,
+        ppa_rgba_blend,
         mounted_pinned as u8,
         esp_alloc::HEAP.free() / 1024
     );
