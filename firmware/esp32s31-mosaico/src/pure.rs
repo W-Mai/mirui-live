@@ -549,7 +549,9 @@ pub const fn encode_ir_nec_frame(address: u8, command: u8) -> [(u16, u16); 34] {
     out
 }
 
-/// Pure integer BT.601 YUV -> little-endian RGB565 conversion for DVP camera frames.
+/// Pure integer BT.601 studio-swing YUV -> little-endian RGB565 conversion for DVP camera
+/// frames, using zero-bias channel rounding (`(c * max + 127) / 255`) so neutral grays do not
+/// accumulate the systematic `+2..+4` green tint caused by bit-truncating 5-bit R/B vs 6-bit G.
 #[inline]
 pub const fn yuv_to_rgb565_le(y: u8, u: u8, v: u8) -> [u8; 2] {
     let c = (y as i32) - 16;
@@ -564,29 +566,110 @@ pub const fn yuv_to_rgb565_le(y: u8, u: u8, v: u8) -> [u8; 2] {
         255
     } else {
         r
-    } as u16;
+    } as u32;
     let g = if g < 0 {
         0
     } else if g > 255 {
         255
     } else {
         g
-    } as u16;
+    } as u32;
     let b = if b < 0 {
         0
     } else if b > 255 {
         255
     } else {
         b
-    } as u16;
-    let px = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+    } as u32;
+    let r5 = ((r * 31 + 127) / 255) as u16;
+    let g6 = ((g * 63 + 127) / 255) as u16;
+    let b5 = ((b * 31 + 127) / 255) as u16;
+    let px = (r5 << 11) | (g6 << 5) | b5;
     px.to_le_bytes()
+}
+
+/// Pure-integer, zero-allocation bounded neutral-zone grey-world AWB chroma tracker for
+/// YUV422 (`SC101IOT`) camera frames.
+///
+/// Estimates residual chroma cast `(du, dv)` strictly from well-exposed near-neutral pixels
+/// (`48 <= Y <= 220`, `|U - 128| <= 24`, `|V - 128| <= 24`), IIR-smooths the offset in Q4,
+/// and clamps the applied correction to `[-12..=12]` chroma units. Vivid saturated scenes
+/// are excluded from the estimate so colored objects never induce opposite color casts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UyvyAwbState {
+    u_bias_q4: i16,
+    v_bias_q4: i16,
+}
+
+impl UyvyAwbState {
+    pub const MAX_BIAS: i32 = 12;
+    const MAX_BIAS_Q4: i32 = Self::MAX_BIAS << 4;
+
+    pub const fn new() -> Self {
+        Self {
+            u_bias_q4: 0,
+            v_bias_q4: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.u_bias_q4 = 0;
+        self.v_bias_q4 = 0;
+    }
+
+    /// Current integer chroma bias `(u_bias, v_bias)` to subtract from raw `(U, V)`.
+    #[inline]
+    pub const fn bias(&self) -> (i8, i8) {
+        const fn round_q4(q: i16) -> i8 {
+            let v = if q >= 0 {
+                (q + 8) >> 4
+            } else {
+                -((-q + 8) >> 4)
+            };
+            v as i8
+        }
+        (round_q4(self.u_bias_q4), round_q4(self.v_bias_q4))
+    }
+
+    /// Update the Q4 smoothed chroma bias from one frame's neutral-zone sums.
+    pub fn update(&mut self, sum_u_err: i32, sum_v_err: i32, neutral_count: u32, total_count: u32) {
+        if total_count == 0 {
+            return;
+        }
+        // Require at least ~16% of the frame to lie inside the neutral zone before tracking;
+        // otherwise gently relax bias back toward zero so saturated close-ups stay vivid.
+        let (target_u_q4, target_v_q4) = if neutral_count.saturating_mul(6) >= total_count {
+            let n = i64::from(neutral_count);
+            let max_q4 = i64::from(Self::MAX_BIAS_Q4);
+            let tu = ((i64::from(sum_u_err) * 16) / n).clamp(-max_q4, max_q4) as i32;
+            let tv = ((i64::from(sum_v_err) * 16) / n).clamp(-max_q4, max_q4) as i32;
+            (tu, tv)
+        } else {
+            (0, 0)
+        };
+        let step = |cur: i16, target: i32| -> i16 {
+            let diff = target - i32::from(cur);
+            let delta = if diff > 0 {
+                (diff >> 2).max(1)
+            } else if diff < 0 {
+                -((-diff) >> 2).max(1)
+            } else {
+                0
+            };
+            (i32::from(cur) + delta).clamp(-Self::MAX_BIAS_Q4, Self::MAX_BIAS_Q4) as i16
+        };
+        self.u_bias_q4 = step(self.u_bias_q4, target_u_q4);
+        self.v_bias_q4 = step(self.v_bias_q4, target_v_q4);
+    }
 }
 
 /// Center-crop the `480x480` square (`x in 80..560`) from a `640x480` little-endian RGB565
 /// camera frame, downsample 3x3, and rotate 90° CCW (left) into an upright 1:1 square
 /// `160x160` RGB565 texture (`dst.len() >= 51200`).
-pub fn downsample_rgb565_640x480_ccw90_160x160(src: &[u8], dst: &mut [u8]) {
+///
+/// When `mirror_x` is `true` (front/selfie mode), flips horizontally so user movement matches
+/// the preview like a mirror; when `false` (rear/world mode), preserves natural world orientation.
+pub fn downsample_rgb565_640x480_ccw90_160x160(src: &[u8], dst: &mut [u8], mirror_x: bool) {
     const SRC_W: usize = 640;
     const CROP_X0: usize = 80;
     const DST_N: usize = 160;
@@ -597,10 +680,11 @@ pub fn downsample_rgb565_640x480_ccw90_160x160(src: &[u8], dst: &mut [u8]) {
     // scatter into the small L1-cache-resident 50 KiB `dst` buffer.
     for dx in 0..DST_N {
         let row_off = (dx * 3) * SRC_W * 2;
+        let dst_x = if mirror_x { DST_N - 1 - dx } else { dx };
         for dy in 0..DST_N {
             let sx = CROP_X0 + (DST_N - 1 - dy) * 3;
             let off = row_off + sx * 2;
-            let dst_off = (dy * DST_N + dx) * 2;
+            let dst_off = (dy * DST_N + dst_x) * 2;
             dst[dst_off] = src[off];
             dst[dst_off + 1] = src[off + 1];
         }
@@ -610,29 +694,65 @@ pub fn downsample_rgb565_640x480_ccw90_160x160(src: &[u8], dst: &mut [u8]) {
 /// Center-crop the `480x480` square (`x in 80..560`) from a `640x480` UYVY (YUV422) camera
 /// frame, downsample 3x3, and rotate 90° CCW (left) into an upright 1:1 square `160x160`
 /// little-endian RGB565 texture (`dst.len() >= 51200`).
-pub fn downsample_uyvy_640x480_to_rgb565_ccw90_160x160(src: &[u8], dst: &mut [u8]) {
+///
+/// When `mirror_x` is `true` (front/selfie mode), flips horizontally so user movement matches
+/// the preview like a mirror; when `false` (rear/world mode), preserves natural world orientation.
+/// When `awb` is `Some`, applies its current bounded grey-world chroma bias and updates the
+/// tracker from the frame's well-exposed near-neutral pixels in the same single pass.
+pub fn downsample_uyvy_640x480_to_rgb565_ccw90_160x160(
+    src: &[u8],
+    dst: &mut [u8],
+    mirror_x: bool,
+    awb: Option<&mut UyvyAwbState>,
+) {
     const SRC_W: usize = 640;
     const CROP_X0: usize = 80;
     const DST_N: usize = 160;
     if src.len() < SRC_W * 480 * 2 || dst.len() < DST_N * DST_N * 2 {
         return;
     }
+    let (u_bias, v_bias) = awb.as_ref().map_or((0i32, 0i32), |s| {
+        let (ub, vb) = s.bias();
+        (i32::from(ub), i32::from(vb))
+    });
+    let track_awb = awb.is_some();
+    let mut sum_u_err = 0i32;
+    let mut sum_v_err = 0i32;
+    let mut neutral_count = 0u32;
+
     for dx in 0..DST_N {
         let row_off = (dx * 3) * SRC_W * 2;
+        let dst_x = if mirror_x { DST_N - 1 - dx } else { dx };
         for dy in 0..DST_N {
             let sx = CROP_X0 + (DST_N - 1 - dy) * 3;
             // Every 2 pixels share a 4-byte `[U, Y0, V, Y1]` macropixel starting at `(sx & !1) * 2`.
             let pair = row_off + (sx & !1) * 2;
+            let u_raw = src[pair];
+            let v_raw = src[pair + 2];
             let y = if (sx & 1) == 0 {
                 src[pair + 1]
             } else {
                 src[pair + 3]
             };
-            let le = yuv_to_rgb565_le(y, src[pair], src[pair + 2]);
-            let dst_off = (dy * DST_N + dx) * 2;
+            if track_awb
+                && (48..=220).contains(&y)
+                && u_raw.abs_diff(128) <= 24
+                && v_raw.abs_diff(128) <= 24
+            {
+                sum_u_err += i32::from(u_raw) - 128;
+                sum_v_err += i32::from(v_raw) - 128;
+                neutral_count += 1;
+            }
+            let u = (i32::from(u_raw) - u_bias).clamp(0, 255) as u8;
+            let v = (i32::from(v_raw) - v_bias).clamp(0, 255) as u8;
+            let le = yuv_to_rgb565_le(y, u, v);
+            let dst_off = (dy * DST_N + dst_x) * 2;
             dst[dst_off] = le[0];
             dst[dst_off + 1] = le[1];
         }
+    }
+    if let Some(state) = awb {
+        state.update(sum_u_err, sum_v_err, neutral_count, (DST_N * DST_N) as u32);
     }
 }
 

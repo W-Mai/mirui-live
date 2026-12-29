@@ -50,7 +50,7 @@ use mirui::render::texture::ColorFormat;
 use mirui::render::{RenderError, SwQuality, SwRendererFactory};
 use mirui::surface::framebuf::FramebufSurface;
 use mirui::surface::transport::{PixelTransport, TransferFrame};
-use mirui::surface::{DisplayRotation, InputEvent};
+use mirui::surface::{DisplayRotation, InputEvent, SafeAreaInsets};
 use mirui::text::TextEngine;
 use mirui_live::device::{LiveHost, LiveLimits, LivePreview, ModelSyncMode};
 use mirui_live::wire::{
@@ -292,11 +292,11 @@ fn studio_palette(dark: bool) -> Theme {
     let (base, paper, ink, inset, muted, line, blue, green, red) = if dark {
         (
             Theme::dark(),
-            rgb(20, 21, 24),
-            rgb(236, 236, 238),
-            rgb(32, 34, 39),
-            rgb(159, 162, 172),
-            rgb(67, 70, 80),
+            rgb(0, 0, 0),
+            rgb(236, 236, 240),
+            rgb(28, 28, 30),
+            rgb(142, 142, 147),
+            rgb(56, 56, 62),
             rgb(111, 130, 255),
             rgb(64, 192, 104),
             rgb(240, 88, 96),
@@ -519,7 +519,6 @@ fn main() -> ! {
         .with_device_name(DEVICE_NAME)
         .with_free_heap_fn(|| esp_alloc::HEAP.free())
         .with_theme_resolver(studio_palette)
-        .with_screen_radius(28)
         .with_shell(mosaico_shell)
         .with_limits(limits)
         .export_api::<MosaicoApi>();
@@ -528,9 +527,16 @@ fn main() -> ! {
     let transport = Core1QspiTransport {
         xray: live.xray_shared(),
     };
+    /// Physical corner radius of ESP-Mosaico's curved AMOLED cover glass (logical px).
+    const MOSAICO_SCREEN_RADIUS: Fixed = Fixed::from_int(28);
+    /// Logical safe-area clearance for ESP-Mosaico's 28px rounded AMOLED corners
+    /// (`12 + 16 = 28` concentric geometry; keeps corners >= 5.4 logical px inside glass curve).
+    const MOSAICO_SAFE_INSETS: SafeAreaInsets = SafeAreaInsets::uniform(Fixed::from_int(12));
     let surface =
         FramebufSurface::ping_pong(fb_a, fb_b, LCD_W, LCD_H, ColorFormat::RGB565, transport)
             .scale(Fixed::from_int(HIDPI_SCALE))
+            .safe_area_insets(MOSAICO_SAFE_INSETS)
+            .screen_radius(MOSAICO_SCREEN_RADIUS)
             .input(|| pending_input.borrow_mut().take())
             .build()
             .expect("480x480 2x HiDPI zero-copy ping-pong FramebufSurface");
@@ -949,17 +955,18 @@ fn main() -> ! {
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[SLOTS] L={sl:?}#0x{slid:02x} R={sr:?}#0x{srid:02x} ldr={ldr_raw} tch=0x{t_mask:x}({t_sl}/{t_bl},{t_sr}/{t_br}) cam={}({}/{}/{}/{}/{}:{} f=0x{:02x} y={}:{})",
+                    "[SLOTS] L={sl:?}#0x{slid:02x} R={sr:?}#0x{srid:02x} ldr={ldr_raw} tch=0x{t_mask:x}({t_sl}/{t_bl},{t_sr}/{t_br}) cam={}({}/{}/{}:{} m={} rgb={}/{}/{} awb={}/{})",
                     cam.sensor.label(),
                     cam.ok,
                     cam.partial,
                     cam.timeout,
-                    cam.arm_err,
-                    cam.upd_fail,
                     cam.last_rx,
-                    cam.last_flags,
-                    cam.luma_min,
-                    cam.luma_max,
+                    cam.mirror_x as u8,
+                    cam.rgb_avg[0],
+                    cam.rgb_avg[1],
+                    cam.rgb_avg[2],
+                    cam.awb_bias.0,
+                    cam.awb_bias.1,
                 ),
             );
         }

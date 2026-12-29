@@ -824,7 +824,10 @@ impl SubboardManager {
             last_env_ms: 0,
             env_pending: EnvPending::None,
             prev_keys_mask: 0,
-            slot_ctl: SlotControl::default(),
+            slot_ctl: SlotControl {
+                camera_mirror: true,
+                ..SlotControl::default()
+            },
             led_dirty: true,
             last_ldr_raw: 0,
             ldr_filtered_q8: 0,
@@ -1162,8 +1165,13 @@ impl SubboardManager {
             || ctl.led_brightness != self.slot_ctl.led_brightness;
         let cam_changed = ctl.camera_active != self.slot_ctl.camera_active
             || ctl.camera_flash != self.slot_ctl.camera_flash;
+        let mirror_changed = ctl.camera_mirror != self.slot_ctl.camera_mirror;
         let ir_triggered = ctl.ir_tx_seq != 0 && ctl.ir_tx_seq != self.slot_ctl.ir_tx_seq;
         self.slot_ctl = ctl;
+
+        if mirror_changed {
+            self.camera.set_mirror(ctl.camera_mirror);
+        }
 
         if led_changed {
             self.led_dirty = true;

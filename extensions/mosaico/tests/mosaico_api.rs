@@ -622,13 +622,14 @@ impl MosaicoBackend for FullRecordingBackend {
     }
     fn sync_slots(&mut self, control: SlotControl) {
         self.events.borrow_mut().push(format!(
-            "slots:rgb={}/{}/{},br={},cam={},flash={},ir={}@{:02x}/{:02x}",
+            "slots:rgb={}/{}/{},br={},cam={},flash={},mirror={},ir={}@{:02x}/{:02x}",
             control.led_r,
             control.led_g,
             control.led_b,
             control.led_brightness,
             control.camera_active,
             control.camera_flash,
+            control.camera_mirror,
             control.ir_tx_seq,
             control.ir_addr,
             control.ir_cmd,
@@ -775,7 +776,7 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     assert!(
         boot_evs
             .iter()
-            .any(|e| e == "slots:rgb=0/0/0,br=128,cam=false,flash=false,ir=0@00/00"),
+            .any(|e| e == "slots:rgb=0/0/0,br=128,cam=false,flash=false,mirror=true,ir=0@00/00"),
         "MosaicoPlugin::build must reset slot control state on mount: {boot_evs:?}"
     );
     backend.clear();
@@ -971,6 +972,10 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     ));
 
     // 5. Outbound hardware controls: LED, mic listening/record/play, slot RGB/camera, and DeepSleep power-off.
+    assert!(
+        dev.slots().camera_mirror(),
+        "front/selfie mirror must default to true"
+    );
     backend.clear();
     dev.board().set_led(true);
     dev.mic().start_recording();
@@ -979,6 +984,7 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     dev.slots().set_led_brightness(200);
     dev.slots().set_camera_active(true);
     dev.slots().set_camera_flash(true);
+    dev.slots().set_camera_mirror(false);
     dev.slots().send_ir_nec(0x00, 0x45);
     app.step();
     let evs = backend.events();
@@ -989,8 +995,17 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     );
     assert!(
         evs.iter()
-            .any(|e| e == "slots:rgb=255/64/16,br=200,cam=true,flash=true,ir=1@00/45"),
+            .any(|e| e == "slots:rgb=255/64/16,br=200,cam=true,flash=true,mirror=false,ir=1@00/45"),
         "{evs:?}"
+    );
+    dev.slots().toggle_camera_mirror();
+    app.step();
+    assert!(dev.slots().camera_mirror());
+    assert!(
+        backend
+            .events()
+            .iter()
+            .any(|e| e == "slots:rgb=255/64/16,br=200,cam=true,flash=true,mirror=true,ir=1@00/45"),
     );
 
     backend.clear();
@@ -1125,7 +1140,7 @@ fn mosaico_field_setters_drive_hardware_and_sync_wake_when_suspended() {
     );
     assert!(
         evs.iter()
-            .any(|e| e == "slots:rgb=12/34/56,br=128,cam=false,flash=false,ir=0@00/00"),
+            .any(|e| e == "slots:rgb=12/34/56,br=128,cam=false,flash=false,mirror=true,ir=0@00/00"),
         "{evs:?}"
     );
 
@@ -1159,6 +1174,8 @@ fn mosaico_field_setters_drive_hardware_and_sync_wake_when_suspended() {
         ("MosaicoSlots", "send_ir_nec"),
         ("MosaicoSlots", "set_camera_active"),
         ("MosaicoSlots", "set_camera_flash"),
+        ("MosaicoSlots", "set_camera_mirror"),
+        ("MosaicoSlots", "toggle_camera_mirror"),
     ] {
         let found = desc.callables().any(|(_, c)| {
             matches!(c, CallableRef::ModelMethod { model, item } if model.name == model_name && item.name == method_name)

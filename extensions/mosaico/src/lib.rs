@@ -109,6 +109,8 @@ pub struct SlotControl {
     pub led_brightness: u8,
     pub camera_active: bool,
     pub camera_flash: bool,
+    /// Horizontal mirror for front-facing selfie mode (`true` = front/mirrored, `false` = rear/world).
+    pub camera_mirror: bool,
     pub ir_tx_seq: u32,
     pub ir_addr: u8,
     pub ir_cmd: u8,
@@ -915,6 +917,9 @@ pub struct MosaicoSlots {
     /// Toggle the camera module supplemental flash LED (`GPIO34`, active-low open-drain).
     #[observe]
     pub camera_flash: bool,
+    /// Horizontal mirror mode (`true` = front/selfie mirrored, `false` = rear/world un-mirrored).
+    #[observe]
+    pub camera_mirror: bool,
     /// Monotonic counter incremented whenever a new zero-copy camera frame is published.
     #[observe]
     pub camera_frame_seq: u32,
@@ -968,6 +973,16 @@ impl MosaicoSlots {
     /// Turn the camera module's supplemental flash LED (`GPIO34`) on or off.
     pub fn set_camera_flash(&mut self, on: bool) {
         self.camera_flash = on;
+    }
+
+    /// Select front-facing selfie mirror (`true`) vs rear/world un-mirrored (`false`) camera mode.
+    pub fn set_camera_mirror(&mut self, mirror: bool) {
+        self.camera_mirror = mirror;
+    }
+
+    /// Toggle between front-facing (mirrored) and rear-facing (un-mirrored) camera orientation.
+    pub fn toggle_camera_mirror(&mut self) {
+        self.camera_mirror = !self.camera_mirror;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1156,6 +1171,7 @@ impl Mosaico {
                 ir_last_cmd: 0,
                 camera_active: false,
                 camera_flash: false,
+                camera_mirror: true,
                 camera_frame_seq: 0,
                 camera_token: String::from(CAMERA_TEXTURE_TOKEN),
             }
@@ -1235,6 +1251,7 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
             },
             last_slots: SlotControl {
                 led_brightness: 128,
+                camera_mirror: true,
                 ..SlotControl::default()
             },
         }
@@ -1586,6 +1603,7 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
             led_brightness: slots.led_brightness(),
             camera_active: slots.camera_active(),
             camera_flash: slots.camera_flash(),
+            camera_mirror: slots.camera_mirror(),
             ir_tx_seq: slots.ir_tx_seq(),
             ir_addr: slots.ir_last_addr(),
             ir_cmd: slots.ir_last_cmd(),
@@ -1640,6 +1658,7 @@ impl<B: MosaicoBackend> Plugin for MosaicoPlugin<B> {
             led_brightness: handle.slots().led_brightness(),
             camera_active: handle.slots().camera_active(),
             camera_flash: handle.slots().camera_flash(),
+            camera_mirror: handle.slots().camera_mirror(),
             ir_tx_seq: handle.slots().ir_tx_seq(),
             ir_addr: handle.slots().ir_last_addr(),
             ir_cmd: handle.slots().ir_last_cmd(),

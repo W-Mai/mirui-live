@@ -34,7 +34,8 @@ use esp_hal::{
 use mirui::core::cache::Handle;
 use mirui::render::texture::{AlignedBytes, ColorFormat, SharedTexturePixels, Texture};
 use mirui_live_esp32s31_mosaico::pure::{
-    downsample_rgb565_640x480_ccw90_160x160, downsample_uyvy_640x480_to_rgb565_ccw90_160x160,
+    UyvyAwbState, downsample_rgb565_640x480_ccw90_160x160,
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160,
 };
 use static_cell::StaticCell;
 
@@ -450,28 +451,25 @@ pub struct CameraStats {
     pub ok: u32,
     pub partial: u32,
     pub timeout: u32,
-    pub arm_err: u32,
-    pub upd_fail: u32,
     pub last_rx: usize,
-    pub last_flags: u8,
-    pub luma_min: u8,
-    pub luma_max: u8,
+    pub rgb_avg: [u8; 3],
+    pub awb_bias: (i8, i8),
+    pub mirror_x: bool,
 }
 
 pub struct DvpCamera {
     dma_state: DmaState,
     sensor: CameraSensorKind,
     streaming: bool,
+    mirror_x: bool,
+    warmup_skip: u8,
+    awb: UyvyAwbState,
     arm_ms: u64,
     frames_ok: u32,
     frames_partial: u32,
     frames_timeout: u32,
-    frames_arm_err: u32,
-    frames_upd_fail: u32,
     last_rx_bytes: usize,
-    last_flags: u8,
-    luma_min: u8,
-    luma_max: u8,
+    rgb_avg: [u8; 3],
     textures: Option<DoubleBufferedTextures>,
 }
 
@@ -514,16 +512,15 @@ impl DvpCamera {
             dma_state: DmaState::Idle(camera, dma_buf),
             sensor: CameraSensorKind::None,
             streaming: false,
+            mirror_x: true,
+            warmup_skip: 0,
+            awb: UyvyAwbState::new(),
             arm_ms: 0,
             frames_ok: 0,
             frames_partial: 0,
             frames_timeout: 0,
-            frames_arm_err: 0,
-            frames_upd_fail: 0,
             last_rx_bytes: 0,
-            last_flags: 0,
-            luma_min: 0,
-            luma_max: 0,
+            rgb_avg: [0; 3],
             textures: None,
         }
     }
@@ -532,18 +529,20 @@ impl DvpCamera {
         self.streaming
     }
 
+    pub fn set_mirror(&mut self, mirror_x: bool) {
+        self.mirror_x = mirror_x;
+    }
+
     pub fn stats(&self) -> CameraStats {
         CameraStats {
             sensor: self.sensor,
             ok: self.frames_ok,
             partial: self.frames_partial,
             timeout: self.frames_timeout,
-            arm_err: self.frames_arm_err,
-            upd_fail: self.frames_upd_fail,
             last_rx: self.last_rx_bytes,
-            last_flags: self.last_flags,
-            luma_min: self.luma_min,
-            luma_max: self.luma_max,
+            rgb_avg: self.rgb_avg,
+            awb_bias: self.awb.bias(),
+            mirror_x: self.mirror_x,
         }
     }
 
@@ -742,6 +741,13 @@ impl DvpCamera {
         }
 
         self.sensor = sensor;
+        self.awb.reset();
+        // Skip 3 initial sensor power-on frames while hardware AE/AWB leaves its raw green transient.
+        self.warmup_skip = if sensor == CameraSensorKind::Sc101iot {
+            3
+        } else {
+            0
+        };
         self.streaming = true;
         self.arm_next_transfer();
         sensor
@@ -773,7 +779,6 @@ impl DvpCamera {
                         self.dma_state = DmaState::Receiving(xfer);
                     }
                     Err((_, cam, b)) => {
-                        self.frames_arm_err = self.frames_arm_err.wrapping_add(1);
                         self.dma_state = DmaState::Idle(cam, b);
                     }
                 }
@@ -838,7 +843,6 @@ impl DvpCamera {
         if !finished && !timed_out {
             return None;
         }
-        self.last_flags = int_flags | (u8::from(cam_stopped) << 4) | (u8::from(timed_out) << 5);
 
         let state = core::mem::replace(&mut self.dma_state, DmaState::Taken);
         let DmaState::Receiving(xfer) = state else {
@@ -859,45 +863,57 @@ impl DvpCamera {
         if timed_out {
             self.frames_timeout = self.frames_timeout.wrapping_add(1);
         } else if !has_dma_err && rx_bytes >= CAM_FRAME_BYTES {
-            if let Some(tex) = self.textures.as_mut() {
+            if self.warmup_skip > 0 {
+                self.warmup_skip -= 1;
+            } else if let Some(tex) = self.textures.as_mut() {
                 let idx = tex.next_idx;
                 let src = &buf.as_slice()[..CAM_FRAME_BYTES];
                 let sensor = self.sensor;
+                let mirror_x = self.mirror_x;
+                let awb = &mut self.awb;
                 let updated = tex.pixels[idx].update(|dst| {
                     match sensor {
                         CameraSensorKind::Ov3640 => {
-                            downsample_rgb565_640x480_ccw90_160x160(src, dst);
+                            downsample_rgb565_640x480_ccw90_160x160(src, dst, mirror_x);
                         }
                         CameraSensorKind::Sc101iot => {
-                            downsample_uyvy_640x480_to_rgb565_ccw90_160x160(src, dst);
+                            downsample_uyvy_640x480_to_rgb565_ccw90_160x160(
+                                src,
+                                dst,
+                                mirror_x,
+                                Some(awb),
+                            );
                         }
                         CameraSensorKind::None => {}
                     }
-                    let mut lo = 255u8;
-                    let mut hi = 0u8;
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    let mut cnt = 0u32;
                     let step = (dst.len() / 2 / 64).max(1);
                     let mut p = 0usize;
                     while p * 2 + 1 < dst.len() {
                         let px = u16::from_le_bytes([dst[p * 2], dst[p * 2 + 1]]);
-                        let g = (((px >> 5) & 0x3F) << 2) as u8;
-                        if g < lo {
-                            lo = g;
-                        }
-                        if g > hi {
-                            hi = g;
-                        }
+                        let r = (((px >> 11) & 0x1F) * 255 + 15) / 31;
+                        let g = (((px >> 5) & 0x3F) * 255 + 31) / 63;
+                        let b = ((px & 0x1F) * 255 + 15) / 31;
+                        sr += u32::from(r);
+                        sg += u32::from(g);
+                        sb += u32::from(b);
+                        cnt += 1;
                         p += step;
                     }
-                    (lo, hi)
+                    [
+                        sr.checked_div(cnt).unwrap_or(0) as u8,
+                        sg.checked_div(cnt).unwrap_or(0) as u8,
+                        sb.checked_div(cnt).unwrap_or(0) as u8,
+                    ]
                 });
-                if let Some((lo, hi)) = updated {
-                    self.luma_min = lo;
-                    self.luma_max = hi;
+                if let Some(rgb) = updated {
+                    self.rgb_avg = rgb;
                     tex.next_idx = idx ^ 1;
                     self.frames_ok = self.frames_ok.wrapping_add(1);
                     published = Some(tex.handles[idx].clone());
-                } else {
-                    self.frames_upd_fail = self.frames_upd_fail.wrapping_add(1);
                 }
             }
         } else {

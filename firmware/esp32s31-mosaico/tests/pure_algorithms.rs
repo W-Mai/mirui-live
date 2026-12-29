@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::pure::{
-    MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, atan2_deg,
+    MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, UyvyAwbState, atan2_deg,
     co5300_brightness_reg, co5300_power_brightness, co5300_power_perceptual, crc16_modbus,
     decode_kv_map, downsample_rgb565_640x480_ccw90_160x160,
     downsample_uyvy_640x480_to_rgb565_ccw90_160x160, encode_ir_nec_frame, encode_kv_map,
@@ -284,7 +284,8 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
         }
     }
     let mut dst_cam = vec![0u8; 160 * 160 * 2];
-    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut dst_cam);
+    // 1. Rear / world mode (`mirror_x = false`): pure 90° CCW.
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut dst_cam, false, None);
     let px_at = |buf: &[u8], x: usize, y: usize| {
         let i = (y * 160 + x) * 2;
         u16::from_le_bytes([buf[i], buf[i + 1]])
@@ -298,6 +299,13 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     assert_eq!(px_at(&dst_cam, 0, 159), 0xFFFF); // dst BL (`sx=80` even, `sy=0`) <- src center TL
     assert_eq!(px_at(&dst_cam, 159, 159), green_px); // dst BR (`sx=80` even, `sy=477`) <- src center BL
     assert_eq!(px_at(&dst_cam, 120, 120), green_px); // dst BR <- src center BL
+
+    // 2. Front / selfie mode (`mirror_x = true`): horizontal mirror (`dst_x = 159 - dx`), upright Y preserved!
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut dst_cam, true, None);
+    assert_eq!(px_at(&dst_cam, 0, 0), blue_px); // flipped TL <- former TR (blue)
+    assert_eq!(px_at(&dst_cam, 159, 0), red_px); // flipped TR <- former TL (red)
+    assert_eq!(px_at(&dst_cam, 0, 159), green_px); // flipped BL <- former BR (green)
+    assert_eq!(px_at(&dst_cam, 159, 159), 0xFFFF); // flipped BR <- former BL (white)
 
     // Non-vacuous UYVY `Y0 != Y1` (even vs odd `sx` luma selection) + exact `CROP_X0=80` boundary:
     // Every macropixel inside `x in 80..560` carries bright `Y0=235` (even x) and dark `Y1=16` (odd x);
@@ -317,7 +325,7 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     // Pin exact left/right boundary neighbors (`x=78..80` and `x=556..560`) to catch off-by-1/2 CROP_X0:
     // at `dy=159` -> `sx=80` (even -> white), `dy=158` -> `sx=83` (odd -> black),
     // at `dy=0` -> `sx=557` (odd -> black), `dy=1` -> `sx=554` (even -> white).
-    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut dst_cam);
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut dst_cam, false, None);
     assert_eq!(px_at(&dst_cam, 0, 0), 0x0000); // sx=557 (odd) -> Y1=16 (black)
     assert_eq!(px_at(&dst_cam, 159, 0), 0x0000); // sx=557 (odd), sy=477 -> Y1=16 (black)
     assert_eq!(px_at(&dst_cam, 0, 1), 0xFFFF); // sx=554 (even) -> Y0=235 (white)
@@ -342,7 +350,7 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
             src_rgb565[off..off + 2].copy_from_slice(&color);
         }
     }
-    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565, &mut dst_cam);
+    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565, &mut dst_cam, false);
     assert_eq!(px_at(&dst_cam, 0, 0), 0xF800); // dst TL (`sx=557, sy=0`) <- src center TR (red)
     assert_eq!(px_at(&dst_cam, 159, 0), 0x001F); // dst TR (`sx=557, sy=477`) <- src center BR (blue)
     assert_eq!(px_at(&dst_cam, 120, 10), 0x001F); // dst TR <- src center BR (blue)
@@ -350,16 +358,29 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     assert_eq!(px_at(&dst_cam, 159, 159), 0x07E0); // dst BR (`sx=80, sy=477`) <- src center BL (green)
     assert_eq!(px_at(&dst_cam, 120, 120), 0x07E0); // dst BR <- src center BL (green)
 
+    // Front / selfie mirrored RGB565 path:
+    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565, &mut dst_cam, true);
+    assert_eq!(px_at(&dst_cam, 0, 0), 0x001F); // flipped TL <- blue
+    assert_eq!(px_at(&dst_cam, 159, 0), 0xF800); // flipped TR <- red
+    assert_eq!(px_at(&dst_cam, 0, 159), 0x07E0); // flipped BL <- green
+    assert_eq!(px_at(&dst_cam, 159, 159), 0xFFFF); // flipped BR <- white
+
     // Exact off-by-one short-slice guards must return cleanly without panicking or mutating dst.
     let mut untouched_dst = vec![0xA5u8; 160 * 160 * 2];
     let mut short_dst = vec![0x5Au8; 160 * 160 * 2 - 1];
     downsample_uyvy_640x480_to_rgb565_ccw90_160x160(
         &src_uyvy[..640 * 480 * 2 - 1],
         &mut untouched_dst,
+        false,
+        None,
     );
-    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565[..640 * 480 * 2 - 1], &mut untouched_dst);
-    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut short_dst);
-    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565, &mut short_dst);
+    downsample_rgb565_640x480_ccw90_160x160(
+        &src_rgb565[..640 * 480 * 2 - 1],
+        &mut untouched_dst,
+        true,
+    );
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut short_dst, false, None);
+    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565, &mut short_dst, true);
     assert!(untouched_dst.iter().all(|&b| b == 0xA5));
     assert!(short_dst.iter().all(|&b| b == 0x5A));
 
@@ -580,4 +601,137 @@ fn splash_easing_and_breathe_curves_stay_bounded_and_smooth() {
     }
     assert_eq!(min_a, 132);
     assert_eq!(max_a, 255);
+}
+
+#[test]
+fn uyvy_rgb565_rounding_is_neutral_and_awb_cancels_indoor_green_cast() {
+    let unpack = |le: [u8; 2]| -> (i32, i32, i32) {
+        let px = u16::from_le_bytes(le);
+        let r5 = i32::from((px >> 11) & 0x1F);
+        let g6 = i32::from((px >> 5) & 0x3F);
+        let b5 = i32::from(px & 0x1F);
+        (
+            (r5 * 255 + 15) / 31,
+            (g6 * 255 + 31) / 63,
+            (b5 * 255 + 15) / 31,
+        )
+    };
+
+    // 1. Neutral-gray rounding: zero systematic green bias across full studio-swing Y=16..=235.
+    //    Theoretical nearest-level RGB565 error bounds are |R - Y'| <= 4.11, |G - Y'| <= 2.02,
+    //    hence |G - R| <= 6 at any single step and mean(G - R) ≈ 0 across the full ramp.
+    let mut sum_gr = 0i32;
+    let mut count = 0i32;
+    for y in 16..=235u8 {
+        let (r, g, b) = unpack(yuv_to_rgb565_le(y, 128, 128));
+        assert_eq!(r, b, "neutral gray must keep R == B at y={y}");
+        assert!(
+            (g - r).abs() <= 6,
+            "excessive single-step green quantization error at y={y}: rgb=({r},{g},{b})"
+        );
+        sum_gr += g - r;
+        count += 1;
+    }
+    assert!(
+        sum_gr.abs() * 2 <= count,
+        "neutral gray rounding must have near-zero mean green bias, got sum_gr={sum_gr}/{count}"
+    );
+
+    // 2. Bounded neutral-zone AWB eliminates measured SC101IOT indoor green-cyan cast (U=130, V=118).
+    let fill_uyvy = |buf: &mut [u8], u: u8, y: u8, v: u8| {
+        for chunk in buf.as_chunks_mut::<4>().0 {
+            *chunk = [u, y, v, y];
+        }
+    };
+    let mut src = vec![0u8; 640 * 480 * 2];
+    let mut dst = vec![0u8; 160 * 160 * 2];
+    fill_uyvy(&mut src, 130, 150, 118);
+
+    let (r_raw, g_raw, _b_raw) = unpack(yuv_to_rgb565_le(150, 130, 118));
+    assert!(
+        g_raw - r_raw >= 14,
+        "sanity: raw green cast should be prominent before AWB (got R={r_raw} G={g_raw})"
+    );
+
+    let mut awb = UyvyAwbState::new();
+    for _ in 0..24 {
+        downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src, &mut dst, false, Some(&mut awb));
+    }
+    assert_eq!(awb.bias(), (2, -10));
+    let mid = (80 * 160 + 80) * 2;
+    let (r_cor, g_cor, b_cor) = unpack([dst[mid], dst[mid + 1]]);
+    assert!(
+        (g_cor - r_cor).abs() <= 4 && (g_cor - b_cor).abs() <= 4,
+        "AWB must restore neutral balance, got rgb=({r_cor},{g_cor},{b_cor})"
+    );
+
+    // 3. Vivid saturated scenes (outside neutral zone |U-128|<=24, |V-128|<=24) must relax bias
+    //    back toward zero rather than shifting vivid colors toward their complement.
+    fill_uyvy(&mut src, 54, 145, 34); // vivid pure green
+    for _ in 0..32 {
+        downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src, &mut dst, false, Some(&mut awb));
+    }
+    assert_eq!(awb.bias(), (0, 0));
+
+    // 4. Borderline neutral extreme tint clamps strictly to [-MAX_BIAS..=MAX_BIAS] = [-12..=12].
+    fill_uyvy(&mut src, 152, 150, 104); // err = (+24, -24)
+    for _ in 0..32 {
+        downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src, &mut dst, false, Some(&mut awb));
+    }
+    assert_eq!(
+        awb.bias(),
+        (
+            UyvyAwbState::MAX_BIAS as i8,
+            -(UyvyAwbState::MAX_BIAS as i8)
+        )
+    );
+
+    awb.reset();
+    assert_eq!(awb.bias(), (0, 0));
+}
+
+#[test]
+fn mirui_wordmark_mirx_decodes_zero_copy_rgb565() {
+    const BYTES: &[u8] = include_bytes!("../assets/mirui_wordmark.mirx");
+    let tex = mirui::render::texture::Texture::from_mirx(BYTES)
+        .expect("official mirui_wordmark.mirx must decode cleanly");
+    assert_eq!(tex.width(), 208);
+    assert_eq!(tex.height(), 80);
+    assert_eq!(tex.format(), mirui::render::texture::ColorFormat::RGB565);
+
+    // Verify borrowed pixel slice points directly into static MIRX bytes (zero heap copy)
+    // and carries true #000000 OLED background + vermilion dot on 1st `i` + cobalt dot on 2nd `i`.
+    let read = tex.read_pixels().expect("wordmark pixels readable");
+    let pixels = read.bytes();
+    let base = BYTES.as_ptr() as usize;
+    let end = base + BYTES.len();
+    let ptr = pixels.as_ptr() as usize;
+    assert!(
+        ptr >= base && ptr + pixels.len() <= end,
+        "wordmark texture must borrow directly from static MIRX bytes without copying"
+    );
+    let px_at = |x: usize, y: usize| -> (u8, u8, u8) {
+        let off = (y * 208 + x) * 2;
+        let raw = u16::from_le_bytes([pixels[off], pixels[off + 1]]);
+        (
+            ((((raw >> 11) & 0x1F) * 255 + 15) / 31) as u8,
+            ((((raw >> 5) & 0x3F) * 255 + 31) / 63) as u8,
+            (((raw & 0x1F) * 255 + 15) / 31) as u8,
+        )
+    };
+    assert_eq!(
+        px_at(0, 0),
+        (0, 0, 0),
+        "OLED background corner must be pure black"
+    );
+    let (r1, g1, b1) = px_at(91, 12); // vermilion dot above 1st `i`
+    assert!(
+        r1 > 180 && g1 < 110 && b1 < 90,
+        "expected vermilion dot on 1st i, got ({r1},{g1},{b1})"
+    );
+    let (r2, g2, b2) = px_at(194, 12); // cobalt dot above 2nd `i`
+    assert!(
+        b2 > 200 && r2 < 140 && g2 < 160,
+        "expected cobalt dot on 2nd i, got ({r2},{g2},{b2})"
+    );
 }
