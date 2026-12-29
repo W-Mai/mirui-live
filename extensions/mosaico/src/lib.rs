@@ -20,7 +20,9 @@
 
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use mirui::app::plugin::{Plugin, PluginContext};
 use mirui::app::power::PowerLevel;
@@ -161,6 +163,13 @@ pub enum MosaicoSlotInput {
     /// Zero-copy camera frame handle -> bound directly to `ImageSource::Handle` & [`MosaicoCameraFeed`].
     CameraFrame(Handle<Texture<'static>>),
 }
+
+/// Private marker component tagging `Image` widgets currently bound to the zero-copy
+/// Tier 3 camera texture feed so late mounts, reactive re-evaluations, and stream stop
+/// stay cleanly synchronized without pixel copies or fixed entity caps.
+#[mirui::component]
+#[derive(Clone, Copy, Debug, Default)]
+struct MosaicoCameraBound;
 
 /// ECS resource retaining the latest zero-copy camera `Handle<Texture<'static>>`
 /// (zero pixel copies through VM or resource cache).
@@ -548,16 +557,18 @@ impl MosaicoPower {
         if self.percent != clamped_pct {
             self.percent = clamped_pct;
         }
-        if self.voltage_mv.abs_diff(voltage_mv) >= 15 || self.voltage_mv == 0 {
+        if self.voltage_mv.abs_diff(voltage_mv) >= 15 || (voltage_mv != 0 && self.voltage_mv == 0) {
             self.voltage_mv = voltage_mv;
         }
-        if self.current_ma.abs_diff(current_ma) >= 10 || self.current_ma == 0 {
+        if self.current_ma.abs_diff(current_ma) >= 10 || (current_ma != 0 && self.current_ma == 0) {
             self.current_ma = current_ma;
         }
         if self.charging != charging {
             self.charging = charging;
         }
-        if self.temperature_c10.abs_diff(temp_c10) >= 3 || self.temperature_c10 == 0 {
+        if self.temperature_c10.abs_diff(temp_c10) >= 3
+            || (temp_c10 != 0 && self.temperature_c10 == 0)
+        {
             self.temperature_c10 = temp_c10;
         }
         if self.low_battery != low {
@@ -686,7 +697,11 @@ impl MosaicoCompass {
         if !ready {
             return;
         }
-        if (self.heading_deg - heading).abs() >= COMPASS_HEADING_DEADBAND {
+        let mut delta_deg = (self.heading_deg - heading).abs();
+        if delta_deg > Fixed::from_int(180) {
+            delta_deg = Fixed::from_int(360) - delta_deg;
+        }
+        if delta_deg >= COMPASS_HEADING_DEADBAND {
             self.heading_deg = heading;
         }
         if self.left_field_ut.abs_diff(left_ut) >= COMPASS_FIELD_DEADBAND_UT as u32 {
@@ -1309,7 +1324,8 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
     /// `MosaicoCameraFeed` readers and VM `Image (src: dev.slots().camera_token())` widgets.
     ///
     /// Binds `ImageSource::Handle(handle.clone())` directly onto matching `Image` widgets
-    /// with zero pixel copies and zero heap allocations per frame.
+    /// with zero pixel copies, and keeps late-mounted or reactively refreshed `Image`
+    /// widgets synchronized automatically on `on_tick`.
     pub fn publish_camera_frame<S, F>(app: &mut App<S, F>, handle: Handle<Texture<'static>>)
     where
         S: Surface,
@@ -1318,32 +1334,52 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
         if let Some(dev) = app.singleton_model::<Mosaico>() {
             dev.slots().bump_camera_frame();
         }
-        let prev = app
-            .world
-            .resource_mut::<MosaicoCameraFeed>()
-            .and_then(|feed| feed.latest.replace(handle.clone()));
+        if let Some(feed) = app.world.resource_mut::<MosaicoCameraFeed>() {
+            feed.latest = Some(handle);
+        }
+        Self::sync_camera_images(&mut app.world);
+    }
 
-        let mut bound: [Option<Entity>; 16] = [None; 16];
-        let mut count = 0usize;
-        app.world.for_each_stable::<Image>(|world, entity| {
-            if count >= bound.len() {
-                return;
+    fn sync_camera_images(world: &mut World) {
+        let latest = world
+            .resource::<MosaicoCameraFeed>()
+            .and_then(|feed| feed.latest.clone());
+        let mut to_update: Vec<Entity> = Vec::new();
+        match latest {
+            Some(handle) => {
+                world.for_each_stable::<Image>(|w, entity| {
+                    let is_bound = w.get::<MosaicoCameraBound>(entity).is_some();
+                    let needs_bind = match w.get::<Image>(entity).map(|img| &img.src) {
+                        Some(ImageSource::Texture(token)) => token.as_ref() == CAMERA_TEXTURE_TOKEN,
+                        Some(ImageSource::Handle(cur)) => is_bound && !cur.ptr_eq(&handle),
+                        _ => false,
+                    };
+                    if needs_bind {
+                        to_update.push(entity);
+                    }
+                });
+                for entity in to_update {
+                    if let Some(img) = world.get_mut::<Image>(entity) {
+                        img.src = ImageSource::Handle(handle.clone());
+                    }
+                    if world.get::<MosaicoCameraBound>(entity).is_none() {
+                        world.insert(entity, MosaicoCameraBound);
+                    }
+                    world.mark_subtree_dirty(entity);
+                }
             }
-            let matches = match world.get::<Image>(entity).map(|img| &img.src) {
-                Some(ImageSource::Texture(token)) => token.as_ref() == CAMERA_TEXTURE_TOKEN,
-                Some(ImageSource::Handle(cur)) => prev.as_ref().is_some_and(|p| p.ptr_eq(cur)),
-                _ => false,
-            };
-            if matches {
-                bound[count] = Some(entity);
-                count += 1;
+            None => {
+                world.for_each_stable::<MosaicoCameraBound>(|_w, entity| {
+                    to_update.push(entity);
+                });
+                for entity in to_update {
+                    if let Some(img) = world.get_mut::<Image>(entity) {
+                        img.src = ImageSource::Texture(Cow::Borrowed(CAMERA_TEXTURE_TOKEN));
+                    }
+                    world.remove::<MosaicoCameraBound>(entity);
+                    world.mark_subtree_dirty(entity);
+                }
             }
-        });
-        for entity in bound[..count].iter().flatten().copied() {
-            if let Some(img) = app.world.get_mut::<Image>(entity) {
-                img.src = ImageSource::Handle(handle.clone());
-            }
-            app.world.mark_subtree_dirty(entity);
         }
     }
 
@@ -1472,8 +1508,20 @@ impl<B: MosaicoBackend> Plugin for MosaicoPlugin<B> {
         self.handle = Some(handle);
     }
 
-    fn on_tick(&mut self, _world: &mut World) {
+    fn on_tick(&mut self, world: &mut World) {
+        let was_camera_active = self.last_slots.camera_active;
         self.sync_backend();
+        if was_camera_active && !self.last_slots.camera_active {
+            if let Some(feed) = world.resource_mut::<MosaicoCameraFeed>() {
+                feed.latest = None;
+            }
+            Self::sync_camera_images(world);
+        } else if world
+            .resource::<MosaicoCameraFeed>()
+            .is_some_and(|feed| feed.latest.is_some())
+        {
+            Self::sync_camera_images(world);
+        }
     }
 
     fn on_power_level(&mut self, world: &mut World, _old: PowerLevel, new: PowerLevel) {

@@ -7,6 +7,7 @@
 
 use esp_hal::delay::Delay;
 use mirui::prelude::Fixed;
+use mirui_live_esp32s31_mosaico::pure::{atan2_deg, isqrt_u32};
 use mirui_mosaico::MosaicoTelemetry;
 
 use crate::audio::SharedI2c;
@@ -310,7 +311,7 @@ fn init_bmi270(i2c: &SharedI2c) -> (u8, bool) {
         (0x7D, 0x0E), // PWR_CTRL: acc_en | gyr_en | temp_en
         (0x40, 0xA8), // ACC_CONF: filter_perf=1, bwp=normal(2), odr=100Hz(8)
         (0x41, 0x01), // ACC_RANGE: ±4g
-        (0x42, 0xA9), // GYR_CONF: filter_perf=1, noise_perf=1, bwp=normal(2), odr=200Hz(9)
+        (0x42, 0xE9), // GYR_CONF: filter_perf=1, noise_perf=1, bwp=normal(2), odr=200Hz(9)
         (0x43, 0x01), // GYR_RANGE: ±1000 dps
         (0x7C, 0x02), // PWR_CONF: fast_up=1, adv_power_save=0
     ];
@@ -380,11 +381,11 @@ fn init_bmm150(i2c: &SharedI2c, addr: u8) -> bool {
 fn read_bmm150(i2c: &SharedI2c, addr: u8) -> Option<(i32, i32, i32)> {
     let mut raw = [0u8; 6];
     i2c.borrow_mut().write_read(addr, &[0x42], &mut raw).ok()?;
-    // 13-bit signed X/Y, 15-bit signed Z (~0.3 uT/LSB nominal sensitivity).
+    // 13-bit signed X/Y (~0.3 uT/LSB), 15-bit signed Z (~0.15 uT/LSB).
     let x_raw = i32::from(i16::from_le_bytes([raw[0], raw[1]]) >> 3);
     let y_raw = i32::from(i16::from_le_bytes([raw[2], raw[3]]) >> 3);
     let z_raw = i32::from(i16::from_le_bytes([raw[4], raw[5]]) >> 1);
-    Some((x_raw * 3 / 10, y_raw * 3 / 10, z_raw * 3 / 10))
+    Some((x_raw * 3 / 10, y_raw * 3 / 10, z_raw * 15 / 100))
 }
 
 #[inline]
@@ -402,39 +403,4 @@ fn update_magnet_hysteresis(current: bool, mag_ut: i32) -> bool {
     } else {
         mag_ut >= MAGNET_ATTACH_UT
     }
-}
-
-#[inline]
-fn isqrt_u32(n: u32) -> u32 {
-    let mut x = n;
-    let mut y = x.div_ceil(2);
-    while y < x {
-        x = y;
-        y = (x + n / x) / 2;
-    }
-    x
-}
-
-/// Pure fixed-point `atan2(y, x)` in degrees (`-180°..=180°`, ~0.3° accuracy, zero float).
-fn atan2_deg(y: i32, x: i32) -> Fixed {
-    if x == 0 && y == 0 {
-        return Fixed::ZERO;
-    }
-    let ax = x.abs();
-    let ay = y.abs();
-    let (mn, mx) = if ax < ay { (ax, ay) } else { (ay, ax) };
-    // Fast rational approximation for atan(r) on r in [0, 1]:
-    // atan(r) in deg ~= r * (45 + 15.66 * (1 - r)) ~= r * (45 + 16 * (1 - r))
-    let r = Fixed::from_ratio(mn, mx.max(1));
-    let mut deg = r * (Fixed::from_int(45) + Fixed::from_ratio(157, 10) * (Fixed::ONE - r));
-    if ay > ax {
-        deg = Fixed::from_int(90) - deg;
-    }
-    if x < 0 {
-        deg = Fixed::from_int(180) - deg;
-    }
-    if y < 0 {
-        deg = -deg;
-    }
-    deg
 }

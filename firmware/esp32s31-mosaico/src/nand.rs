@@ -31,6 +31,7 @@ use esp_hal::{
 use mirui::core::storage::{Storage, StorageError, WriteOutcome};
 use mirui_live::device::ModulePinStore;
 use mirui_live::wire::{StatusCode, crc32};
+use mirui_live_esp32s31_mosaico::pure::{decode_kv_map, encode_kv_map, is_gen_newer_or_eq};
 
 const PAGE_BYTES: usize = 2048;
 const PAGES_PER_BLOCK: u32 = 64;
@@ -65,6 +66,8 @@ const FEAT_STATUS: u8 = 0xC0;
 const STAT_OIP: u8 = 1 << 0;
 const STAT_E_FAIL: u8 = 1 << 2;
 const STAT_P_FAIL: u8 = 1 << 3;
+const STAT_ECC_MASK: u8 = 0x30;
+const STAT_ECC_UNCORRECTABLE: u8 = 0x20;
 
 pub struct Spi2Nand {
     spi: Spi<'static, Blocking>,
@@ -198,7 +201,11 @@ impl Spi2Nand {
         let res = self.spi.write(&cmd);
         self.cs.set_high();
         res.map_err(|_| ())?;
-        self.wait_ready(5_000)
+        let st = self.wait_ready(5_000)?;
+        if (st & STAT_ECC_MASK) == STAT_ECC_UNCORRECTABLE {
+            return Err(());
+        }
+        Ok(st)
     }
 
     fn read_cache(&mut self, col: u16, dst: &mut [u8]) -> Result<(), ()> {
@@ -420,7 +427,7 @@ impl NandKvStorage {
             let b = n.read_kv_slot(pair[1]);
             let winner = match (a, b) {
                 (Some((ga, ba)), Some((gb, bb))) => {
-                    if gb >= ga {
+                    if is_gen_newer_or_eq(gb, ga) {
                         active_slot = 1;
                         generation = gb;
                         Some(bb)
@@ -459,7 +466,7 @@ impl NandKvStorage {
         let Some(slots) = st.slots else {
             return Ok(());
         };
-        let encoded = encode_kv_map(&st.map)?;
+        let encoded = encode_kv_map(&st.map, MAX_KV_BLOB_BYTES)?;
         let next_slot = 1 - st.active_slot;
         let next_gen = st.generation.wrapping_add(1).max(1);
         st.nand
@@ -507,56 +514,6 @@ impl Storage for NandKvStorage {
             return Err(err);
         }
         Ok(())
-    }
-}
-
-fn encode_kv_map(map: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, StorageError> {
-    let mut out = Vec::new();
-    let count = u32::try_from(map.len()).map_err(|_| StorageError::Capacity)?;
-    out.extend_from_slice(&count.to_le_bytes());
-    for (k, v) in map {
-        let kb = k.as_bytes();
-        let klen = u16::try_from(kb.len()).map_err(|_| StorageError::Capacity)?;
-        let vlen = u32::try_from(v.len()).map_err(|_| StorageError::Capacity)?;
-        let needed = out.len().saturating_add(2 + kb.len() + 4 + v.len());
-        if needed > MAX_KV_BLOB_BYTES {
-            return Err(StorageError::Capacity);
-        }
-        out.extend_from_slice(&klen.to_le_bytes());
-        out.extend_from_slice(kb);
-        out.extend_from_slice(&vlen.to_le_bytes());
-        out.extend_from_slice(v);
-    }
-    Ok(out)
-}
-
-fn decode_kv_map(blob: &[u8], out: &mut BTreeMap<String, Vec<u8>>) {
-    if blob.len() < 4 {
-        return;
-    }
-    let count = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
-    let mut pos = 4usize;
-    for _ in 0..count {
-        if pos + 2 > blob.len() {
-            break;
-        }
-        let klen = u16::from_le_bytes([blob[pos], blob[pos + 1]]) as usize;
-        pos += 2;
-        if pos + klen + 4 > blob.len() {
-            break;
-        }
-        let Ok(key) = core::str::from_utf8(&blob[pos..pos + klen]) else {
-            break;
-        };
-        pos += klen;
-        let vlen =
-            u32::from_le_bytes([blob[pos], blob[pos + 1], blob[pos + 2], blob[pos + 3]]) as usize;
-        pos += 4;
-        if pos + vlen > blob.len() {
-            break;
-        }
-        out.insert(String::from(key), blob[pos..pos + vlen].to_vec());
-        pos += vlen;
     }
 }
 

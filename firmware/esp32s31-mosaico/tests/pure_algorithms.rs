@@ -1,0 +1,108 @@
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::pure::{
+    MicPlayback, MicSpectrum, atan2_deg, decode_kv_map, encode_kv_map, is_gen_newer_or_eq,
+    isqrt_u32, sht4x_crc8,
+};
+use mirui::prelude::Fixed;
+
+#[test]
+fn mic_playback_converts_q24_8_fixed_rates_accurately() {
+    let pcm: Vec<i16> = (0..100).map(|i| (i * 200) as i16).collect();
+    let mut pb = MicPlayback::idle();
+
+    // 1.0x speed must step by 1.0 sample per output frame (Q16.16 = 65536), emitting 100 samples.
+    pb.start(Fixed::ONE, pcm.len());
+    assert_eq!(pb.step_fp(), 1 << 16);
+    let mut out_1x = Vec::new();
+    while let Some(s) = pb.next_sample(&pcm) {
+        out_1x.push(s);
+    }
+    assert_eq!(out_1x.len(), 100);
+    assert_eq!(out_1x[0], 0);
+    assert_eq!(out_1x[50], 10_000);
+
+    // 2.0x speed steps by 2 samples -> ~50 samples.
+    pb.start(Fixed::from_int(2), pcm.len());
+    assert_eq!(pb.step_fp(), 2 << 16);
+    let mut out_2x = Vec::new();
+    while let Some(s) = pb.next_sample(&pcm) {
+        out_2x.push(s);
+    }
+    assert_eq!(out_2x.len(), 50);
+
+    // 0.5x speed steps by 0.5 sample -> ~200 samples with linear interpolation.
+    pb.start(Fixed::from_ratio(1, 2), pcm.len());
+    assert_eq!(pb.step_fp(), 1 << 15);
+    let mut out_half = Vec::new();
+    while let Some(s) = pb.next_sample(&pcm) {
+        out_half.push(s);
+    }
+    assert_eq!(out_half.len(), 200);
+    assert_eq!(out_half[1], 100);
+}
+
+#[test]
+fn mic_spectrum_converges_strictly_to_zero_after_negative_signal() {
+    let mut spec = MicSpectrum::new(24_000);
+    for _ in 0..1200 {
+        spec.push(-15_000);
+    }
+    assert_ne!(spec.packed(), 0);
+    assert!(spec.level() > 0);
+
+    for _ in 0..48_000 {
+        spec.push(0);
+    }
+    assert_eq!(spec.packed(), 0, "band 0 must not stick negative");
+    assert_eq!(spec.level(), 0);
+}
+
+#[test]
+fn kv_codec_round_trips_handles_wraparound_gen_and_never_panics_on_malformed_lengths() {
+    let mut map = BTreeMap::new();
+    map.insert(String::from("volume"), vec![80]);
+    map.insert(String::from("theme"), b"dark".to_vec());
+
+    let encoded = encode_kv_map(&map, 64 * 1024).expect("encode kv");
+    let mut decoded = BTreeMap::new();
+    decode_kv_map(&encoded, &mut decoded);
+    assert_eq!(decoded, map);
+
+    // Regression for P0-3: malicious 32-bit wrapping `vlen = u32::MAX - 3` must not panic.
+    let mut evil = Vec::new();
+    evil.extend_from_slice(&1u32.to_le_bytes());
+    evil.extend_from_slice(&1u16.to_le_bytes());
+    evil.push(b'k');
+    evil.extend_from_slice(&(u32::MAX - 3).to_le_bytes());
+    evil.extend_from_slice(&[0u8; 8]);
+    let mut bad_out = BTreeMap::new();
+    decode_kv_map(&evil, &mut bad_out);
+    assert!(bad_out.is_empty());
+
+    // Regression for P2-1: generation wraparound u32::MAX -> 1 selects 1 as newer.
+    assert!(is_gen_newer_or_eq(1, u32::MAX));
+    assert!(!is_gen_newer_or_eq(u32::MAX, 1));
+    assert!(is_gen_newer_or_eq(42, 42));
+}
+
+#[test]
+fn sht4x_crc8_isqrt_and_atan2_match_reference_vectors() {
+    // Sensirion SHT4x datasheet Table 9 CRC-8 verification vector: 0xBEEF -> 0x92.
+    assert_eq!(sht4x_crc8(&[0xBE, 0xEF]), 0x92);
+
+    assert_eq!(isqrt_u32(0), 0);
+    assert_eq!(isqrt_u32(1), 1);
+    assert_eq!(isqrt_u32(10_000), 100);
+    assert_eq!(isqrt_u32(u32::MAX), 65_535);
+
+    assert_eq!(atan2_deg(0, 100).to_int(), 0);
+    assert_eq!(atan2_deg(100, 0).to_int(), 90);
+    assert_eq!(atan2_deg(0, -100).to_int(), 180);
+    assert_eq!(atan2_deg(-100, 0).to_int(), -90);
+    assert!((atan2_deg(100, 100).to_int() - 45).abs() <= 1);
+    assert!((atan2_deg(-100, -100).to_int() + 135).abs() <= 1);
+}

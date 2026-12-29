@@ -23,6 +23,7 @@ use esp_hal::{
     time::{Duration, Rate},
 };
 use mirui::input::event::input::PhysicalKey;
+use mirui_live_esp32s31_mosaico::pure::sht4x_crc8;
 use mirui_mosaico::{MosaicoSlotInput, MosaicoTelemetry, SlotControl, SlotModuleKind};
 
 use crate::audio::SharedI2c;
@@ -93,9 +94,19 @@ pub struct SubboardManager {
     last_probe_ms: u64,
     last_poll_ms: u64,
     last_env_ms: u64,
+    env_measure_sent_ms: Option<u64>,
     prev_keys_mask: u8,
     slot_ctl: SlotControl,
 }
+
+const KEY_MAP: [(u8, PhysicalKey); 6] = [
+    (0, PhysicalKey::ArrowUp),
+    (1, PhysicalKey::ArrowDown),
+    (2, PhysicalKey::ArrowLeft),
+    (3, PhysicalKey::ArrowRight),
+    (4, PhysicalKey::Enter),
+    (5, PhysicalKey::Escape),
+];
 
 impl SubboardManager {
     pub fn new(bus: SlotBus) -> Self {
@@ -108,6 +119,7 @@ impl SubboardManager {
             last_probe_ms: 0,
             last_poll_ms: 0,
             last_env_ms: 0,
+            env_measure_sent_ms: None,
             prev_keys_mask: 0,
             slot_ctl: SlotControl::default(),
         };
@@ -158,13 +170,27 @@ impl SubboardManager {
         telemetry.right_slot_id = self.right_id;
 
         // 2. Active rotary / D-pad / joystick module polling (~25 Hz).
-        if now.saturating_sub(self.last_poll_ms) >= 40
-            && self.has_any(&[
-                SlotModuleKind::Rotary,
-                SlotModuleKind::Joystick,
-                SlotModuleKind::Interaction,
-            ])
-        {
+        let has_input_slot = self.has_any(&[
+            SlotModuleKind::Rotary,
+            SlotModuleKind::Joystick,
+            SlotModuleKind::Interaction,
+        ]);
+        if !has_input_slot {
+            // Hot-unplug safety: release any held D-pad/button keys cleanly.
+            if self.prev_keys_mask != 0 {
+                let held = self.prev_keys_mask;
+                self.prev_keys_mask = 0;
+                for (bit, key) in KEY_MAP {
+                    if (held & (1 << bit)) != 0 && emitted < inputs.len() {
+                        inputs[emitted] = Some(MosaicoSlotInput::Key {
+                            key,
+                            pressed: false,
+                        });
+                        emitted += 1;
+                    }
+                }
+            }
+        } else if now.saturating_sub(self.last_poll_ms) >= 40 {
             self.last_poll_ms = now;
             let mut pkt = [0u8; 8];
             if self.bus.write_read(INTERACTION_MCU_ADDR, &[0x01], &mut pkt) {
@@ -179,14 +205,6 @@ impl SubboardManager {
                 let keys_mask = pkt[1];
                 let changed = keys_mask ^ self.prev_keys_mask;
                 self.prev_keys_mask = keys_mask;
-                const KEY_MAP: [(u8, PhysicalKey); 6] = [
-                    (0, PhysicalKey::ArrowUp),
-                    (1, PhysicalKey::ArrowDown),
-                    (2, PhysicalKey::ArrowLeft),
-                    (3, PhysicalKey::ArrowRight),
-                    (4, PhysicalKey::Enter),
-                    (5, PhysicalKey::Escape),
-                ];
                 for (bit, key) in KEY_MAP {
                     if (changed & (1 << bit)) != 0 && emitted < inputs.len() {
                         let pressed = (keys_mask & (1 << bit)) != 0;
@@ -201,16 +219,30 @@ impl SubboardManager {
                 }
             }
         }
+        if !self.has_any(&[SlotModuleKind::Joystick]) {
+            telemetry.joy_x = 0;
+            telemetry.joy_y = 0;
+            telemetry.joy_pressed = false;
+        }
 
-        // 3. Environment sensor (SHT4x @ 0x44) polling @ 1 Hz when an Environment slot is mounted.
-        if now.saturating_sub(self.last_env_ms) >= 1000
-            && self.has_any(&[SlotModuleKind::Environment])
-        {
-            self.last_env_ms = now;
-            if let Some((temp_c10, hum_p10)) = self.poll_sht4x() {
-                telemetry.env_temp_c10 = temp_c10;
-                telemetry.env_humidity_p10 = hum_p10;
+        // 3. Non-blocking 2-phase SHT4x environment polling @ 1 Hz (zero Core 0 delay stalls).
+        if !self.has_any(&[SlotModuleKind::Environment]) {
+            self.env_measure_sent_ms = None;
+            telemetry.env_temp_c10 = 0;
+            telemetry.env_humidity_p10 = 0;
+        } else if let Some(sent_at) = self.env_measure_sent_ms {
+            if now.saturating_sub(sent_at) >= 10 {
+                self.env_measure_sent_ms = None;
+                self.last_env_ms = now;
+                if let Some((temp_c10, hum_p10)) = self.read_sht4x_result() {
+                    telemetry.env_temp_c10 = temp_c10;
+                    telemetry.env_humidity_p10 = hum_p10;
+                }
             }
+        } else if now.saturating_sub(self.last_env_ms) >= 1000
+            && self.bus.write(ENV_SHT4X_ADDR, &[0xF6])
+        {
+            self.env_measure_sent_ms = Some(now);
         }
 
         emitted
@@ -257,14 +289,12 @@ impl SubboardManager {
         (kind, id)
     }
 
-    fn poll_sht4x(&mut self) -> Option<(i16, u16)> {
-        // SHT4x medium-repeatability measurement command (0xF6).
-        if !self.bus.write(ENV_SHT4X_ADDR, &[0xF6]) {
-            return None;
-        }
-        esp_hal::delay::Delay::new().delay_millis(5);
+    fn read_sht4x_result(&mut self) -> Option<(i16, u16)> {
         let mut raw = [0u8; 6];
         if !self.bus.read(ENV_SHT4X_ADDR, &mut raw) {
+            return None;
+        }
+        if sht4x_crc8(&raw[0..2]) != raw[2] || sht4x_crc8(&raw[3..5]) != raw[5] {
             return None;
         }
         let t_raw = u32::from(u16::from_be_bytes([raw[0], raw[1]]));

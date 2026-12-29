@@ -36,10 +36,11 @@ use mirui::{
     app::plugins::AudioPlugin,
     audio::{
         AudioBank, AudioClip, AudioCommand, AudioMixer, AudioOutputState, AudioSink, ClipId,
-        MixerError, SPECTRUM_BANDS,
+        MixerError,
     },
     prelude::Fixed,
 };
+use mirui_live_esp32s31_mosaico::pure::{MicPlayback, MicSpectrum};
 use mirui_mosaico::MicControl;
 
 const ES8311_ADDR: u8 = 0x19;
@@ -73,154 +74,6 @@ pub struct MicSnapshot {
     pub level: u8,
     pub spectrum_packed: u64,
     pub recorded_ms: u32,
-}
-
-/// Zero-alloc, zero-float 8-band octave analyzer for live microphone input.
-struct MicSpectrum {
-    lp: [i32; SPECTRUM_BANDS],
-    acc: [u32; SPECTRUM_BANDS],
-    smoothed: [u8; SPECTRUM_BANDS],
-    peak_acc: u32,
-    level: u8,
-    block_samples: u16,
-    block_size: u16,
-    packed: u64,
-}
-
-impl MicSpectrum {
-    const fn new(sample_rate: u32) -> Self {
-        let block = (sample_rate / 40) as u16; // ~25 ms block (~600 samples @ 24 kHz)
-        Self {
-            lp: [0; SPECTRUM_BANDS],
-            acc: [0; SPECTRUM_BANDS],
-            smoothed: [0; SPECTRUM_BANDS],
-            peak_acc: 0,
-            level: 0,
-            block_samples: 0,
-            block_size: block,
-            packed: 0,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.lp = [0; SPECTRUM_BANDS];
-        self.acc = [0; SPECTRUM_BANDS];
-        self.smoothed = [0; SPECTRUM_BANDS];
-        self.peak_acc = 0;
-        self.level = 0;
-        self.block_samples = 0;
-        self.packed = 0;
-    }
-
-    #[inline]
-    fn push(&mut self, sample: i16) {
-        let x = i32::from(sample);
-        let mag = x.unsigned_abs();
-        if mag > self.peak_acc {
-            self.peak_acc = mag;
-        }
-        let mut prev_lp = 0i32;
-        for band in 0..SPECTRUM_BANDS {
-            let shift = (SPECTRUM_BANDS - band) as u32;
-            let state = self.lp[band];
-            let next = state + ((x - state) >> shift);
-            self.lp[band] = next;
-            let val = if band == 0 {
-                next.unsigned_abs()
-            } else {
-                (next - prev_lp).unsigned_abs()
-            };
-            if val > self.acc[band] {
-                self.acc[band] = val;
-            }
-            prev_lp = next;
-        }
-        self.block_samples += 1;
-        if self.block_samples >= self.block_size {
-            self.block_samples = 0;
-            for band in 0..SPECTRUM_BANDS {
-                let gain = 2 + (band as u32 / 2);
-                let raw = ((self.acc[band].saturating_mul(gain)) >> 6).min(255) as u8;
-                let prev = self.smoothed[band];
-                self.smoothed[band] = if raw >= prev {
-                    raw
-                } else {
-                    prev.saturating_sub(((prev - raw) >> 2).max(5))
-                };
-                self.acc[band] = 0;
-            }
-            let raw_lvl = (self.peak_acc >> 6).min(255) as u8;
-            self.level = if raw_lvl >= self.level {
-                raw_lvl
-            } else {
-                self.level
-                    .saturating_sub(((self.level - raw_lvl) >> 2).max(5))
-            };
-            self.peak_acc = 0;
-            self.packed = u64::from_le_bytes(self.smoothed);
-        }
-    }
-}
-
-/// Linear-interpolating fixed-point playback cursor for PSRAM microphone recordings.
-struct MicPlayback {
-    active: bool,
-    idx: usize,
-    phase_fp: u32,
-    step_fp: u32,
-}
-
-impl MicPlayback {
-    const fn idle() -> Self {
-        Self {
-            active: false,
-            idx: 0,
-            phase_fp: 0,
-            step_fp: 1 << 16,
-        }
-    }
-
-    fn start(&mut self, rate: Fixed, len: usize) {
-        if len == 0 {
-            self.active = false;
-            return;
-        }
-        // `Fixed` is Q16.16, so `rate.to_bits()` is directly the Q16.16 step per output sample!
-        let step = (rate
-            .clamp(Fixed::from_ratio(1, 4), Fixed::from_int(4))
-            .to_bits() as u32)
-            .max(1 << 14);
-        self.idx = 0;
-        self.phase_fp = 0;
-        self.step_fp = step;
-        self.active = true;
-    }
-
-    #[inline]
-    fn next_sample(&mut self, pcm: &[i16]) -> Option<i16> {
-        if !self.active || self.idx >= pcm.len() {
-            self.active = false;
-            return None;
-        }
-        let a = i32::from(pcm[self.idx]);
-        let b = if self.idx + 1 < pcm.len() {
-            i32::from(pcm[self.idx + 1])
-        } else {
-            a
-        };
-        let frac = (self.phase_fp & 0xFFFF) as i32;
-        let out =
-            (a + (((b - a) * frac) >> 16)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-
-        self.phase_fp = self.phase_fp.saturating_add(self.step_fp);
-        let adv = (self.phase_fp >> 16) as usize;
-        self.phase_fp &= 0xFFFF;
-        self.idx = self.idx.saturating_add(adv);
-        if self.idx >= pcm.len() {
-            self.active = false;
-        }
-        Some(out)
-    }
 }
 
 type Tx = I2sTx<'static, Blocking>;
@@ -402,8 +255,8 @@ impl Speaker {
         let out = self.0.borrow();
         let recorded_ms = ((out.mic_pcm.len() as u64 * 1000) / u64::from(RATE)) as u32;
         MicSnapshot {
-            level: out.mic_spectrum.level,
-            spectrum_packed: out.mic_spectrum.packed,
+            level: out.mic_spectrum.level(),
+            spectrum_packed: out.mic_spectrum.packed(),
             recorded_ms,
         }
     }
@@ -490,7 +343,8 @@ impl OutputState {
                     // Left channel 16-bit LE mono sample from ES8311 ADC.
                     let sample = i16::from_le_bytes([frame[0], frame[1]]);
                     self.mic_spectrum.push(sample);
-                    if self.mic_ctl.recording && self.mic_pcm.len() < MAX_MIC_RECORD_SAMPLES {
+                    let cap = self.mic_pcm.capacity().min(MAX_MIC_RECORD_SAMPLES);
+                    if self.mic_ctl.recording && self.mic_pcm.len() < cap {
                         self.mic_pcm.push(sample);
                     }
                 }

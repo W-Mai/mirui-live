@@ -1,0 +1,322 @@
+//! Hardware-independent algorithms shared between `esp32s31-mosaico` firmware and host tests.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use mirui::{audio::SPECTRUM_BANDS, core::storage::StorageError, prelude::Fixed};
+
+/// Zero-alloc, zero-float 8-band octave analyzer for live microphone input.
+pub struct MicSpectrum {
+    lp: [i32; SPECTRUM_BANDS],
+    acc: [u32; SPECTRUM_BANDS],
+    smoothed: [u8; SPECTRUM_BANDS],
+    peak_acc: u32,
+    level: u8,
+    block_samples: u16,
+    block_size: u16,
+    packed: u64,
+}
+
+impl MicSpectrum {
+    pub const fn new(sample_rate: u32) -> Self {
+        let block = (sample_rate / 40) as u16;
+        Self {
+            lp: [0; SPECTRUM_BANDS],
+            acc: [0; SPECTRUM_BANDS],
+            smoothed: [0; SPECTRUM_BANDS],
+            peak_acc: 0,
+            level: 0,
+            block_samples: 0,
+            block_size: if block == 0 { 1 } else { block },
+            packed: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.lp = [0; SPECTRUM_BANDS];
+        self.acc = [0; SPECTRUM_BANDS];
+        self.smoothed = [0; SPECTRUM_BANDS];
+        self.peak_acc = 0;
+        self.level = 0;
+        self.block_samples = 0;
+        self.packed = 0;
+    }
+
+    #[inline]
+    pub const fn level(&self) -> u8 {
+        self.level
+    }
+
+    #[inline]
+    pub const fn packed(&self) -> u64 {
+        self.packed
+    }
+
+    #[inline]
+    pub fn push(&mut self, sample: i16) {
+        let x = i32::from(sample);
+        let mag = x.unsigned_abs();
+        if mag > self.peak_acc {
+            self.peak_acc = mag;
+        }
+        let mut prev_lp = 0i32;
+        for band in 0..SPECTRUM_BANDS {
+            let shift = (SPECTRUM_BANDS - band) as u32;
+            let state = self.lp[band];
+            let diff = x - state;
+            let step = if diff > 0 {
+                (diff >> shift).max(1)
+            } else if diff < 0 {
+                -((-diff) >> shift).max(1)
+            } else {
+                0
+            };
+            let next = state + step;
+            self.lp[band] = next;
+            let val = if band == 0 {
+                next.unsigned_abs()
+            } else {
+                (next - prev_lp).unsigned_abs()
+            };
+            if val > self.acc[band] {
+                self.acc[band] = val;
+            }
+            prev_lp = next;
+        }
+        self.block_samples += 1;
+        if self.block_samples >= self.block_size {
+            self.block_samples = 0;
+            for band in 0..SPECTRUM_BANDS {
+                let gain = 2 + (band as u32 / 2);
+                let raw = ((self.acc[band].saturating_mul(gain)) >> 6).min(255) as u8;
+                let prev = self.smoothed[band];
+                self.smoothed[band] = if raw >= prev {
+                    raw
+                } else {
+                    prev.saturating_sub(((prev - raw) >> 2).max(5)).max(raw)
+                };
+                self.acc[band] = 0;
+            }
+            let raw_lvl = (self.peak_acc >> 6).min(255) as u8;
+            self.level = if raw_lvl >= self.level {
+                raw_lvl
+            } else {
+                self.level
+                    .saturating_sub(((self.level - raw_lvl) >> 2).max(5))
+                    .max(raw_lvl)
+            };
+            self.peak_acc = 0;
+            self.packed = u64::from_le_bytes(self.smoothed);
+        }
+    }
+}
+
+/// Linear-interpolating fixed-point playback cursor for PSRAM microphone recordings.
+pub struct MicPlayback {
+    pub active: bool,
+    idx: usize,
+    phase_fp: u32,
+    step_fp: u32,
+}
+
+impl MicPlayback {
+    pub const fn idle() -> Self {
+        Self {
+            active: false,
+            idx: 0,
+            phase_fp: 0,
+            step_fp: 1 << 16,
+        }
+    }
+
+    pub fn start(&mut self, rate: Fixed, len: usize) {
+        if len == 0 {
+            self.active = false;
+            return;
+        }
+        // `Fixed` is Q24.8 (SCALE = 256), so shifting left by 8 converts cleanly to Q16.16 step
+        // (1.0x -> 65536, 0.25x -> 16384, 4.0x -> 262144).
+        let step = ((rate
+            .clamp(Fixed::from_ratio(1, 4), Fixed::from_int(4))
+            .to_bits() as u32)
+            << 8)
+            .max(1 << 14);
+        self.idx = 0;
+        self.phase_fp = 0;
+        self.step_fp = step;
+        self.active = true;
+    }
+
+    #[inline]
+    pub const fn step_fp(&self) -> u32 {
+        self.step_fp
+    }
+
+    #[inline]
+    pub fn next_sample(&mut self, pcm: &[i16]) -> Option<i16> {
+        if !self.active || self.idx >= pcm.len() {
+            self.active = false;
+            return None;
+        }
+        let a = i32::from(pcm[self.idx]);
+        let b = if self.idx + 1 < pcm.len() {
+            i32::from(pcm[self.idx + 1])
+        } else {
+            a
+        };
+        let frac = (self.phase_fp & 0xFFFF) as i32;
+        let out =
+            (a + (((b - a) * frac) >> 16)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+
+        self.phase_fp = self.phase_fp.saturating_add(self.step_fp);
+        let adv = (self.phase_fp >> 16) as usize;
+        self.phase_fp &= 0xFFFF;
+        self.idx = self.idx.saturating_add(adv);
+        if self.idx >= pcm.len() {
+            self.active = false;
+        }
+        Some(out)
+    }
+}
+
+/// Compare two wrapping A/B ping-pong generation IDs; returns `true` when `gb` is newer or equal.
+#[inline]
+pub const fn is_gen_newer_or_eq(gb: u32, ga: u32) -> bool {
+    (gb.wrapping_sub(ga) as i32) >= 0
+}
+
+/// Encode a KV persistence map into a bounded byte blob.
+pub fn encode_kv_map(
+    map: &BTreeMap<String, Vec<u8>>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StorageError> {
+    let mut out = Vec::new();
+    let count = u32::try_from(map.len()).map_err(|_| StorageError::Capacity)?;
+    out.extend_from_slice(&count.to_le_bytes());
+    for (k, v) in map {
+        let kb = k.as_bytes();
+        let klen = u16::try_from(kb.len()).map_err(|_| StorageError::Capacity)?;
+        let vlen = u32::try_from(v.len()).map_err(|_| StorageError::Capacity)?;
+        let needed = out
+            .len()
+            .checked_add(2)
+            .and_then(|n| n.checked_add(kb.len()))
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(v.len()))
+            .ok_or(StorageError::Capacity)?;
+        if needed > max_bytes {
+            return Err(StorageError::Capacity);
+        }
+        out.extend_from_slice(&klen.to_le_bytes());
+        out.extend_from_slice(kb);
+        out.extend_from_slice(&vlen.to_le_bytes());
+        out.extend_from_slice(v);
+    }
+    Ok(out)
+}
+
+/// Safely decode a KV blob using checked arithmetic (immune to 32-bit `usize` wraparound).
+pub fn decode_kv_map(blob: &[u8], out: &mut BTreeMap<String, Vec<u8>>) {
+    let Some(hdr) = blob.get(0..4) else {
+        return;
+    };
+    let count = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let mut pos = 4usize;
+    for _ in 0..count {
+        let Some(klen_end) = pos.checked_add(2) else {
+            break;
+        };
+        let Some(klen_bytes) = blob.get(pos..klen_end) else {
+            break;
+        };
+        let klen = u16::from_le_bytes([klen_bytes[0], klen_bytes[1]]) as usize;
+        pos = klen_end;
+
+        let Some(key_end) = pos.checked_add(klen) else {
+            break;
+        };
+        let Some(key_bytes) = blob.get(pos..key_end) else {
+            break;
+        };
+        let Ok(key) = core::str::from_utf8(key_bytes) else {
+            break;
+        };
+        pos = key_end;
+
+        let Some(vlen_end) = pos.checked_add(4) else {
+            break;
+        };
+        let Some(vlen_bytes) = blob.get(pos..vlen_end) else {
+            break;
+        };
+        let vlen = u32::from_le_bytes([vlen_bytes[0], vlen_bytes[1], vlen_bytes[2], vlen_bytes[3]])
+            as usize;
+        pos = vlen_end;
+
+        let Some(val_end) = pos.checked_add(vlen) else {
+            break;
+        };
+        let Some(val_bytes) = blob.get(pos..val_end) else {
+            break;
+        };
+        out.insert(String::from(key), val_bytes.to_vec());
+        pos = val_end;
+    }
+}
+
+/// Sensirion SHT4x CRC-8 (polynomial `0x31`, init `0xFF`).
+pub const fn sht4x_crc8(bytes: &[u8]) -> u8 {
+    let mut crc = 0xFFu8;
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i];
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 0x80) != 0 {
+                (crc << 1) ^ 0x31
+            } else {
+                crc << 1
+            };
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc
+}
+
+#[inline]
+pub const fn isqrt_u32(n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+/// Pure fixed-point `atan2(y, x)` in degrees (`-180°..=180°`, ~0.3° accuracy, zero float).
+pub fn atan2_deg(y: i32, x: i32) -> Fixed {
+    if x == 0 && y == 0 {
+        return Fixed::ZERO;
+    }
+    let ax = x.abs();
+    let ay = y.abs();
+    let (mn, mx) = if ax < ay { (ax, ay) } else { (ay, ax) };
+    let r = Fixed::from_ratio(mn, mx.max(1));
+    let mut deg = r * (Fixed::from_int(45) + Fixed::from_ratio(157, 10) * (Fixed::ONE - r));
+    if ay > ax {
+        deg = Fixed::from_int(90) - deg;
+    }
+    if x < 0 {
+        deg = Fixed::from_int(180) - deg;
+    }
+    if y < 0 {
+        deg = -deg;
+    }
+    deg
+}

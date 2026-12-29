@@ -12,7 +12,7 @@ use mirui::render::texture::{ColorFormat, Texture};
 use mirui::surface::{InputEvent, PointerButton, PointerKind};
 use mirui::ui::{
     Children, ComputedRect,
-    widgets::{Image, Text},
+    widgets::{Image, ImageSource, Text},
 };
 use mirui_live::device::LiveHost;
 use mirui_live::host::HostClient;
@@ -824,6 +824,18 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     assert_eq!(log.slot_changes(), 0);
     assert_eq!(log.power_alerts(), 0);
 
+    // Sub-deadband jitter around 360°/0° north wraparound must ALSO stay filtered (P2-3).
+    sample.heading_deg = Fixed::from_ratio(3598, 10); // 359.8°
+    MosaicoPlugin::<FullRecordingBackend>::ingest_telemetry(&mut app, &sample);
+    assert_eq!(dev.compass().heading_deg(), Fixed::from_ratio(3598, 10));
+    sample.heading_deg = Fixed::from_ratio(2, 10); // 0.2° (0.4° away across north < 1.0° deadband!)
+    MosaicoPlugin::<FullRecordingBackend>::ingest_telemetry(&mut app, &sample);
+    assert_eq!(
+        dev.compass().heading_deg(),
+        Fixed::from_ratio(3598, 10),
+        "0.4° jitter across 360°/0° must stay dead-band filtered"
+    );
+
     // 3. Significant transitions emit PowerAlert, MagnetChanged, SlotChanged, Shake, and Knock.
     sample.battery_percent = 12;
     sample.left_magnet = true;
@@ -860,24 +872,74 @@ fn mosaico_telemetry_deadband_events_controls_and_tier3_slot_inputs_work_end_to_
     assert_eq!(log.rotary_delta(), 3);
     assert_eq!(log.key_hits(), 1);
 
-    static CAM_PIXELS: [u8; 4 * 4 * 4] = [0xAA; 4 * 4 * 4];
-    let cam_tex = Texture::from_static(&CAM_PIXELS, 4, 4, ColorFormat::RGBA8888).unwrap();
+    static CAM_PIXELS_1: [u8; 4 * 4 * 4] = [0xAA; 4 * 4 * 4];
+    static CAM_PIXELS_2: [u8; 4 * 4 * 4] = [0x55; 4 * 4 * 4];
+    dev.slots().set_camera_active(true);
+    app.step();
+
+    let cam_h1 =
+        Handle::new(Texture::from_static(&CAM_PIXELS_1, 4, 4, ColorFormat::RGBA8888).unwrap());
     MosaicoPlugin::<FullRecordingBackend>::dispatch_slot_input(
         &mut app,
-        MosaicoSlotInput::CameraFrame(Handle::new(cam_tex)),
+        MosaicoSlotInput::CameraFrame(cam_h1.clone()),
     );
     assert_eq!(dev.slots().camera_frame_seq(), 1);
     assert_eq!(dev.slots().camera_token(), CAMERA_TEXTURE_TOKEN);
+    let cam_entity = app.world.find_by_id("cam").expect("cam Image widget");
+    assert!(
+        matches!(
+            &app.world.get::<Image>(cam_entity).expect("cam Image").src,
+            ImageSource::Handle(h) if h.ptr_eq(&cam_h1)
+        ),
+        "frame 1 must bind zero-copy ImageSource::Handle directly"
+    );
+
+    // Multi-frame update replaces bound handle seamlessly.
+    let cam_h2 =
+        Handle::new(Texture::from_static(&CAM_PIXELS_2, 4, 4, ColorFormat::RGBA8888).unwrap());
+    MosaicoPlugin::<FullRecordingBackend>::dispatch_slot_input(
+        &mut app,
+        MosaicoSlotInput::CameraFrame(cam_h2.clone()),
+    );
+    assert_eq!(dev.slots().camera_frame_seq(), 2);
+    assert!(
+        matches!(
+            &app.world.get::<Image>(cam_entity).expect("cam Image").src,
+            ImageSource::Handle(h) if h.ptr_eq(&cam_h2)
+        ),
+        "frame 2 must update ImageSource::Handle to new frame"
+    );
+
+    // Late-mounted Image widget binds latest handle automatically on app.step().
+    let mut late_img = Image::default();
+    late_img.src = ImageSource::from(CAMERA_TEXTURE_TOKEN);
+    let late_cam = app.world.spawn((late_img,));
+    app.step();
+    assert!(
+        matches!(
+            &app.world.get::<Image>(late_cam).expect("late cam").src,
+            ImageSource::Handle(h) if h.ptr_eq(&cam_h2)
+        ),
+        "late-mounted camera Image must sync on next tick"
+    );
+
+    // Turning camera_active off releases MosaicoCameraFeed handle and restores token.
+    dev.slots().set_camera_active(false);
+    app.step();
     assert!(
         app.world
             .resource::<MosaicoCameraFeed>()
             .and_then(MosaicoCameraFeed::latest)
-            .is_some()
+            .is_none(),
+        "stopping camera must drop retained texture handle"
     );
-    let cam_entity = app.world.find_by_id("cam").expect("cam Image widget");
-    assert!(app.world.get::<Image>(cam_entity).is_some());
+    assert!(matches!(
+        &app.world.get::<Image>(cam_entity).expect("cam Image").src,
+        ImageSource::Texture(tok) if tok.as_ref() == CAMERA_TEXTURE_TOKEN
+    ));
 
     // 5. Outbound hardware controls: LED, mic listening/record/play, slot RGB/camera, and DeepSleep power-off.
+    backend.clear();
     dev.board().set_led(true);
     dev.mic().start_recording();
     dev.mic().play_recording(Fixed::from_ratio(3, 2));
