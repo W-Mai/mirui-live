@@ -199,6 +199,11 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
         assert_eq!(db.update(0, 0), (4, 0x16, false));
     }
     assert_eq!(db.update(0, 0), (0, 0, true));
+    // Empty -> Empty stays stable (`changed == false`).
+    assert_eq!(db.update(0, 0), (0, 0, false));
+    // Direct A -> B hot-swap latches immediately with `changed == true`.
+    assert_eq!(db.update(7, 0x07), (7, 0x07, true));
+    assert_eq!(db.update(4, 0x16), (4, 0x16, true));
 
     // WS2812 GRB scaling & ESP32-S31 LDR normalization (both P-side odd & N-side even channels).
     assert_eq!(scale_ws2812_grb(255, 128, 64, 255), [128, 255, 64]);
@@ -227,23 +232,81 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     assert_eq!(nec[32], (560, 560)); // !cmd bit 7 = 0
     assert_eq!(nec[33], (560, 560)); // stop pulse
 
-    // Camera YUV -> RGB565 & 4x4 downsamplers.
+    // Camera YUV -> RGB565: luma endpoints, BT.601 chroma sign, and per-channel 0..255 clamping.
     assert_eq!(u16::from_le_bytes(yuv_to_rgb565_le(16, 128, 128)), 0x0000); // black
     assert_eq!(u16::from_le_bytes(yuv_to_rgb565_le(235, 128, 128)), 0xFFFF); // white
+    // (0, 0, 0): R & B underflow to 0, G = 135 -> (135 & 0xFC) << 3 = 0x0420.
+    assert_eq!(u16::from_le_bytes(yuv_to_rgb565_le(0, 0, 0)), 0x0420);
+    // (128, 0, 0): R & B underflow <0 -> clamped to 0, G overflows >255 -> clamped to 255 (63).
+    let g_max = u16::from_le_bytes(yuv_to_rgb565_le(128, 0, 0));
+    assert_eq!(g_max, 0x07E0);
+    // (0, 255, 255): G underflows <0 -> clamped to 0, while R & B stay positive.
+    let g_min = u16::from_le_bytes(yuv_to_rgb565_le(0, 255, 255));
+    assert_eq!((g_min >> 5) & 0x3F, 0);
+    assert!((g_min >> 11) > 16 && (g_min & 0x1F) > 16);
+    // (255, 255, 255): R & B overflow >255 -> clamped to 31, G stays mid-scale.
+    let rb_max = u16::from_le_bytes(yuv_to_rgb565_le(255, 255, 255));
+    assert_eq!(rb_max >> 11, 31);
+    assert_eq!(rb_max & 0x1F, 31);
+    let red_px = u16::from_le_bytes(yuv_to_rgb565_le(81, 90, 240));
+    assert!((red_px >> 11) >= 28 && ((red_px >> 5) & 0x3F) <= 4 && (red_px & 0x1F) <= 2);
+    let green_px = u16::from_le_bytes(yuv_to_rgb565_le(145, 54, 34));
+    assert!((green_px >> 11) <= 2 && ((green_px >> 5) & 0x3F) >= 56 && (green_px & 0x1F) <= 2);
+    let blue_px = u16::from_le_bytes(yuv_to_rgb565_le(41, 240, 110));
+    assert!((blue_px >> 11) <= 2 && ((blue_px >> 5) & 0x3F) <= 4 && (blue_px & 0x1F) >= 28);
+
+    // Non-uniform 4-quadrant spatial stride verification for UYVY and RGB565 4x4 downsamplers:
+    // TL=(0..320,0..240) white, TR=(320..640,0..240) red, BL=(0..320,240..480) green, BR=(320..640,240..480) blue.
     let mut src_uyvy = vec![0u8; 640 * 480 * 2];
-    for chunk in src_uyvy.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&[128, 235, 128, 235]); // white UYVY
+    for y in 0..480usize {
+        for x_pair in 0..320usize {
+            let quad = match (y >= 240, x_pair >= 160) {
+                (false, false) => [128u8, 235, 128, 235], // TL: white
+                (false, true) => [90, 81, 240, 81],       // TR: red (U=90, Y=81, V=240, Y=81)
+                (true, false) => [54, 145, 34, 145],      // BL: green
+                (true, true) => [240, 41, 110, 41],       // BR: blue
+            };
+            let off = (y * 640 + x_pair * 2) * 2;
+            src_uyvy[off..off + 4].copy_from_slice(&quad);
+        }
     }
     let mut dst_cam = vec![0u8; 160 * 120 * 2];
     downsample_uyvy_640x480_to_rgb565_160x120(&src_uyvy, &mut dst_cam);
-    assert!(
-        dst_cam
-            .chunks_exact(2)
-            .all(|p| u16::from_le_bytes([p[0], p[1]]) == 0xFFFF)
-    );
-    let src_rgb565 = vec![0x1F, 0xF8].repeat(640 * 480);
+    let px_at = |buf: &[u8], x: usize, y: usize| {
+        let i = (y * 160 + x) * 2;
+        u16::from_le_bytes([buf[i], buf[i + 1]])
+    };
+    assert_eq!(px_at(&dst_cam, 10, 10), 0xFFFF); // TL white
+    assert_eq!(px_at(&dst_cam, 120, 10), red_px); // TR red
+    assert_eq!(px_at(&dst_cam, 10, 90), green_px); // BL green
+    assert_eq!(px_at(&dst_cam, 120, 90), blue_px); // BR blue
+
+    let mut src_rgb565 = vec![0u8; 640 * 480 * 2];
+    for y in 0..480usize {
+        for x in 0..640usize {
+            let color: [u8; 2] = match (y >= 240, x >= 320) {
+                (false, false) => [0xFF, 0xFF],
+                (false, true) => [0x00, 0xF8],
+                (true, false) => [0xE0, 0x07],
+                (true, true) => [0x1F, 0x00],
+            };
+            let off = (y * 640 + x) * 2;
+            src_rgb565[off..off + 2].copy_from_slice(&color);
+        }
+    }
     downsample_rgb565_640x480_to_160x120(&src_rgb565, &mut dst_cam);
-    assert!(dst_cam.chunks_exact(2).all(|p| p == [0x1F, 0xF8]));
+    assert_eq!(px_at(&dst_cam, 10, 10), 0xFFFF);
+    assert_eq!(px_at(&dst_cam, 120, 10), 0xF800);
+    assert_eq!(px_at(&dst_cam, 10, 90), 0x07E0);
+    assert_eq!(px_at(&dst_cam, 120, 90), 0x001F);
+
+    // Short-slice guard tests must return cleanly without panicking or corrupting dst.
+    let mut sentinel = vec![0xA5u8; 32];
+    downsample_uyvy_640x480_to_rgb565_160x120(&src_uyvy[..100], &mut dst_cam);
+    downsample_uyvy_640x480_to_rgb565_160x120(&src_uyvy, &mut sentinel);
+    downsample_rgb565_640x480_to_160x120(&src_rgb565[..100], &mut dst_cam);
+    downsample_rgb565_640x480_to_160x120(&src_rgb565, &mut sentinel);
+    assert!(sentinel.iter().all(|&b| b == 0xA5));
 
     // Single-bit corruption must be rejected.
     let mut bad = img;

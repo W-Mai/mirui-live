@@ -631,7 +631,7 @@ fn main() -> ! {
         (i2c, rec, slot_bus, Some(led), Some(codec_pwr))
     } else {
         // v1.2 ties CODEC_3V3 to VCC_3V3, uses GPIO56/GPIO3 for onboard I2C0, and dedicates
-        // I2C1 (GPIO0/GPIO1) to the left/right 2x10P magnetic expansion slots.
+        // I2C1 (GPIO0/GPIO1) to the left/right 2x10P pin-header expansion slots.
         let (raw_i2c, rec) = init_i2c0(
             peripherals.I2C0,
             peripherals.GPIO56.degrade(),
@@ -840,6 +840,7 @@ fn main() -> ! {
     let mut last_wall_ns = clock_ns();
     let mut paced_ns = last_wall_ns;
     let mut prev_presented = false;
+    let mut prev_suspended = false;
 
     let idle_delay = Delay::new();
     loop {
@@ -883,8 +884,13 @@ fn main() -> ! {
         }
 
         // Poll onboard sensors (BMI270 / BQ27220 / dual BMM150), live mic spectrum, and
-        // Tier 3 magnetic expansion slots (rotary/D-pad -> standard mirui input events).
-        if !preview.app_mut().is_suspended() {
+        // Tier 3 2x10P pin-header expansion slots (rotary/touch/camera -> standard mirui events).
+        let is_suspended = preview.app_mut().is_suspended();
+        if is_suspended != prev_suspended {
+            prev_suspended = is_suspended;
+            subboards.borrow_mut().set_suspended(is_suspended);
+        }
+        if !is_suspended {
             if let Some(gesture) = sensors.poll(&mut telemetry) {
                 match gesture {
                     ImuGesture::Shake { intensity } => {

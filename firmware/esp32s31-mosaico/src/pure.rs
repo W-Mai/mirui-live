@@ -429,11 +429,11 @@ pub fn extract_eeprom_board_name(raw: &[u8]) -> &str {
     core::str::from_utf8(&field[..end]).unwrap_or("").trim()
 }
 
-/// Magnetic pogo-pin slot debouncer with 5-miss detach hysteresis (2.5 s at 2 Hz).
+/// 2x10P pin-header expansion slot debouncer with 5-miss detach hysteresis (2.5 s at 2 Hz).
 ///
 /// - Any valid module detection latches immediately and clears the absence streak.
 /// - Transient I2C NACKs while attached require `ABSENT_THRESHOLD` consecutive misses
-///   before declaring the slot empty, eliminating pogo-pin flicker.
+///   before declaring the slot empty, eliminating hot-plug flicker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotDebouncer<K: Copy + Eq> {
     stable_kind: K,

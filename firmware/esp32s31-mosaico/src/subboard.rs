@@ -13,8 +13,8 @@
 //!   * 2x Capacitive Touch & Key Pads (`KEY_L`/`KEY_R`):
 //!     - `H2`: `GPIO13` (`LP_TOUCH CH7`) / `GPIO12` (`LP_TOUCH CH6`)
 //!     - `H1`: `GPIO11` (`LP_TOUCH CH5`) / `GPIO10` (`LP_TOUCH CH4`)
-//!     Driven by ESP32-S31's hardware `LP_TOUCH` v3 peripheral (detects both bare-finger
-//!     capacitive touches AND mechanical key-to-GND presses on shared pads!).
+//!       Driven by ESP32-S31's hardware `LP_TOUCH` v3 peripheral (detects both bare-finger
+//!       capacitive touches AND mechanical key-to-GND presses on shared pads).
 //!   * IR NEC 38 kHz Transmitter (AO3400A MOSFET): `GPIO48` (`H2`) / `GPIO47` (`H1`) via RMT
 //!   * AS312 PIR Motion Sensor (active-high): `GPIO4` (`H2`) / `GPIO5` (`H1`)
 //!   * GL5506 Photoresistor (LDR): `GPIO53` (`ADC2_CH3`, P-side, `H2`) /
@@ -163,11 +163,12 @@ impl SlotBus {
 /// Apply ESP-IDF's exact 3-step `adc_ll_enable_refgen()` startup sequence on ESP32-S31.
 ///
 /// Upstream `esp-hal` (`src/analog/adc/s31.rs`) sets `rtc_pre_charge = 1` simultaneously with
-/// `rtc_xpd_refgen = 1` and leaves it asserted, which shorts the SAR reference generator and
-/// causes single-ended conversions to read `0`. Running this sequence after `Adc::new` puts the
-/// refgen into its normal idle-on state (`xpd = 1, pre_charge = 0, ref_delay = 1`).
+/// `rtc_xpd_refgen = 1` and leaves it asserted on every `Adc::read_blocking()`, shorting the
+/// SAR reference generator. Running this once after `Adc::new` puts refgen into its normal
+/// active state (`xpd = 1, pre_charge = 0, ref_delay = 1`), and [`s31_adc_oneshot`] performs
+/// conversions directly without re-asserting `rtc_pre_charge`.
 fn fix_s31_adc_refgen() {
-    // SAFETY: `ADC` (`0x2081_5000`) refgen control is only mutated from Core 0 here.
+    // SAFETY: `ADC` (`0x2081_5000`) refgen control is exclusively owned by `SubboardManager` on Core 0.
     let adc = unsafe { esp32s31::ADC::steal() };
     let r = adc.ref_control().read();
     if r.rtc_xpd_refgen().bit_is_set()
@@ -206,6 +207,95 @@ fn fix_s31_adc_refgen() {
     delay.delay_micros(2);
 }
 
+/// Direct bounded oneshot SAR ADC read on ESP32-S31 preserving `rtc_pre_charge = 0`.
+///
+/// Mirrors `esp-hal/src/analog/adc/s31.rs` pattern/trigger/poll registers without calling
+/// `esp-hal`'s buggy `enable_refgen()`, avoiding both shorted-refgen readings and a 600 µs
+/// Core 0 busy-wait on every 5 Hz poll.
+fn s31_adc_oneshot(unit2: bool, channel: u8) -> Option<u16> {
+    const ADC_DATA_MASK: u32 = 0x1_FFFF;
+    const FORCE_XPD_SAR_PU: u8 = 3;
+    const TRIGGER_MODE_SW: u8 = 2;
+    const TRIGGER_MODE_OFF: u8 = 0;
+
+    fix_s31_adc_refgen();
+    // SAFETY: `ADC1`/`ADC2` peripheral guards are held by `SubboardManager` on Core 0 and no
+    // other core or interrupt accesses `APB_SARADC` (`esp32s31::ADC`).
+    let adc = unsafe { esp32s31::ADC::steal() };
+    adc.ctrl2().modify(|_, w| w.timer_en().clear_bit());
+    adc.ctrl0()
+        .modify(|_, w| unsafe { w.xpd_sar1_force().bits(FORCE_XPD_SAR_PU) });
+    adc.ctrl1()
+        .modify(|_, w| unsafe { w.xpd_sar2_force().bits(FORCE_XPD_SAR_PU) });
+
+    let entry = (u32::from(channel & 0xF) << 2) << 18;
+    if !unit2 {
+        adc.ctrl0().modify(|_, w| {
+            w.sar1_continue_mode_en()
+                .clear_bit()
+                .sar1_trigger_stop()
+                .set_bit()
+        });
+        adc.ctrl0()
+            .modify(|_, w| unsafe { w.sar1_patt_type().set_bit().sar1_patt_len().bits(0) });
+        adc.sar1_patt_tab1()
+            .write(|w| unsafe { w.sar1_patt_tab1().bits(entry) });
+        adc.ctrl0().modify(|_, w| w.sar1_patt_p_clear().set_bit());
+        adc.ctrl0().modify(|_, w| w.sar1_patt_p_clear().clear_bit());
+        adc.int_clr().write(|w| w.sar1_done().clear_bit_by_one());
+        adc.ctrl0()
+            .modify(|_, w| unsafe { w.sar1_trigger_mode().bits(TRIGGER_MODE_SW) });
+        adc.ctrl0().modify(|_, w| w.sar1_trigger_start().set_bit());
+
+        let mut done = false;
+        for _ in 0..10_000 {
+            if adc.int_raw().read().sar1_done().bit_is_set() {
+                done = true;
+                break;
+            }
+        }
+        let val = done.then(|| {
+            (adc.sar1_data_status().read().apb_saradc1_data().bits() & ADC_DATA_MASK) as u16
+        });
+        adc.int_clr().write(|w| w.sar1_done().clear_bit_by_one());
+        adc.ctrl0()
+            .modify(|_, w| unsafe { w.sar1_trigger_mode().bits(TRIGGER_MODE_OFF) });
+        val
+    } else {
+        adc.ctrl1().modify(|_, w| {
+            w.sar2_continue_mode_en()
+                .clear_bit()
+                .sar2_trigger_stop()
+                .set_bit()
+        });
+        adc.ctrl1()
+            .modify(|_, w| unsafe { w.sar2_patt_type().set_bit().sar2_patt_len().bits(0) });
+        adc.sar2_patt_tab1()
+            .write(|w| unsafe { w.sar2_patt_tab1().bits(entry) });
+        adc.ctrl1().modify(|_, w| w.sar2_patt_p_clear().set_bit());
+        adc.ctrl1().modify(|_, w| w.sar2_patt_p_clear().clear_bit());
+        adc.int_clr().write(|w| w.sar2_done().clear_bit_by_one());
+        adc.ctrl1()
+            .modify(|_, w| unsafe { w.sar2_trigger_mode().bits(TRIGGER_MODE_SW) });
+        adc.ctrl1().modify(|_, w| w.sar2_trigger_start().set_bit());
+
+        let mut done = false;
+        for _ in 0..10_000 {
+            if adc.int_raw().read().sar2_done().bit_is_set() {
+                done = true;
+                break;
+            }
+        }
+        let val = done.then(|| {
+            (adc.sar2_data_status().read().apb_saradc2_data().bits() & ADC_DATA_MASK) as u16
+        });
+        adc.int_clr().write(|w| w.sar2_done().clear_bit_by_one());
+        adc.ctrl1()
+            .modify(|_, w| unsafe { w.sar2_trigger_mode().bits(TRIGGER_MODE_OFF) });
+        val
+    }
+}
+
 /// Direct ESP32-S31 `LP_TOUCH` v3 capacitive touch controller for Interaction `TOUCH & KEY` pads.
 ///
 /// Mirrors Espressif `esp_hal_touch_sens/esp32s31/include/hal/touch_sensor_ll.h` +
@@ -241,10 +331,10 @@ impl LpTouchPads {
                 .touch_status_clr()
                 .set_bit()
         });
-        touch.int_clr().write(|w| unsafe { w.bits(0x3F) });
-        for idx in 0..4usize {
+        touch.int_clr().write(|w| unsafe { w.bits(0x7F) });
+        for (idx, slot) in self.active_since_ms.iter_mut().enumerate() {
             if (mask & (1u16 << (idx + 4))) != 0 {
-                self.active_since_ms[idx] = None;
+                *slot = None;
             }
         }
     }
@@ -264,18 +354,18 @@ impl LpTouchPads {
         // re-sync its hardware IIR benchmark so the pad cannot stay permanently stuck.
         let active = self.active_channels();
         let mut stale_mask = 0u16;
-        for idx in 0..4usize {
+        for (idx, slot) in self.active_since_ms.iter_mut().enumerate() {
             let bit = 1u16 << (idx + 4);
             if (active & bit) != 0 {
-                match self.active_since_ms[idx] {
+                match *slot {
                     Some(since) if now.saturating_sub(since) >= 6_000 => {
                         stale_mask |= bit;
                     }
-                    None => self.active_since_ms[idx] = Some(now),
+                    None => *slot = Some(now),
                     _ => {}
                 }
             } else {
-                self.active_since_ms[idx] = None;
+                *slot = None;
             }
         }
         if stale_mask != 0 {
@@ -427,7 +517,7 @@ impl LpTouchPads {
                 .touch_status_clr()
                 .set_bit()
         });
-        touch.int_clr().write(|w| unsafe { w.bits(0x3F) });
+        touch.int_clr().write(|w| unsafe { w.bits(0x7F) });
         // ~15 ms interval on 136 kHz LP RC_SLOW_CLK (~65 Hz scan rate; prevents 20 ms QSPI
         // bursts from pulling the benchmark down while keeping ~30 ms finger response).
         pmu.touch_pwr_ctrl()
@@ -607,13 +697,14 @@ pub struct SubboardManager {
     right_gpio: SlotGpioInputs,
     touch_pads: LpTouchPads,
     adc1: Option<Adc<'static, ADC1<'static>, Blocking>>,
-    right_ldr: AdcPin<GPIO46<'static>, ADC1<'static>>,
+    _right_ldr: AdcPin<GPIO46<'static>, ADC1<'static>>,
     adc2: Option<Adc<'static, ADC2<'static>, Blocking>>,
     left_ldr: AdcPin<GPIO53<'static>, ADC2<'static>>,
     /// Camera supplemental Flash LED (`GPIO34`, open-drain active-low: HIGH = OFF, LOW = ON).
     cam_flash: Output<'static>,
     /// Live 8-bit DVP camera driver (`H2` left slot only).
     camera: DvpCamera,
+    suspended: bool,
     left: SlotDebouncer<SlotModuleKind>,
     right: SlotDebouncer<SlotModuleKind>,
     last_probe_ms: u64,
@@ -715,11 +806,12 @@ impl SubboardManager {
             right_gpio,
             touch_pads: LpTouchPads::new(),
             adc1,
-            right_ldr,
+            _right_ldr: right_ldr,
             adc2,
             left_ldr,
             cam_flash,
             camera,
+            suspended: false,
             left: SlotDebouncer::new(SlotModuleKind::Empty),
             right: SlotDebouncer::new(SlotModuleKind::Empty),
             last_probe_ms: 0,
@@ -844,14 +936,59 @@ impl SubboardManager {
         }
     }
 
+    /// Suspend or resume expansion-slot peripherals cleanly when the host enters/leaves
+    /// `PowerLevel::Standby` or `PowerLevel::DeepSleep` (stops DVP camera, extinguishes
+    /// `CAM_FLASH`, pauses `LP_TOUCH`, and blanks WS2812 LEDs while sleeping).
+    pub fn set_suspended(&mut self, suspended: bool) {
+        if self.suspended == suspended {
+            return;
+        }
+        self.suspended = suspended;
+        if suspended {
+            self.cam_flash.set_high();
+            let (lk, _) = self.left.current();
+            let (rk, _) = self.right.current();
+            let mut reset = Flex::new(self.left_ldr.pin.reborrow());
+            let mut pwdn = Flex::new(self.left_ir_or_pwdn.reborrow());
+            self.camera.stop(
+                &mut reset,
+                &mut pwdn,
+                &mut self.left_addr_sel,
+                lk == SlotModuleKind::Camera,
+            );
+            self.touch_pads.configure_mask(0);
+            if let Some(count) = Self::led_count_for(lk) {
+                self.transmit_ws2812_on_slot(true, count, [0, 0, 0]);
+            }
+            if let Some(count) = Self::led_count_for(rk) {
+                self.transmit_ws2812_on_slot(false, count, [0, 0, 0]);
+            }
+        } else {
+            self.apply_slot_pin_modes();
+            self.led_dirty = true;
+            self.flush_ws2812_if_needed();
+        }
+    }
+
     fn apply_slot_pin_modes(&mut self) {
         let (lk, _) = self.left.current();
         let (rk, _) = self.right.current();
 
+        // Float `GPIO15` (`left_ws2812` / `DVP_D1`) whenever `H2` is not an LED/Interaction board
+        // so `Empty` or idle `Camera` never holds `GPIO15` push-pull LOW across hot-plugs.
+        if lk != SlotModuleKind::Interaction && lk != SlotModuleKind::LedMatrix {
+            let mut d1 = Flex::new(self.left_ws2812.reborrow());
+            d1.set_output_enable(false);
+            d1.apply_input_config(&InputConfig::default().with_pull(Pull::None));
+            d1.set_input_enable(
+                lk == SlotModuleKind::Camera && self.slot_ctl.camera_active && !self.suspended,
+            );
+        }
+
         // 1. Configure shared GPIO pin modes for both slots.
         if lk == SlotModuleKind::Interaction {
             self.left_gpio.set_mode_interaction();
-        } else if lk == SlotModuleKind::Camera && self.slot_ctl.camera_active {
+        } else if lk == SlotModuleKind::Camera && self.slot_ctl.camera_active && !self.suspended {
             // Pause LP_TOUCH before DVP starts clocking so 12 MHz crosstalk on adjacent
             // `GPIO12/13` (`DVP_D5/D7`) cannot induce ghost touches on `GPIO11` (`TOUCH_CH5`).
             self.touch_pads.configure_mask(0);
@@ -868,20 +1005,13 @@ impl SubboardManager {
 
         // 2. Camera streaming & supplemental Flash LED (`GPIO34`, active-low open-drain).
         if lk == SlotModuleKind::Camera {
-            if self.slot_ctl.camera_flash {
+            if self.slot_ctl.camera_flash && !self.suspended {
                 self.cam_flash.set_low();
             } else {
                 self.cam_flash.set_high();
             }
-            if self.slot_ctl.camera_active {
+            if self.slot_ctl.camera_active && !self.suspended {
                 if !self.camera.is_streaming() {
-                    // Prepare `GPIO15` (`DVP_D1`) as floating input before starting camera.
-                    {
-                        let mut d1 = Flex::new(self.left_ws2812.reborrow());
-                        d1.set_output_enable(false);
-                        d1.apply_input_config(&InputConfig::default().with_pull(Pull::None));
-                        d1.set_input_enable(true);
-                    }
                     let mut reset = Flex::new(self.left_ldr.pin.reborrow());
                     let mut pwdn = Flex::new(self.left_ir_or_pwdn.reborrow());
                     let _ = self.camera.start(
@@ -890,6 +1020,10 @@ impl SubboardManager {
                         &mut pwdn,
                         &mut self.left_addr_sel,
                     );
+                    if !self.camera.is_streaming() {
+                        // Failed camera probe: revert shared DVP pins to pure floating state.
+                        self.left_gpio.set_mode_floating();
+                    }
                 }
             } else {
                 let mut reset = Flex::new(self.left_ldr.pin.reborrow());
@@ -914,9 +1048,9 @@ impl SubboardManager {
             }
         }
 
-        // 3. Enable LP_TOUCH strictly on mounted Interaction slot(s) whenever DVP is idle.
+        // 3. Enable LP_TOUCH strictly on mounted Interaction slot(s) whenever awake and DVP is idle.
         let mut touch_mask = 0u16;
-        if !self.camera.is_streaming() {
+        if !self.suspended && !self.camera.is_streaming() {
             if lk == SlotModuleKind::Interaction {
                 touch_mask |= (1 << TOUCH_CH_H2_KEY_L) | (1 << TOUCH_CH_H2_KEY_R);
             }
@@ -986,8 +1120,7 @@ impl SubboardManager {
             let mut ch = ch.with_pin(pin);
             let iter = frame
                 .iter()
-                .map(|&(hi, lo)| PulseCode::new(Level::High, hi, Level::Low, lo))
-                .chain(core::iter::once(PulseCode::end_marker()));
+                .map(|&(hi, lo)| PulseCode::new(Level::High, hi, Level::Low, lo));
             let _ = ch.transmit_iter(iter);
         }
     }
@@ -1137,19 +1270,19 @@ impl SubboardManager {
                 }
             }
 
-            // Sample GL5506 photoresistor (LDR) at 5 Hz (4-sample average + 4-tap IIR filter).
+            // Sample GL5506 photoresistor (LDR) at 5 Hz (4-sample average + 4-tap IIR filter)
+            // via direct ESP32-S31 oneshot reads (preserves `rtc_pre_charge = 0`, 0 µs refgen stall).
             if now.saturating_sub(self.last_ldr_ms) >= 200 {
                 self.last_ldr_ms = now;
-                fix_s31_adc_refgen();
                 let mut sum: u32 = 0;
                 let mut count: u32 = 0;
                 let mut n_side = false;
                 if right_interact {
                     // `GPIO46` = `ADC1_CH4` (even channel -> N-side differential input).
                     n_side = true;
-                    if let Some(adc1) = self.adc1.as_mut() {
+                    if self.adc1.is_some() {
                         for _ in 0..4 {
-                            if let Ok(raw) = adc1.read_blocking(&mut self.right_ldr) {
+                            if let Some(raw) = s31_adc_oneshot(false, 4) {
                                 sum += u32::from(raw);
                                 count += 1;
                             }
@@ -1157,17 +1290,17 @@ impl SubboardManager {
                     }
                 } else if left_interact {
                     // `GPIO53` = `ADC2_CH3` (odd channel -> P-side differential input).
-                    if let Some(adc2) = self.adc2.as_mut() {
+                    if self.adc2.is_some() {
                         for _ in 0..4 {
-                            if let Ok(raw) = adc2.read_blocking(&mut self.left_ldr) {
+                            if let Some(raw) = s31_adc_oneshot(true, 3) {
                                 sum += u32::from(raw);
                                 count += 1;
                             }
                         }
                     }
                 }
-                if count > 0 {
-                    let avg = (sum / count) as u16;
+                if let Some(avg_u32) = sum.checked_div(count) {
+                    let avg = avg_u32 as u16;
                     self.last_ldr_raw = avg;
                     let target_q8 = i32::from(normalize_s31_ldr_adc(avg, n_side)) << 8;
                     if !self.ldr_filter_valid {
@@ -1269,6 +1402,15 @@ impl SubboardManager {
     fn probe_slots(&mut self) -> bool {
         let cur_l = self.left.current();
         let (lk, lid) = self.probe_slot_smart(EEPROM_LEFT_ADDR, cur_l);
+        // Hot-unplug / swap electrical guard: if Camera misses even one EEPROM presence poll,
+        // release `GPIO48` (`CAM_PWDN` / `H2` IR MOSFET gate) and `GPIO53` (`CAM_RESET`)
+        // immediately so swapping to an Interaction module cannot bias its IR LED ON.
+        if cur_l.0 == SlotModuleKind::Camera && lk != SlotModuleKind::Camera {
+            let mut reset = Flex::new(self.left_ldr.pin.reborrow());
+            let mut pwdn = Flex::new(self.left_ir_or_pwdn.reborrow());
+            self.camera
+                .stop(&mut reset, &mut pwdn, &mut self.left_addr_sel, false);
+        }
         let (_, _, l_changed) = self.left.update(lk, lid);
 
         let cur_r = self.right.current();

@@ -7,9 +7,10 @@
 //! - Uses onboard 24 MHz module oscillator (`LCD_CAM` DVP 8-bit slave mode, `VhdeMode::De`,
 //!   `EofMode::VsyncSignal`) + `DMA_AXI_CH1` into a single pre-carved 128-byte-aligned PSRAM
 //!   buffer (`640 * 480 * 2 + 128` B, zero per-frame heap allocation).
-//! - Temporarily disables the `USB_SERIAL_JTAG` pad while streaming so `GPIO33` (`DVP_D2`)
-//!   is clean (without affecting `USB_OTG_HS`), releases `GPIO14` (`DVP_D4`) as input while
-//!   active (Camera AT24C02 is internally fixed at `0x50`), and restores all pins on stop.
+//! - Ensures the unused `USB_SERIAL_JTAG` pad stays disabled so `GPIO33` (`DVP_D2`) and
+//!   `GPIO34` (`CAM_FLASH`, `USJ_DP`) stay under pure GPIO/DVP control (without affecting
+//!   `USB_OTG_HS`), releases `GPIO14` (`DVP_D4`) as input while streaming (Camera AT24C02 is
+//!   internally fixed at `0x50`), and restores `GPIO14` on stop.
 //! - Downsamples each complete VSYNC-aligned `640x480` capture by 4x4 into alternating
 //!   double-buffered `160x120` native LE `RGB565` `SharedTexturePixels` (`Handle<Texture>`),
 //!   publishing zero-copy frames straight into `MosaicoPlugin`.
@@ -460,7 +461,6 @@ pub struct DvpCamera {
     dma_state: DmaState,
     sensor: CameraSensorKind,
     streaming: bool,
-    usj_pad_saved: bool,
     arm_ms: u64,
     frames_ok: u32,
     frames_partial: u32,
@@ -513,7 +513,6 @@ impl DvpCamera {
             dma_state: DmaState::Idle(camera, dma_buf),
             sensor: CameraSensorKind::None,
             streaming: false,
-            usj_pad_saved: false,
             arm_ms: 0,
             frames_ok: 0,
             frames_partial: 0,
@@ -547,18 +546,13 @@ impl DvpCamera {
         }
     }
 
-    fn set_usj_pad_for_dvp(&mut self, disable: bool) {
+    fn disable_usj_pad_for_dvp() {
         // SAFETY: `USB_DEVICE` (`0x2039_1000`) is the built-in USB Serial/JTAG controller,
-        // unused by our `USB_OTG_HS` link; disabling its pad frees `GPIO33` (`DVP_D2`)
-        // matching Espressif `mosaico_camera.c`.
+        // unused by our `USB_OTG_HS` link. Keeping its pad permanently disabled guarantees
+        // `GPIO33` (`DVP_D2`) and `GPIO34` (`CAM_FLASH` / `USJ_DP`) remain pure GPIO/DVP pins.
         let usj = unsafe { esp32s31::USB_DEVICE::steal() };
-        if disable {
-            self.usj_pad_saved = usj.conf0().read().usb_pad_enable().bit_is_set();
-            usj.int_ena().write(|w| unsafe { w.bits(0) });
-            usj.conf0().modify(|_, w| w.usb_pad_enable().clear_bit());
-        } else if self.usj_pad_saved {
-            usj.conf0().modify(|_, w| w.usb_pad_enable().set_bit());
-        }
+        usj.int_ena().write(|w| unsafe { w.bits(0) });
+        usj.conf0().modify(|_, w| w.usb_pad_enable().clear_bit());
     }
 
     fn clear_axi_ch1_eof() {
@@ -709,8 +703,8 @@ impl DvpCamera {
         addr_d4_pin.apply_input_config(&InputConfig::default().with_pull(Pull::None));
         addr_d4_pin.set_input_enable(true);
 
-        // Free `GPIO33` (`DVP_D2`) from the built-in USB Serial/JTAG PHY.
-        self.set_usj_pad_for_dvp(true);
+        // Ensure `GPIO33` (`DVP_D2`) and `GPIO34` (`CAM_FLASH`) stay detached from USB Serial/JTAG.
+        Self::disable_usj_pad_for_dvp();
 
         // Exact `mosaico_camera.c` board-level power-on reset sequence:
         //   RESET=0, PWDN=1 (12 ms) -> PWDN=0 (22 ms) -> RESET=1 (22 ms).
@@ -732,7 +726,6 @@ impl DvpCamera {
         if sensor == CameraSensorKind::None {
             pwdn_pin.set_high();
             reset_pin.set_low();
-            self.set_usj_pad_for_dvp(false);
             self.restore_addr_d4(addr_d4_pin);
             return CameraSensorKind::None;
         }
@@ -743,7 +736,6 @@ impl DvpCamera {
         if self.textures.is_none() {
             pwdn_pin.set_high();
             reset_pin.set_low();
-            self.set_usj_pad_for_dvp(false);
             self.restore_addr_d4(addr_d4_pin);
             return CameraSensorKind::None;
         }
@@ -811,10 +803,7 @@ impl DvpCamera {
                 self.dma_state = other;
             }
         }
-        if self.streaming {
-            self.streaming = false;
-            self.set_usj_pad_for_dvp(false);
-        }
+        self.streaming = false;
         if keep_camera_sleep_pins {
             pwdn_pin.apply_output_config(&OutputConfig::default());
             pwdn_pin.set_high();
@@ -865,9 +854,10 @@ impl DvpCamera {
         self.last_rx_bytes = rx_bytes;
 
         let mut published = None;
+        let has_dma_err = (int_flags & 0b1010) != 0; // `in_err_eof` (bit 1) or `in_dscr_err` (bit 3)
         if timed_out {
             self.frames_timeout = self.frames_timeout.wrapping_add(1);
-        } else if rx_bytes >= CAM_FRAME_BYTES {
+        } else if !has_dma_err && rx_bytes >= CAM_FRAME_BYTES {
             if let Some(tex) = self.textures.as_mut() {
                 let idx = tex.next_idx;
                 let src = &buf.as_slice()[..CAM_FRAME_BYTES];
