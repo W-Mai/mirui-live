@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use crate::pure::{
     MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, atan2_deg,
     co5300_brightness_reg, co5300_power_brightness, co5300_power_perceptual, crc16_modbus,
-    decode_kv_map, downsample_rgb565_640x480_ccw90_120x160,
-    downsample_uyvy_640x480_to_rgb565_ccw90_120x160, encode_ir_nec_frame, encode_kv_map,
+    decode_kv_map, downsample_rgb565_640x480_ccw90_160x160,
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160, encode_ir_nec_frame, encode_kv_map,
     es8311_volume_reg, extract_eeprom_board_name, is_gen_newer_or_eq, isqrt_u32,
     normalize_s31_ldr_adc, parse_aht30_sample, parse_mosaico_eeprom_v1, plan_mic_sync,
     scale_ws2812_grb, sht4x_crc8, yuv_to_rgb565_le,
@@ -256,62 +256,74 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     let blue_px = u16::from_le_bytes(yuv_to_rgb565_le(41, 240, 110));
     assert!((blue_px >> 11) <= 2 && ((blue_px >> 5) & 0x3F) <= 4 && (blue_px & 0x1F) >= 28);
 
-    // Non-uniform 4-quadrant spatial stride + 90° CCW rotation verification for UYVY & RGB565:
-    // Source (640x480): TL=white, TR=red, BL=green, BR=blue.
-    // After 90° CCW (left) into 120x160:
-    //   TL (dx<60, dy<80)   <- src TR (red)
-    //   TR (dx>=60, dy<80)  <- src BR (blue)
-    //   BL (dx<60, dy>=80)  <- src TL (white)
-    //   BR (dx>=60, dy>=80) <- src BL (green)
+    // Non-uniform 4-quadrant center-square (`x in 80..560`) + 90° CCW + odd/even UYVY luma test:
+    // Source center square (480x480): TL=white, TR=red, BL=green, BR=blue; outer sidebars (x<80 / x>=560)
+    // are filled with black to prove the 1:1 center crop strictly excludes them.
+    // After 90° CCW (left) into 160x160:
+    //   TL (dx<80, dy<80)   <- src center TR (red)
+    //   TR (dx>=80, dy<80)  <- src center BR (blue)
+    //   BL (dx<80, dy>=80)  <- src center TL (white)
+    //   BR (dx>=80, dy>=80) <- src center BL (green)
     let mut src_uyvy = vec![0u8; 640 * 480 * 2];
     for y in 0..480usize {
         for x_pair in 0..320usize {
-            let quad = match (y >= 240, x_pair >= 160) {
-                (false, false) => [128u8, 235, 128, 235], // src TL: white
-                (false, true) => [90, 81, 240, 81],       // src TR: red (U=90, Y=81, V=240, Y=81)
-                (true, false) => [54, 145, 34, 145],      // src BL: green
-                (true, true) => [240, 41, 110, 41],       // src BR: blue
+            let x = x_pair * 2;
+            let quad = if !(80..560).contains(&x) {
+                [128u8, 16, 128, 16] // cropped-out black margins
+            } else {
+                match (y >= 240, x >= 320) {
+                    (false, false) => [128u8, 235, 128, 235], // src center TL: white
+                    (false, true) => [90, 81, 240, 81],       // src center TR: red
+                    (true, false) => [54, 145, 34, 145],      // src center BL: green
+                    (true, true) => [240, 41, 110, 41],       // src center BR: blue
+                }
             };
-            let off = (y * 640 + x_pair * 2) * 2;
+            let off = (y * 640 + x) * 2;
             src_uyvy[off..off + 4].copy_from_slice(&quad);
         }
     }
-    let mut dst_cam = vec![0u8; 120 * 160 * 2];
-    downsample_uyvy_640x480_to_rgb565_ccw90_120x160(&src_uyvy, &mut dst_cam);
+    let mut dst_cam = vec![0u8; 160 * 160 * 2];
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut dst_cam);
     let px_at = |buf: &[u8], x: usize, y: usize| {
-        let i = (y * 120 + x) * 2;
+        let i = (y * 160 + x) * 2;
         u16::from_le_bytes([buf[i], buf[i + 1]])
     };
-    assert_eq!(px_at(&dst_cam, 10, 10), red_px); // dst TL <- src TR (red)
-    assert_eq!(px_at(&dst_cam, 90, 10), blue_px); // dst TR <- src BR (blue)
-    assert_eq!(px_at(&dst_cam, 10, 120), 0xFFFF); // dst BL <- src TL (white)
-    assert_eq!(px_at(&dst_cam, 90, 120), green_px); // dst BR <- src BL (green)
+    // Verify BOTH odd and even `dy` (testing both `Y0` and `Y1` within UYVY macropixels) and edges!
+    assert_eq!(px_at(&dst_cam, 0, 0), red_px); // dst top-left edge (`sx=557` odd!) <- src center TR
+    assert_eq!(px_at(&dst_cam, 10, 11), red_px); // even `sx`
+    assert_eq!(px_at(&dst_cam, 120, 10), blue_px); // dst TR <- src center BR
+    assert_eq!(px_at(&dst_cam, 0, 159), 0xFFFF); // dst bottom-left edge (`sx=80` even!) <- src center TL
+    assert_eq!(px_at(&dst_cam, 120, 120), green_px); // dst BR <- src center BL
 
     let mut src_rgb565 = vec![0u8; 640 * 480 * 2];
     for y in 0..480usize {
         for x in 0..640usize {
-            let color: [u8; 2] = match (y >= 240, x >= 320) {
-                (false, false) => [0xFF, 0xFF], // src TL: white
-                (false, true) => [0x00, 0xF8],  // src TR: red
-                (true, false) => [0xE0, 0x07],  // src BL: green
-                (true, true) => [0x1F, 0x00],   // src BR: blue
+            let color: [u8; 2] = if !(80..560).contains(&x) {
+                [0x00, 0x00] // cropped-out margins
+            } else {
+                match (y >= 240, x >= 320) {
+                    (false, false) => [0xFF, 0xFF], // src center TL: white
+                    (false, true) => [0x00, 0xF8],  // src center TR: red
+                    (true, false) => [0xE0, 0x07],  // src center BL: green
+                    (true, true) => [0x1F, 0x00],   // src center BR: blue
+                }
             };
             let off = (y * 640 + x) * 2;
             src_rgb565[off..off + 2].copy_from_slice(&color);
         }
     }
-    downsample_rgb565_640x480_ccw90_120x160(&src_rgb565, &mut dst_cam);
-    assert_eq!(px_at(&dst_cam, 10, 10), 0xF800); // dst TL <- src TR (red)
-    assert_eq!(px_at(&dst_cam, 90, 10), 0x001F); // dst TR <- src BR (blue)
-    assert_eq!(px_at(&dst_cam, 10, 120), 0xFFFF); // dst BL <- src TL (white)
-    assert_eq!(px_at(&dst_cam, 90, 120), 0x07E0); // dst BR <- src BL (green)
+    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565, &mut dst_cam);
+    assert_eq!(px_at(&dst_cam, 0, 0), 0xF800); // dst TL edge <- src center TR (red)
+    assert_eq!(px_at(&dst_cam, 120, 10), 0x001F); // dst TR <- src center BR (blue)
+    assert_eq!(px_at(&dst_cam, 0, 159), 0xFFFF); // dst BL edge <- src center TL (white)
+    assert_eq!(px_at(&dst_cam, 120, 120), 0x07E0); // dst BR <- src center BL (green)
 
     // Short-slice guard tests must return cleanly without panicking or corrupting dst.
     let mut sentinel = vec![0xA5u8; 32];
-    downsample_uyvy_640x480_to_rgb565_ccw90_120x160(&src_uyvy[..100], &mut dst_cam);
-    downsample_uyvy_640x480_to_rgb565_ccw90_120x160(&src_uyvy, &mut sentinel);
-    downsample_rgb565_640x480_ccw90_120x160(&src_rgb565[..100], &mut dst_cam);
-    downsample_rgb565_640x480_ccw90_120x160(&src_rgb565, &mut sentinel);
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy[..100], &mut dst_cam);
+    downsample_uyvy_640x480_to_rgb565_ccw90_160x160(&src_uyvy, &mut sentinel);
+    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565[..100], &mut dst_cam);
+    downsample_rgb565_640x480_ccw90_160x160(&src_rgb565, &mut sentinel);
     assert!(sentinel.iter().all(|&b| b == 0xA5));
 
     // Single-bit corruption must be rejected.

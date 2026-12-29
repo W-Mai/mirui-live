@@ -583,47 +583,53 @@ pub const fn yuv_to_rgb565_le(y: u8, u: u8, v: u8) -> [u8; 2] {
     px.to_le_bytes()
 }
 
-/// Downsample a `640x480` little-endian RGB565 camera frame by 4x4 and rotate 90° CCW
-/// (left) into upright `120x160` RGB565 (`dst.len() >= 38400`).
-pub fn downsample_rgb565_640x480_ccw90_120x160(src: &[u8], dst: &mut [u8]) {
+/// Center-crop the `480x480` square (`x in 80..560`) from a `640x480` little-endian RGB565
+/// camera frame, downsample 3x3, and rotate 90° CCW (left) into an upright 1:1 square
+/// `160x160` RGB565 texture (`dst.len() >= 51200`).
+pub fn downsample_rgb565_640x480_ccw90_160x160(src: &[u8], dst: &mut [u8]) {
     const SRC_W: usize = 640;
-    const DST_W: usize = 120;
-    const DST_H: usize = 160;
-    if src.len() < SRC_W * 480 * 2 || dst.len() < DST_W * DST_H * 2 {
+    const CROP_X0: usize = 80;
+    const DST_N: usize = 160;
+    if src.len() < SRC_W * 480 * 2 || dst.len() < DST_N * DST_N * 2 {
         return;
     }
-    // Iterate source rows sequentially (`sy = dx * 4`) so PSRAM reads stay linear while writes
-    // scatter into the small L1-cache-resident 38.4 KiB `dst` buffer.
-    for dx in 0..DST_W {
-        let row_off = (dx * 4) * SRC_W * 2;
-        for dy in 0..DST_H {
-            let sx = (DST_H - 1 - dy) * 4;
+    // Iterate source rows sequentially (`sy = dx * 3`) so PSRAM reads stay linear while writes
+    // scatter into the small L1-cache-resident 50 KiB `dst` buffer.
+    for dx in 0..DST_N {
+        let row_off = (dx * 3) * SRC_W * 2;
+        for dy in 0..DST_N {
+            let sx = CROP_X0 + (DST_N - 1 - dy) * 3;
             let off = row_off + sx * 2;
-            let dst_off = (dy * DST_W + dx) * 2;
+            let dst_off = (dy * DST_N + dx) * 2;
             dst[dst_off] = src[off];
             dst[dst_off + 1] = src[off + 1];
         }
     }
 }
 
-/// Downsample and convert a `640x480` UYVY (YUV422) camera frame by 4x4 and rotate 90° CCW
-/// (left) into upright `120x160` little-endian RGB565 (`dst.len() >= 38400`).
-pub fn downsample_uyvy_640x480_to_rgb565_ccw90_120x160(src: &[u8], dst: &mut [u8]) {
+/// Center-crop the `480x480` square (`x in 80..560`) from a `640x480` UYVY (YUV422) camera
+/// frame, downsample 3x3, and rotate 90° CCW (left) into an upright 1:1 square `160x160`
+/// little-endian RGB565 texture (`dst.len() >= 51200`).
+pub fn downsample_uyvy_640x480_to_rgb565_ccw90_160x160(src: &[u8], dst: &mut [u8]) {
     const SRC_W: usize = 640;
-    const DST_W: usize = 120;
-    const DST_H: usize = 160;
-    if src.len() < SRC_W * 480 * 2 || dst.len() < DST_W * DST_H * 2 {
+    const CROP_X0: usize = 80;
+    const DST_N: usize = 160;
+    if src.len() < SRC_W * 480 * 2 || dst.len() < DST_N * DST_N * 2 {
         return;
     }
-    for dx in 0..DST_W {
-        let row_off = (dx * 4) * SRC_W * 2;
-        for dy in 0..DST_H {
-            // `sx` is always a multiple of 4 (even), landing directly on a 4-byte `[U, Y0, V, Y1]`
-            // macropixel boundary (`U = src[off]`, `Y0 = src[off + 1]`, `V = src[off + 2]`).
-            let sx = (DST_H - 1 - dy) * 4;
-            let off = row_off + sx * 2;
-            let le = yuv_to_rgb565_le(src[off + 1], src[off], src[off + 2]);
-            let dst_off = (dy * DST_W + dx) * 2;
+    for dx in 0..DST_N {
+        let row_off = (dx * 3) * SRC_W * 2;
+        for dy in 0..DST_N {
+            let sx = CROP_X0 + (DST_N - 1 - dy) * 3;
+            // Every 2 pixels share a 4-byte `[U, Y0, V, Y1]` macropixel starting at `(sx & !1) * 2`.
+            let pair = row_off + (sx & !1) * 2;
+            let y = if (sx & 1) == 0 {
+                src[pair + 1]
+            } else {
+                src[pair + 3]
+            };
+            let le = yuv_to_rgb565_le(y, src[pair], src[pair + 2]);
+            let dst_off = (dy * DST_N + dx) * 2;
             dst[dst_off] = le[0];
             dst[dst_off + 1] = le[1];
         }
