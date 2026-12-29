@@ -70,7 +70,8 @@ use board::{
 };
 use nand::{NandKvStorage, NandPinStore, Spi2Nand};
 use ppa_renderer::{
-    EspPpaBlitter, PPA_FILL_CALLS, PPA_FILL_PX, PPA_SRM_CALLS, PPA_SRM_PX, PpaEngine,
+    EspPpaBlitter, PPA_BLEND_CALLS, PPA_BLEND_PX, PPA_FILL_CALLS, PPA_FILL_PX, PPA_SRM_CALLS,
+    PPA_SRM_PX, PpaEngine,
 };
 use sensors::{BoardSensors, ImuGesture};
 use subboard::{SlotBus, SubboardManager, format_slot_change};
@@ -421,26 +422,32 @@ fn main() -> ! {
     let psram = Psram::new(peripherals.PSRAM, PsramConfig::default());
     let (psram_ptr, psram_len) = psram.raw_parts();
     // 128-byte aligned for ESP32-S31 PSRAM DMA2D / PPA cache-line requirements.
+    const PPA_BG_SCRATCH_BYTES: usize = 128 * 1024;
     let fb_stride_aligned = (FB_BYTES + 127) & !127;
-    assert!(psram_len > fb_stride_aligned * 2 + 256 * 1024);
+    assert!(psram_len > fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES + 256 * 1024);
 
     // Zero-copy ping-pong 480x480 native little-endian `RGB565` framebuffers in 250 MHz PSRAM.
     // Core 1 byte-swaps to CO5300 big-endian wire order on the fly during 80 MHz QSPI packing.
     let fb_a: &'static mut [u8] = unsafe { core::slice::from_raw_parts_mut(psram_ptr, FB_BYTES) };
     let fb_b: &'static mut [u8] =
         unsafe { core::slice::from_raw_parts_mut(psram_ptr.add(fb_stride_aligned), FB_BYTES) };
+    let ppa_bg_scratch: &'static mut [u8] = unsafe {
+        core::slice::from_raw_parts_mut(psram_ptr.add(fb_stride_aligned * 2), PPA_BG_SCRATCH_BYTES)
+    };
 
-    // Hardware ESP32-S31 PPA 2D Fill & SRM engine shared across `LivePreview::rebuild`.
+    // Hardware ESP32-S31 PPA 2D Fill, SRM, and Blend engine shared across `LivePreview::rebuild`.
     let ppa_engine = Rc::new(RefCell::new(PpaEngine::new(
         peripherals.PPA,
         peripherals.DMA2D_TX_CH0,
+        peripherals.DMA2D_TX_CH1,
         peripherals.DMA2D_RX_CH0,
+        ppa_bg_scratch,
     )));
 
     fb_a.fill(0);
     fb_b.fill(0);
 
-    let heap_offset = fb_stride_aligned * 2;
+    let heap_offset = fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES;
     unsafe {
         esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
             psram_ptr.add(heap_offset),
@@ -912,6 +919,8 @@ fn main() -> ! {
             let _ = PPA_FILL_PX.swap(0, Ordering::Relaxed);
             let srm_calls = PPA_SRM_CALLS.swap(0, Ordering::Relaxed);
             let _ = PPA_SRM_PX.swap(0, Ordering::Relaxed);
+            let blend_calls = PPA_BLEND_CALLS.swap(0, Ordering::Relaxed);
+            let _ = PPA_BLEND_PX.swap(0, Ordering::Relaxed);
             let t = last_presented_timings;
             let us = |v: Option<u64>| v.map(|ns| (ns / 1000) as u32).unwrap_or(0);
             let aud_tx_r = AUDIO_TX_RESTARTS.load(Ordering::Relaxed);
@@ -923,7 +932,7 @@ fn main() -> ! {
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls} aud={aud_tx_r}/{aud_rx_r} sl={sl:?}#0x{slid:02x}/{sr:?}#0x{srid:02x}",
+                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls}/{blend_calls} aud={aud_tx_r}/{aud_rx_r} sl={sl:?}#0x{slid:02x}/{sr:?}#0x{srid:02x}",
                     us(t.input_ns()),
                     us(t.systems_ns()),
                     us(t.layout_ns()),
