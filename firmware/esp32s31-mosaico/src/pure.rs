@@ -112,27 +112,39 @@ impl MicSpectrum {
     }
 }
 
-/// Linear-interpolating fixed-point playback cursor for PSRAM microphone recordings.
+/// Linear-interpolating fixed-point playback cursor for PSRAM microphone recordings
+/// with a pure-integer 1st-order DC blocker (~15 Hz cutoff @ 24 kHz) and smooth
+/// fade-in / fade-out envelope (~5.3 ms) so start, stop, and MEMS mic DC bias never click.
 pub struct MicPlayback {
     pub active: bool,
     idx: usize,
     phase_fp: u32,
     step_fp: u32,
+    dc_lp_q8: i32,
+    out_pos: usize,
+    out_len: usize,
 }
 
 impl MicPlayback {
+    const FADE_SAMPLES: usize = 128;
+
     pub const fn idle() -> Self {
         Self {
             active: false,
             idx: 0,
             phase_fp: 0,
             step_fp: 1 << 16,
+            dc_lp_q8: 0,
+            out_pos: 0,
+            out_len: 0,
         }
     }
 
-    pub fn start(&mut self, rate: Fixed, len: usize) {
-        if len == 0 {
+    pub fn start(&mut self, rate: Fixed, pcm: &[i16]) {
+        if pcm.is_empty() {
             self.active = false;
+            self.out_pos = 0;
+            self.out_len = 0;
             return;
         }
         // `Fixed` is Q24.8 (SCALE = 256), so shifting left by 8 converts cleanly to Q16.16 step
@@ -142,9 +154,19 @@ impl MicPlayback {
             .to_bits() as u32)
             << 8)
             .max(1 << 14);
+        // Pre-seed the DC tracker from the opening window so MEMS mic DC offset is removed
+        // from sample 0 instead of thumping while the high-pass filter settles.
+        let seed_n = pcm.len().min(256);
+        let sum: i64 = pcm[..seed_n].iter().map(|&s| i64::from(s)).sum();
+        let mean_q8 = ((sum << 8) / seed_n as i64) as i32;
+        let out_len = (((pcm.len() as u64) << 16).div_ceil(u64::from(step))) as usize;
+
         self.idx = 0;
         self.phase_fp = 0;
         self.step_fp = step;
+        self.dc_lp_q8 = mean_q8;
+        self.out_pos = 0;
+        self.out_len = out_len.max(1);
         self.active = true;
     }
 
@@ -166,9 +188,27 @@ impl MicPlayback {
             a
         };
         let frac = (self.phase_fp & 0xFFFF) as i32;
-        let out =
-            (a + (((b - a) * frac) >> 16)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let interp = a + (((b - a) * frac) >> 16);
 
+        // 1st-order DC-blocking high-pass filter: lp += (x - lp) / 256, y = x - lp.
+        let x_q8 = interp << 8;
+        self.dc_lp_q8 = self.dc_lp_q8.saturating_add((x_q8 - self.dc_lp_q8) >> 8);
+        let ac = (x_q8 - self.dc_lp_q8) >> 8;
+
+        // Smooth linear fade-in & fade-out envelope (zero click on start and end).
+        let fade = Self::FADE_SAMPLES.min(self.out_len / 2);
+        let shaped = if fade > 0 {
+            let env_in = self.out_pos.min(fade);
+            let rem = self.out_len.saturating_sub(self.out_pos + 1);
+            let env_out = rem.min(fade);
+            let env = env_in.min(env_out) as i32;
+            (ac * env) / (fade as i32)
+        } else {
+            ac
+        };
+        let out = shaped.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+
+        self.out_pos = self.out_pos.saturating_add(1);
         self.phase_fp = self.phase_fp.saturating_add(self.step_fp);
         let adv = (self.phase_fp >> 16) as usize;
         self.phase_fp &= 0xFFFF;
@@ -356,6 +396,7 @@ pub const fn crc16_modbus(bytes: &[u8]) -> u16 {
 /// - `0x00..0x03`: ASCII magic `"ESP"`
 /// - `0x03`: `board_type` (`mosaico_board_type_t`)
 /// - `0x04..0x06`: `board_id` (`u16` LE)
+/// - `0x14..0x34`: ASCII `board_name` (32 bytes, NUL/0xFF padded)
 /// - `0x34..0x36`: CRC-16/MODBUS (`u16` LE) over `raw[0x00..0x34]`
 pub fn parse_mosaico_eeprom_v1(raw: &[u8]) -> Option<(u8, u16)> {
     if raw.len() < 0x36 || &raw[0..3] != b"ESP" {
@@ -368,6 +409,66 @@ pub fn parse_mosaico_eeprom_v1(raw: &[u8]) -> Option<(u8, u16)> {
     let board_type = raw[0x03];
     let board_id = u16::from_le_bytes([raw[0x04], raw[0x05]]);
     Some((board_type, board_id))
+}
+
+/// Extract the printable ASCII `board_name` (`0x14..0x34`) from an ESP-Mosaico V1 EEPROM header.
+pub fn extract_eeprom_board_name(raw: &[u8]) -> &str {
+    let Some(field) = raw.get(0x14..0x34) else {
+        return "";
+    };
+    let end = field
+        .iter()
+        .position(|&b| b == 0 || b == 0xFF || !b.is_ascii_graphic() && b != b' ')
+        .unwrap_or(field.len());
+    core::str::from_utf8(&field[..end]).unwrap_or("").trim()
+}
+
+/// Magnetic pogo-pin slot debouncer matching `mosaico_module_mgr` (`debounce_count = 3`).
+///
+/// - Any valid module detection latches immediately and clears the absence streak.
+/// - Transient I2C NACKs while attached require `ABSENT_THRESHOLD` consecutive misses
+///   before declaring the slot empty, eliminating pogo-pin flicker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotDebouncer<K: Copy + Eq> {
+    stable_kind: K,
+    stable_id: u16,
+    empty_kind: K,
+    absent_streak: u8,
+}
+
+impl<K: Copy + Eq> SlotDebouncer<K> {
+    pub const ABSENT_THRESHOLD: u8 = 3;
+
+    pub const fn new(empty_kind: K) -> Self {
+        Self {
+            stable_kind: empty_kind,
+            stable_id: 0,
+            empty_kind,
+            absent_streak: 0,
+        }
+    }
+
+    pub fn update(&mut self, probed_kind: K, probed_id: u16) -> (K, u16, bool) {
+        let prev = (self.stable_kind, self.stable_id);
+        if probed_kind != self.empty_kind {
+            self.absent_streak = 0;
+            self.stable_kind = probed_kind;
+            self.stable_id = probed_id;
+        } else if self.stable_kind != self.empty_kind {
+            self.absent_streak = self.absent_streak.saturating_add(1);
+            if self.absent_streak >= Self::ABSENT_THRESHOLD {
+                self.absent_streak = 0;
+                self.stable_kind = self.empty_kind;
+                self.stable_id = 0;
+            }
+        }
+        let changed = (self.stable_kind, self.stable_id) != prev;
+        (self.stable_kind, self.stable_id, changed)
+    }
+
+    pub const fn current(&self) -> (K, u16) {
+        (self.stable_kind, self.stable_id)
+    }
 }
 
 /// Decode a 7-byte AHT30 measurement response (`[status, rh19..12, rh11..4, rh3..0|t19..16, t15..8, t7..0, crc8]`).

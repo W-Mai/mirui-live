@@ -4,46 +4,69 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::pure::{
-    MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, atan2_deg, crc16_modbus, decode_kv_map,
-    encode_kv_map, is_gen_newer_or_eq, isqrt_u32, parse_aht30_sample, parse_mosaico_eeprom_v1,
-    plan_mic_sync, sht4x_crc8,
+    MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, atan2_deg, crc16_modbus,
+    decode_kv_map, encode_kv_map, extract_eeprom_board_name, is_gen_newer_or_eq, isqrt_u32,
+    parse_aht30_sample, parse_mosaico_eeprom_v1, plan_mic_sync, sht4x_crc8,
 };
 use mirui::prelude::Fixed;
 
 #[test]
-fn mic_playback_converts_q24_8_fixed_rates_accurately() {
-    let pcm: Vec<i16> = (0..100).map(|i| (i * 200) as i16).collect();
+fn mic_playback_converts_q24_8_fixed_rates_removes_dc_and_fades_edges() {
+    // Alternating zero-mean wave with +2000 MEMS DC offset over 600 samples.
+    let pcm: Vec<i16> = (0..600)
+        .map(|i| {
+            let ac = if (i % 16) < 8 { 4_000 } else { -4_000 };
+            (2_000 + ac) as i16
+        })
+        .collect();
     let mut pb = MicPlayback::idle();
 
-    // 1.0x speed must step by 1.0 sample per output frame (Q16.16 = 65536), emitting 100 samples.
-    pb.start(Fixed::ONE, pcm.len());
+    // 1.0x speed must step by 1.0 sample per output frame (Q16.16 = 65536), emitting 600 samples.
+    pb.start(Fixed::ONE, &pcm);
     assert_eq!(pb.step_fp(), 1 << 16);
     let mut out_1x = Vec::new();
     while let Some(s) = pb.next_sample(&pcm) {
         out_1x.push(s);
     }
-    assert_eq!(out_1x.len(), 100);
-    assert_eq!(out_1x[0], 0);
-    assert_eq!(out_1x[50], 10_000);
+    assert_eq!(out_1x.len(), 600);
+    // Click-free fade-in & fade-out: exact zero at both endpoints despite +6000 / -2000 input!
+    assert_eq!(out_1x[0], 0, "playback start must ramp from 0");
+    assert_eq!(
+        *out_1x.last().unwrap(),
+        0,
+        "playback end must ramp back to 0"
+    );
+    // Steady-state middle region removes the +2000 DC bias while preserving AC signal amplitude.
+    let mid = &out_1x[200..400];
+    let mean: i64 = mid.iter().map(|&s| i64::from(s)).sum::<i64>() / mid.len() as i64;
+    let peak = mid.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    assert!(mean.abs() < 400, "DC bias must be blocked, got mean={mean}");
+    assert!(
+        peak > 3_000,
+        "AC voice signal must be preserved, got peak={peak}"
+    );
 
-    // 2.0x speed steps by 2 samples -> ~50 samples.
-    pb.start(Fixed::from_int(2), pcm.len());
+    // 2.0x speed steps by 2 samples -> 300 samples.
+    pb.start(Fixed::from_int(2), &pcm);
     assert_eq!(pb.step_fp(), 2 << 16);
     let mut out_2x = Vec::new();
     while let Some(s) = pb.next_sample(&pcm) {
         out_2x.push(s);
     }
-    assert_eq!(out_2x.len(), 50);
+    assert_eq!(out_2x.len(), 300);
+    assert_eq!(out_2x[0], 0);
+    assert_eq!(*out_2x.last().unwrap(), 0);
 
-    // 0.5x speed steps by 0.5 sample -> ~200 samples with linear interpolation.
-    pb.start(Fixed::from_ratio(1, 2), pcm.len());
+    // 0.5x speed steps by 0.5 sample -> 1200 samples with linear interpolation.
+    pb.start(Fixed::from_ratio(1, 2), &pcm);
     assert_eq!(pb.step_fp(), 1 << 15);
     let mut out_half = Vec::new();
     while let Some(s) = pb.next_sample(&pcm) {
         out_half.push(s);
     }
-    assert_eq!(out_half.len(), 200);
-    assert_eq!(out_half[1], 100);
+    assert_eq!(out_half.len(), 1200);
+    assert_eq!(out_half[0], 0);
+    assert_eq!(*out_half.last().unwrap(), 0);
 }
 
 #[test]
@@ -118,9 +141,22 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     img[0..3].copy_from_slice(b"ESP");
     img[0x03] = 0x16;
     img[0x04..0x06].copy_from_slice(&1u16.to_le_bytes());
+    img[0x14..0x24].copy_from_slice(b"Mosaico-Interact");
     let crc = crc16_modbus(&img[0..0x34]);
     img[0x34..0x36].copy_from_slice(&crc.to_le_bytes());
     assert_eq!(parse_mosaico_eeprom_v1(&img), Some((0x16, 1)));
+    assert_eq!(extract_eeprom_board_name(&img), "Mosaico-Interact");
+
+    // SlotDebouncer: instant plug-in, ignores 1-2 transient NACKs, unplugs on 3rd miss.
+    let mut db = SlotDebouncer::new(0u8);
+    assert_eq!(db.update(4, 0x16), (4, 0x16, true));
+    assert_eq!(db.update(0, 0), (4, 0x16, false));
+    assert_eq!(db.update(0, 0), (4, 0x16, false));
+    // Recovery on 3rd tick resets the miss counter.
+    assert_eq!(db.update(4, 0x16), (4, 0x16, false));
+    assert_eq!(db.update(0, 0), (4, 0x16, false));
+    assert_eq!(db.update(0, 0), (4, 0x16, false));
+    assert_eq!(db.update(0, 0), (0, 0, true));
 
     // Single-bit corruption must be rejected.
     let mut bad = img;

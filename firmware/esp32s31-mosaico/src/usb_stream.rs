@@ -106,6 +106,10 @@ static TX_RING: Mutex<RefCell<ByteRing<4096>>> = Mutex::new(RefCell::new(ByteRin
 static USB_ONLINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static TX_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
+pub fn is_usb_online() -> bool {
+    USB_ONLINE.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Non-blocking `ByteStream` view into the interrupt-driven High-Speed USB-OTG CDC-ACM buffers.
 pub struct UsbHsStream;
 

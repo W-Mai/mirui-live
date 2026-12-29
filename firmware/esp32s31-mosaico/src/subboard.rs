@@ -1,29 +1,36 @@
 //! Tier 3 left/right 2x10P magnetic expansion slots for ESP-Mosaico (ESP32-S31).
 //!
-//! Hardware architecture verified against `esp-mosaico/esp-mosaico-bsp` (`esp_mosaico.h`):
-//! - v1.2 boards expose a dedicated `I2C1` bus (`SDA = GPIO0`, `SCL = GPIO1`, 400 kHz).
-//! - v1.0 boards share the mainboard `I2C0` bus (`SDA = GPIO0`, `SCL = GPIO1`, 400 kHz).
-//! - Each magnetic expansion module carries an AT24C02 I2C EEPROM:
-//!   * Left slot (`H2`): `0x50` (camera modules are keyed exclusively to `0x50`)
-//!   * Right slot (`H1`): `0x51`
+//! Hardware architecture verified against `esp-mosaico/esp-mosaico-bsp`
+//! (`subboard.c` + `mosaico_module_mgr.c`):
+//! - v1.2 boards expose a dedicated `I2C1` bus (`SDA = GPIO0`, `SCL = GPIO1`, 100 kHz,
+//!   internal pull-ups enabled, 7-cycle glitch filter).
+//! - v1.0 boards share the mainboard `I2C0` bus (`SDA = GPIO0`, `SCL = GPIO1`).
+//! - Each magnetic expansion module carries an AT24C02 I2C EEPROM addressed via A0:
+//!   * Left slot (`H2`): `GPIO14 = LOW`  -> `0x50` (camera is hardwired to `0x50`)
+//!   * Right slot (`H1`): `GPIO39 = HIGH` -> `0x51`
+//! - Presence debouncing matches `mosaico_module_mgr` (`debounce_count = 3`): valid reads
+//!   latch immediately, while 3 consecutive absent polls are required to report detach.
 //! - Standard interaction inputs (rotary encoder detents, D-pad / button keys) translate
 //!   directly into standard `mirui` `InputEvent::Rotary` / `InputEvent::Key` via
 //!   [`MosaicoSlotInput`].
-//! - Module status, analog joystick, environment sensors, and RGB LED control flow through
-//!   `MosaicoSlots` (`dev.slots()`).
-//! - Camera frames flow over the zero-copy `Handle<Texture<'static>>` data plane
-//!   (`MosaicoSlotInput::CameraFrame`) directly to `Image` widgets without copying pixels
-//!   through the VM.
+
+use alloc::format;
+use alloc::string::String;
+use core::fmt::Write;
 
 use esp_hal::{
     Blocking,
+    delay::Delay,
     gpio::{AnyPin, Level, Output, OutputConfig},
     i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
     peripherals::I2C1,
     time::{Duration, Rate},
 };
 use mirui::input::event::input::PhysicalKey;
-use mirui_live_esp32s31_mosaico::pure::{parse_aht30_sample, parse_mosaico_eeprom_v1, sht4x_crc8};
+use mirui_live_esp32s31_mosaico::pure::{
+    SlotDebouncer, extract_eeprom_board_name, parse_aht30_sample, parse_mosaico_eeprom_v1,
+    sht4x_crc8,
+};
 use mirui_mosaico::{MosaicoSlotInput, MosaicoTelemetry, SlotControl, SlotModuleKind};
 
 use crate::audio::SharedI2c;
@@ -36,11 +43,14 @@ const EEPROM_RIGHT_ADDR: u8 = 0x51;
 const BOARD_TYPE_HANDLE: u8 = 0x04;
 const BOARD_TYPE_CAMERA: u8 = 0x07;
 const BOARD_TYPE_SENSOR: u8 = 0x08;
+const BOARD_TYPE_TOF: u8 = 0x10;
 const BOARD_TYPE_MATRIX_LED: u8 = 0x11;
+const BOARD_TYPE_THERMAL: u8 = 0x12;
 const BOARD_TYPE_INTERACT: u8 = 0x16;
 const BOARD_TYPE_KEY_ARRAY: u8 = 0x20;
 const BOARD_TYPE_ROTARY_KNOB: u8 = 0x21;
 const BOARD_TYPE_LIGHTING_CTRL: u8 = 0x22;
+const BOARD_TYPE_TOUCH_EXP: u8 = 0x24;
 const BOARD_TYPE_IR_ENV: u8 = 0x26;
 
 // Common I2C device addresses on ESP-Mosaico expansion modules.
@@ -62,16 +72,23 @@ pub enum SlotBus {
 
 impl SlotBus {
     pub fn dedicated_i2c1(i2c1: I2C1<'static>, sda: AnyPin<'static>, scl: AnyPin<'static>) -> Self {
+        // Match official `esp-mosaico-bsp` (`EEPROM_I2C_FREQ_HZ = 100000U`): magnetic pogo pins
+        // have higher capacitance and contact resistance than onboard traces, so 100 kHz with
+        // a 40 ms transaction timeout is dramatically more reliable than 400 kHz.
         let bus = I2c::new(
             i2c1,
             I2cConfig::default()
-                .with_frequency(Rate::from_khz(400))
-                .with_software_timeout(SoftwareTimeout::Transaction(Duration::from_millis(8))),
+                .with_frequency(Rate::from_khz(100))
+                .with_software_timeout(SoftwareTimeout::Transaction(Duration::from_millis(40))),
         )
         .expect("I2C1 subboard init")
         .with_sda(sda)
         .with_scl(scl);
         Self::Dedicated(bus)
+    }
+
+    fn is_dedicated(&self) -> bool {
+        matches!(self, Self::Dedicated(_))
     }
 
     fn write(&mut self, addr: u8, bytes: &[u8]) -> bool {
@@ -102,10 +119,8 @@ pub struct SubboardManager {
     _left_addr_sel: Output<'static>,
     /// Right slot AT24C02 A0 (`GPIO39` driven HIGH -> `0x51`).
     _right_addr_sel: Output<'static>,
-    left_kind: SlotModuleKind,
-    left_id: u16,
-    right_kind: SlotModuleKind,
-    right_id: u16,
+    left: SlotDebouncer<SlotModuleKind>,
+    right: SlotDebouncer<SlotModuleKind>,
     last_probe_ms: u64,
     last_poll_ms: u64,
     last_env_ms: u64,
@@ -131,14 +146,14 @@ impl SubboardManager {
     ) -> Self {
         let left_addr_sel = Output::new(left_addr_pin, Level::Low, OutputConfig::default());
         let right_addr_sel = Output::new(right_addr_pin, Level::High, OutputConfig::default());
+        // Let AT24C02 A0 pins settle before the initial boot probe.
+        Delay::new().delay_millis(2);
         let mut this = Self {
             bus,
             _left_addr_sel: left_addr_sel,
             _right_addr_sel: right_addr_sel,
-            left_kind: SlotModuleKind::Empty,
-            left_id: 0,
-            right_kind: SlotModuleKind::Empty,
-            right_id: 0,
+            left: SlotDebouncer::new(SlotModuleKind::Empty),
+            right: SlotDebouncer::new(SlotModuleKind::Empty),
             last_probe_ms: 0,
             last_poll_ms: 0,
             last_env_ms: 0,
@@ -151,7 +166,52 @@ impl SubboardManager {
     }
 
     pub fn summary(&self) -> (SlotModuleKind, u16, SlotModuleKind, u16) {
-        (self.left_kind, self.left_id, self.right_kind, self.right_id)
+        let (lk, lid) = self.left.current();
+        let (rk, rid) = self.right.current();
+        (lk, lid, rk, rid)
+    }
+
+    /// One-shot boot diagnostic scanning the dedicated subboard `I2C1` bus (`0x08..=0x77`) and
+    /// dumping raw `0x50`/`0x51` AT24C02 headers so connected peripherals can be verified live.
+    pub fn boot_diagnostic(&mut self) -> String {
+        let mut out = String::new();
+        if self.bus.is_dedicated() {
+            out.push_str("i2c1@100k=[");
+            let mut first = true;
+            for addr in 0x08u8..=0x77u8 {
+                if self.bus.write(addr, &[]) {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    let _ = write!(out, "0x{addr:02x}");
+                }
+            }
+            out.push_str("] ");
+        } else {
+            out.push_str("i2c0_shared ");
+        }
+        for (label, addr) in [("L@0x50", EEPROM_LEFT_ADDR), ("R@0x51", EEPROM_RIGHT_ADDR)] {
+            let mut raw = [0u8; 0x36];
+            if self.read_eeprom_image(addr, &mut raw) {
+                let valid = parse_mosaico_eeprom_v1(&raw);
+                let name = extract_eeprom_board_name(&raw);
+                let _ = write!(
+                    out,
+                    "{label}=ok(hdr={:02x}{:02x}{:02x} type=0x{:02x} id=0x{:04x} crc={} name='{}') ",
+                    raw[0],
+                    raw[1],
+                    raw[2],
+                    raw[0x03],
+                    u16::from_le_bytes([raw[0x04], raw[0x05]]),
+                    valid.is_some() as u8,
+                    name,
+                );
+            } else {
+                let _ = write!(out, "{label}=nack ");
+            }
+        }
+        out
     }
 
     /// Forward `MosaicoSlots` RGB LED & camera stream state to mounted expansion modules.
@@ -173,24 +233,28 @@ impl SubboardManager {
 
     /// Periodic hot-plug EEPROM scan (~4 Hz) + active slot input/sensor polling (~25 Hz).
     /// Standard rotary/key events are pushed into `inputs` (zero heap allocations).
+    /// Returns `(emitted_inputs, slot_changed)`.
     pub fn poll(
         &mut self,
         telemetry: &mut MosaicoTelemetry,
         inputs: &mut [Option<MosaicoSlotInput>; 8],
-    ) -> usize {
+    ) -> (usize, bool) {
         let now = now_ms();
         let mut emitted = 0usize;
+        let mut slot_changed = false;
 
         // 1. Periodic hot-plug EEPROM scan (~4 Hz).
         if now.saturating_sub(self.last_probe_ms) >= 250 {
             self.last_probe_ms = now;
-            self.probe_slots();
+            slot_changed = self.probe_slots();
         }
 
-        telemetry.left_slot_kind = self.left_kind;
-        telemetry.left_slot_id = self.left_id;
-        telemetry.right_slot_kind = self.right_kind;
-        telemetry.right_slot_id = self.right_id;
+        let (lk, lid) = self.left.current();
+        let (rk, rid) = self.right.current();
+        telemetry.left_slot_kind = lk;
+        telemetry.left_slot_id = lid;
+        telemetry.right_slot_kind = rk;
+        telemetry.right_slot_id = rid;
 
         // 2. Active rotary / D-pad / joystick module polling (~25 Hz).
         let has_input_slot = self.has_any(&[
@@ -289,36 +353,51 @@ impl SubboardManager {
             }
         }
 
-        emitted
+        (emitted, slot_changed)
     }
 
     fn has_any(&self, kinds: &[SlotModuleKind]) -> bool {
-        kinds.contains(&self.left_kind) || kinds.contains(&self.right_kind)
+        let (lk, _) = self.left.current();
+        let (rk, _) = self.right.current();
+        kinds.contains(&lk) || kinds.contains(&rk)
     }
 
-    fn probe_slots(&mut self) {
+    fn probe_slots(&mut self) -> bool {
         let (lk, lid) = self.probe_eeprom(EEPROM_LEFT_ADDR);
-        self.left_kind = lk;
-        self.left_id = lid;
+        let (_, _, l_changed) = self.left.update(lk, lid);
         let (rk, rid) = self.probe_eeprom(EEPROM_RIGHT_ADDR);
-        self.right_kind = rk;
-        self.right_id = rid;
+        let (_, _, r_changed) = self.right.update(rk, rid);
+        l_changed || r_changed
     }
 
-    fn probe_eeprom(&mut self, addr: u8) -> (SlotModuleKind, u16) {
-        // Read the 54-byte (0x36) V1 descriptor in <=16-byte chunks so each transaction stays
-        // well below ESP32-S31's 32-byte I2C hardware FIFO (`Error::FifoExceeded`).
-        let mut raw = [0u8; 0x36];
+    /// Read the 54-byte (`0x36`) V1 AT24C02 descriptor in `<=16`-byte chunks (safe below
+    /// ESP32-S31's 32-byte I2C hardware FIFO), retrying a transient chunk error once after
+    /// the device has ACKed its address.
+    fn read_eeprom_image(&mut self, addr: u8, raw: &mut [u8; 0x36]) -> bool {
         let mut offset = 0usize;
         while offset < raw.len() {
             let end = (offset + 16).min(raw.len());
-            if !self
+            let mut ok = self
                 .bus
-                .write_read(addr, &[offset as u8], &mut raw[offset..end])
-            {
-                return (SlotModuleKind::Empty, 0);
+                .write_read(addr, &[offset as u8], &mut raw[offset..end]);
+            if !ok && offset > 0 {
+                // Device already ACKed chunk 0; retry transient pogo-pin glitch once.
+                ok = self
+                    .bus
+                    .write_read(addr, &[offset as u8], &mut raw[offset..end]);
+            }
+            if !ok {
+                return false;
             }
             offset = end;
+        }
+        true
+    }
+
+    fn probe_eeprom(&mut self, addr: u8) -> (SlotModuleKind, u16) {
+        let mut raw = [0u8; 0x36];
+        if !self.read_eeprom_image(addr, &mut raw) {
+            return (SlotModuleKind::Empty, 0);
         }
         if raw[0] == 0xFF && raw[1] == 0xFF {
             return (SlotModuleKind::Unknown, 0);
@@ -336,10 +415,14 @@ impl SubboardManager {
             );
         };
         let kind = match board_type {
-            BOARD_TYPE_INTERACT | BOARD_TYPE_KEY_ARRAY => SlotModuleKind::Interaction,
+            BOARD_TYPE_INTERACT | BOARD_TYPE_KEY_ARRAY | BOARD_TYPE_TOUCH_EXP => {
+                SlotModuleKind::Interaction
+            }
             BOARD_TYPE_HANDLE => SlotModuleKind::Joystick,
             BOARD_TYPE_ROTARY_KNOB => SlotModuleKind::Rotary,
-            BOARD_TYPE_SENSOR | BOARD_TYPE_IR_ENV => SlotModuleKind::Environment,
+            BOARD_TYPE_SENSOR | BOARD_TYPE_IR_ENV | BOARD_TYPE_TOF | BOARD_TYPE_THERMAL => {
+                SlotModuleKind::Environment
+            }
             BOARD_TYPE_MATRIX_LED | BOARD_TYPE_LIGHTING_CTRL => SlotModuleKind::LedMatrix,
             BOARD_TYPE_CAMERA => SlotModuleKind::Camera,
             _ => SlotModuleKind::Unknown,
@@ -371,4 +454,10 @@ impl SubboardManager {
         let hum_p10 = (-60 + ((rh_raw * 1250) / 65535) as i32).clamp(0, 1000) as u16;
         Some((temp_c10, hum_p10))
     }
+}
+
+/// Format a concise slot transition diagnostic string for live device logs.
+pub fn format_slot_change(summary: (SlotModuleKind, u16, SlotModuleKind, u16)) -> String {
+    let (lk, lid, rk, rid) = summary;
+    format!("[SUBBOARD] slots={lk:?}#0x{lid:02x}/{rk:?}#0x{rid:02x}")
 }

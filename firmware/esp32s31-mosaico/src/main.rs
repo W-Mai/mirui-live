@@ -62,7 +62,7 @@ use mirui_sprite_stack::{SpriteStackApi, SpriteStackPlugin};
 use mirvm::{VerifyLimits, VmLimits, VmRuntime};
 use static_cell::ConstStaticCell;
 
-use audio::Speaker;
+use audio::{AUDIO_RX_RESTARTS, AUDIO_TX_RESTARTS, Speaker};
 use board::{
     BoardVariant, ButtonAction, FB_BYTES, HIDPI_SCALE, HapticMotor, LCD_H, LCD_W, SideButton,
     clock_ns, enable_vcc_3v3_soft_start, init_co5300, init_i2c0, init_touch_on_i2c, now_ms, now_us,
@@ -72,8 +72,10 @@ use ppa_renderer::{
     EspPpaBlitter, PPA_FILL_CALLS, PPA_FILL_PX, PPA_SRM_CALLS, PPA_SRM_PX, PpaEngine,
 };
 use sensors::{BoardSensors, ImuGesture};
-use subboard::{SlotBus, SubboardManager};
-use usb_stream::{clear_download_boot_flag, reboot_to_bootloader, start_usb_live_stream};
+use subboard::{SlotBus, SubboardManager, format_slot_change};
+use usb_stream::{
+    clear_download_boot_flag, is_usb_online, reboot_to_bootloader, start_usb_live_stream,
+};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -610,6 +612,7 @@ fn main() -> ! {
     let status_led = Rc::new(RefCell::new(status_led_pin));
 
     let speaker = Speaker::new(
+        peripherals.FROM_CPU_INTR3,
         Rc::clone(&i2c),
         peripherals.I2S0,
         peripherals.DMA_CH0,
@@ -725,32 +728,34 @@ fn main() -> ! {
     let _ = app.try_step();
 
     let (imu_id, imu_ok, bq_ok, bmm_l, bmm_r) = sensors.summary();
+    let subboard_diag = subboards.borrow_mut().boot_diagnostic();
     let (slot_l, slot_lid, slot_r, slot_rid) = subboards.borrow().summary();
     let mut preview = LivePreview::new(app, build_preview);
-    live.send_log(
-        0,
-        &alloc::format!(
-            "{DEVICE_NAME} {} Dual-Core ready (ES8311 24k 0x{:04x}/{}, CST9220 0x{:04x}/{}, BMI270 0x{:02x}/{}, BQ27220={}, BMM150={}/{}, NAND 0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, pinned={}, free={} KiB)",
-            variant.label(),
-            speaker.codec_id(),
-            speaker.is_ready() as u8,
-            touch.chip_id(),
-            touch.is_ready() as u8,
-            imu_id,
-            imu_ok as u8,
-            bq_ok as u8,
-            bmm_l as u8,
-            bmm_r as u8,
-            nand_id,
-            nand_ready as u8,
-            slot_l,
-            slot_lid,
-            slot_r,
-            slot_rid,
-            mounted_pinned as u8,
-            esp_alloc::HEAP.free() / 1024
-        ),
+    let boot_log = alloc::format!(
+        "{DEVICE_NAME} {} ready (ES8311=0x{:04x}/{}, CST=0x{:04x}/{}, IMU=0x{:02x}/{}, BQ={}, BMM={}/{}, NAND=0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, pin={}, free={}K)",
+        variant.label(),
+        speaker.codec_id(),
+        speaker.is_ready() as u8,
+        touch.chip_id(),
+        touch.is_ready() as u8,
+        imu_id,
+        imu_ok as u8,
+        bq_ok as u8,
+        bmm_l as u8,
+        bmm_r as u8,
+        nand_id,
+        nand_ready as u8,
+        slot_l,
+        slot_lid,
+        slot_r,
+        slot_rid,
+        mounted_pinned as u8,
+        esp_alloc::HEAP.free() / 1024
     );
+    let subboard_log = alloc::format!("[SUBBOARD] {subboard_diag}");
+    live.send_log(0, &boot_log);
+    live.send_log(0, &subboard_log);
+    let mut prev_usb_online = is_usb_online();
 
     let mut last_perf_log_ms = now_ms();
     let mut last_telemetry_ingest_ms = now_ms();
@@ -768,6 +773,14 @@ fn main() -> ! {
 
     let idle_delay = Delay::new();
     loop {
+        let usb_now = is_usb_online();
+        if usb_now && !prev_usb_online {
+            live.send_log(0, &boot_log);
+            let live_diag = subboards.borrow_mut().boot_diagnostic();
+            live.send_log(0, &alloc::format!("[SUBBOARD] {live_diag}"));
+        }
+        prev_usb_online = usb_now;
+
         if pending_input.borrow().is_none()
             && let Some(ev) = touch.poll_event(preview.app_mut().display_rotation())
         {
@@ -822,9 +835,13 @@ fn main() -> ! {
             telemetry.mic_recorded_ms = mic_snap.recorded_ms;
 
             let mut slot_inputs: [Option<MosaicoSlotInput>; 8] = core::array::from_fn(|_| None);
-            let slot_count = subboards
+            let (slot_count, slot_changed) = subboards
                 .borrow_mut()
                 .poll(&mut telemetry, &mut slot_inputs);
+            if slot_changed {
+                let msg = format_slot_change(subboards.borrow().summary());
+                live.send_log(0, &msg);
+            }
             for input in slot_inputs[..slot_count]
                 .iter_mut()
                 .filter_map(Option::take)
@@ -886,23 +903,22 @@ fn main() -> ! {
             let c1_us = FLUSH_Q.last_c1_flush_us.load(Ordering::Relaxed);
             let px = FLUSH_Q.last_dirty_px.load(Ordering::Relaxed);
             let ppa_calls = PPA_FILL_CALLS.swap(0, Ordering::Relaxed);
-            let ppa_px = PPA_FILL_PX.swap(0, Ordering::Relaxed);
+            let _ = PPA_FILL_PX.swap(0, Ordering::Relaxed);
             let srm_calls = PPA_SRM_CALLS.swap(0, Ordering::Relaxed);
-            let srm_px = PPA_SRM_PX.swap(0, Ordering::Relaxed);
+            let _ = PPA_SRM_PX.swap(0, Ordering::Relaxed);
             let t = last_presented_timings;
             let us = |v: Option<u64>| v.map(|ns| (ns / 1000) as u32).unwrap_or(0);
+            let aud_tx_r = AUDIO_TX_RESTARTS.load(Ordering::Relaxed);
+            let aud_rx_r = AUDIO_RX_RESTARTS.load(Ordering::Relaxed);
+            let (sl, slid, sr, srid) = subboards.borrow().summary();
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={} flsh={} seed={}] wait_c1={wait_us}us c1_qspi80={c1_us}us px={px} ppa_f={ppa_calls}/{ppa_px} ppa_s={srm_calls}/{srm_px} touch=0x{:04x}/{}",
+                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us px={px} ppa={ppa_calls}/{srm_calls} aud={aud_tx_r}/{aud_rx_r} sl={sl:?}#0x{slid:02x}/{sr:?}#0x{srid:02x}",
                     us(t.input_ns()),
                     us(t.systems_ns()),
                     us(t.layout_ns()),
                     us(t.render_ns()),
-                    us(t.flush_ns()),
-                    us(t.seed_prev_ns()),
-                    touch.chip_id(),
-                    touch.is_ready() as u8,
                 ),
             );
         }

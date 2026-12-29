@@ -11,17 +11,26 @@
 //!   * `DSIN`  = `GPIO40` (ADC mic input, full-duplex `signal_loopback` sharing BCLK/WS)
 //! - `PA_CTRL` (NS4150B Class-D amp enable, active-high) = `GPIO45`
 //!
-//! Features:
-//! - Zero-alloc QOA clip streaming via `AudioMixer` + lock-free 8-band output spectrum
-//! - On-demand full-duplex I2S RX DMA (only active while `mic.listening || mic.recording`)
-//! - Live 8-band microphone spectrum + bounded 4 s PSRAM PCM recording + pitch-shifted playback
+//! Real-time architecture:
+//! - Both I2S TX (speaker) and on-demand I2S RX (microphone) are serviced by a preemptive
+//!   `Priority2` interrupt task (`FROM_CPU_INTR3`) driven directly by GDMA `Eof` interrupts
+//!   (~5.33 ms cadence, 6 x 512 B = 32 ms TX ring, 8 x 512 B = 42.6 ms RX ring).
+//! - Core 0 UI layout/rendering or SPI NAND writes NEVER starve audio TX or drop mic RX frames,
+//!   eliminating playback clicks ("underruns") and recording splices ("overruns").
+//! - Transient DMA errors recover seamlessly without locking `AudioOutputState::Failed`.
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use critical_section::Mutex;
+use embassy_futures::select::select;
+use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
+use embassy_time::{Duration, Timer};
 use esp_hal::{
-    Blocking,
+    Async, Blocking,
     delay::Delay,
     dma::{DmaRxStreamBuf, DmaTxStreamBuf},
     gpio::{Level, Output, OutputConfig},
@@ -29,9 +38,11 @@ use esp_hal::{
     i2s::master::{
         Channels, DataFormat, I2s, I2sRx, I2sRxDmaTransfer, I2sTx, I2sTxDmaTransfer, TdmConfig,
     },
-    peripherals::{DMA_CH0, GPIO37, GPIO40, GPIO45, GPIO49, GPIO52, GPIO54, I2S0},
+    interrupt::Priority,
+    peripherals::{DMA_CH0, FROM_CPU_INTR3, GPIO37, GPIO40, GPIO45, GPIO49, GPIO52, GPIO54, I2S0},
     time::Rate,
 };
+use esp_rtos::embassy::InterruptExecutor;
 use mirui::{
     app::plugins::AudioPlugin,
     audio::{
@@ -42,18 +53,123 @@ use mirui::{
 };
 use mirui_live_esp32s31_mosaico::pure::{MicPlayback, MicSpectrum, MicSyncState, plan_mic_sync};
 use mirui_mosaico::MicControl;
+use static_cell::StaticCell;
 
 const ES8311_ADDR: u8 = 0x19;
 const RATE: u32 = 24_000;
-const TX_DMA_BYTES: usize = 4096; // ~43 ms of 16-bit stereo @ 24 kHz.
-const TX_DMA_CHUNK: usize = 1024;
-const RX_DMA_BYTES: usize = 2048; // ~21 ms of 16-bit stereo RX @ 24 kHz (drained every tick).
+/// 6 x 512 B = 3072 B (~32 ms of 16-bit stereo @ 24 kHz; 5.33 ms GDMA EOF cadence).
+const TX_DMA_BYTES: usize = 3072;
+const TX_DMA_CHUNK: usize = 512;
+/// 8 x 512 B = 4096 B (~42.6 ms of 16-bit stereo RX @ 24 kHz; drained every <= 5.33 ms).
+const RX_DMA_BYTES: usize = 4096;
 const RX_DMA_CHUNK: usize = 512;
-/// Bounded PSRAM circular mic recording capacity: 4 seconds @ 24 kHz mono (~192 KiB in 8 MiB PSRAM).
+/// Bounded PSRAM circular mic recording capacity: 4 seconds @ 24 kHz mono (~192 KiB in PSRAM).
 const MAX_MIC_RECORD_SAMPLES: usize = RATE as usize * 4;
+const CMD_QUEUE_CAP: usize = 32;
+const CLIP_QUEUE_CAP: usize = mirui::audio::MAX_AUDIO_CLIPS * 2;
 static BANK: AudioBank = AudioBank::new(&[]);
 
 pub type SharedI2c = Rc<RefCell<I2c<'static, Blocking>>>;
+
+/// Diagnostic counters exposed to `[PERF]` logs to verify zero DMA underruns/overruns on silicon.
+pub static AUDIO_TX_RESTARTS: AtomicU32 = AtomicU32::new(0);
+pub static AUDIO_RX_RESTARTS: AtomicU32 = AtomicU32::new(0);
+
+static AUDIO_OUTPUT_READY: AtomicBool = AtomicBool::new(false);
+static AUDIO_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Wrapper for transferring `!Send` `Rc`-backed values strictly between Core 0 `main` and
+/// Core 0's `FROM_CPU_INTR3` `InterruptExecutor`.
+///
+/// SAFETY invariant: both producer and consumer execute exclusively on Core 0 and only access
+/// `AUDIO_MAILBOX` while interrupts are disabled inside `critical_section::with`; Core 1 never
+/// touches this module.
+struct Core0Send<T>(T);
+unsafe impl<T> Send for Core0Send<T> {}
+
+enum ClipOp {
+    Load(ClipId, Core0Send<AudioClip>),
+    Unload(ClipId),
+}
+
+struct AudioMailbox {
+    cmd_buf: [Option<AudioCommand>; CMD_QUEUE_CAP],
+    cmd_head: usize,
+    cmd_tail: usize,
+    cmd_len: usize,
+
+    clip_ops: [Option<ClipOp>; CLIP_QUEUE_CAP],
+    clip_len: usize,
+
+    pending_bank: Option<&'static AudioBank>,
+
+    mic_ctl: MicControl,
+    mic_reset_seq: u32,
+
+    // Telemetry published by `audio_dma_task` for lock-free reads from Core 0.
+    mixer_spectrum_packed: u64,
+    mic_level: u8,
+    mic_spectrum_packed: u64,
+    mic_recorded_ms: u32,
+}
+
+impl AudioMailbox {
+    const fn new() -> Self {
+        Self {
+            cmd_buf: [None; CMD_QUEUE_CAP],
+            cmd_head: 0,
+            cmd_tail: 0,
+            cmd_len: 0,
+            clip_ops: [const { None }; CLIP_QUEUE_CAP],
+            clip_len: 0,
+            pending_bank: None,
+            mic_ctl: MicControl {
+                listening: false,
+                recording: false,
+                clear_seq: 0,
+                play_seq: 0,
+                play_rate: Fixed::ONE,
+            },
+            mic_reset_seq: 0,
+            mixer_spectrum_packed: 0,
+            mic_level: 0,
+            mic_spectrum_packed: 0,
+            mic_recorded_ms: 0,
+        }
+    }
+
+    fn push_cmd(&mut self, cmd: AudioCommand) {
+        if self.cmd_len == CMD_QUEUE_CAP {
+            // Drop oldest command on burst overflow rather than stalling Core 0.
+            self.cmd_tail = (self.cmd_tail + 1) % CMD_QUEUE_CAP;
+            self.cmd_len -= 1;
+        }
+        self.cmd_buf[self.cmd_head] = Some(cmd);
+        self.cmd_head = (self.cmd_head + 1) % CMD_QUEUE_CAP;
+        self.cmd_len += 1;
+    }
+
+    fn pop_cmd(&mut self) -> Option<AudioCommand> {
+        if self.cmd_len == 0 {
+            return None;
+        }
+        let cmd = self.cmd_buf[self.cmd_tail].take();
+        self.cmd_tail = (self.cmd_tail + 1) % CMD_QUEUE_CAP;
+        self.cmd_len -= 1;
+        cmd
+    }
+
+    fn push_clip_op(&mut self, op: ClipOp) -> bool {
+        if self.clip_len >= CLIP_QUEUE_CAP {
+            return false;
+        }
+        self.clip_ops[self.clip_len] = Some(op);
+        self.clip_len += 1;
+        true
+    }
+}
+
+static AUDIO_MAILBOX: Mutex<RefCell<AudioMailbox>> = Mutex::new(RefCell::new(AudioMailbox::new()));
 
 /// Map perceptual user volume (`0..=100`) onto ES8311 DAC register `0x32` (0.5 dB / LSB,
 /// `0xBF` = 0.0 dB): `0` => `0x00` (soft-muted), `1%` => `0x79` (-35.0 dB),
@@ -76,10 +192,10 @@ pub struct MicSnapshot {
     pub recorded_ms: u32,
 }
 
-type Tx = I2sTx<'static, Blocking>;
-type TxStream = I2sTxDmaTransfer<'static, Blocking, DmaTxStreamBuf>;
-type Rx = I2sRx<'static, Blocking>;
-type RxStream = I2sRxDmaTransfer<'static, Blocking, DmaRxStreamBuf>;
+type Tx = I2sTx<'static, Async>;
+type TxStream = I2sTxDmaTransfer<'static, Async, DmaTxStreamBuf>;
+type Rx = I2sRx<'static, Async>;
+type RxStream = I2sRxDmaTransfer<'static, Async, DmaRxStreamBuf>;
 
 enum Playback {
     Idle(Tx, DmaTxStreamBuf),
@@ -91,30 +207,81 @@ enum MicRx {
     Active(RxStream),
 }
 
-struct OutputState {
-    i2c: SharedI2c,
-    playback: Option<Playback>,
-    mic_rx: Option<MicRx>,
-    pa_ctrl: Output<'static>,
+struct AudioEngine {
     mixer: AudioMixer<8>,
-    state: AudioOutputState,
-    codec_id: u16,
-    codec_ready: bool,
-    volume: u8,
-    muted: bool,
-
     mic_ctl: MicControl,
+    mic_reset_seq: u32,
     mic_spectrum: MicSpectrum,
     mic_pcm: Vec<i16>,
     mic_play: MicPlayback,
 }
 
+impl AudioEngine {
+    fn new(mic_pcm: Vec<i16>) -> Self {
+        Self {
+            mixer: AudioMixer::new(&BANK, RATE).expect("AudioMixer init"),
+            mic_ctl: MicControl {
+                play_rate: Fixed::ONE,
+                ..MicControl::default()
+            },
+            mic_reset_seq: 0,
+            mic_spectrum: MicSpectrum::new(RATE),
+            mic_pcm,
+            mic_play: MicPlayback::idle(),
+        }
+    }
+
+    fn fill(&mut self, bytes: &mut [u8], output_ready: bool) -> usize {
+        let aligned = bytes.len() & !3;
+        let dst = &mut bytes[..aligned];
+        if !output_ready
+            || (self.mixer.active_voice_count() == 0
+                && self.mixer.spectrum_packed() == 0
+                && !self.mic_play.active)
+        {
+            dst.fill(0);
+            return aligned;
+        }
+        let mut samples = [0i16; 32];
+        for block in dst.chunks_mut(samples.len() * 4) {
+            let count = block.len() / 4;
+            let mono = &mut samples[..count];
+            self.mixer.render_mono(mono);
+            if self.mic_play.active {
+                for s in mono.iter_mut() {
+                    if let Some(m) = self.mic_play.next_sample(&self.mic_pcm) {
+                        *s = s.saturating_add(m);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for (frame, sample) in block.as_chunks_mut::<4>().0.iter_mut().zip(mono) {
+                let [lo, hi] = sample.to_le_bytes();
+                *frame = [lo, hi, lo, hi];
+            }
+        }
+        aligned
+    }
+}
+
+struct ControlState {
+    i2c: SharedI2c,
+    pa_ctrl: Output<'static>,
+    state: AudioOutputState,
+    codec_id: u16,
+    codec_ready: bool,
+    volume: u8,
+    muted: bool,
+}
+
 #[derive(Clone)]
-pub struct Speaker(Rc<RefCell<OutputState>>);
+pub struct Speaker(Rc<RefCell<ControlState>>);
 
 impl Speaker {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        swi: FROM_CPU_INTR3<'static>,
         i2c: SharedI2c,
         i2s0: I2S0<'static>,
         dma: DMA_CH0<'static>,
@@ -126,7 +293,7 @@ impl Speaker {
         pa_pin: GPIO45<'static>,
     ) -> Self {
         // Keep Class-D amplifier muted during I2S clock startup & ES8311 power-up to avoid pop.
-        let mut pa_ctrl = Output::new(pa_pin, Level::Low, OutputConfig::default());
+        let pa_ctrl = Output::new(pa_pin, Level::Low, OutputConfig::default());
 
         let config = TdmConfig::new_tdm_philips()
             .with_sample_rate(Rate::from_hz(RATE))
@@ -136,57 +303,34 @@ impl Speaker {
         let i2s = I2s::new(i2s0, dma, config)
             .expect("I2S0 configuration")
             .with_mclk(mclk);
-        let tx = i2s
-            .i2s_tx
-            .with_bclk(bclk)
-            .with_ws(ws)
-            .with_dout(dout)
-            .build();
-        let rx = i2s.i2s_rx.with_din(din).build();
 
         let (codec_id, codec_ready) = {
             let mut bus = i2c.borrow_mut();
             init_es8311_24k(&mut bus)
         };
 
-        // Static internal DMA-capable SRAM ring buffers (never placed in PSRAM).
-        let mut tx_buffer = esp_hal::dma_tx_stream_buffer!(TX_DMA_BYTES, TX_DMA_CHUNK);
-        tx_buffer.push_with(|bytes| {
-            bytes.fill(0);
-            bytes.len()
-        });
-        let rx_buffer = esp_hal::dma_rx_stream_buffer!(RX_DMA_BYTES, RX_DMA_CHUNK);
+        // Pre-allocate the 4-second mic recording buffer once in 8 MiB PSRAM on Core 0 so the
+        // preemptive Priority2 audio task performs ZERO heap allocations while recording/playing.
+        let mut mic_pcm = Vec::new();
+        let _ = mic_pcm.try_reserve_exact(MAX_MIC_RECORD_SAMPLES);
 
-        let playback = if codec_ready {
-            match tx.write(tx_buffer) {
-                Ok(stream) => {
-                    pa_ctrl.set_high();
-                    Playback::Playing(stream)
-                }
-                Err((_, tx, buffer)) => Playback::Idle(tx, buffer),
-            }
-        } else {
-            Playback::Idle(tx, tx_buffer)
-        };
+        if codec_ready {
+            static EXECUTOR: StaticCell<InterruptExecutor<3>> = StaticCell::new();
+            let executor = EXECUTOR.init(InterruptExecutor::new(swi));
+            let spawner = executor.start(Priority::Priority2);
+            spawner.spawn(
+                audio_dma_task(i2s, bclk, ws, dout, din, mic_pcm).expect("audio_dma_task spawn"),
+            );
+        }
 
-        Self(Rc::new(RefCell::new(OutputState {
+        Self(Rc::new(RefCell::new(ControlState {
             i2c,
-            playback: Some(playback),
-            mic_rx: Some(MicRx::Idle(rx, rx_buffer)),
             pa_ctrl,
-            mixer: AudioMixer::new(&BANK, RATE).expect("AudioMixer init"),
             state: AudioOutputState::Stopped,
             codec_id,
             codec_ready,
             volume: mirui_mosaico::DEFAULT_VOLUME,
             muted: false,
-            mic_ctl: MicControl {
-                play_rate: Fixed::ONE,
-                ..MicControl::default()
-            },
-            mic_spectrum: MicSpectrum::new(RATE),
-            mic_pcm: Vec::new(),
-            mic_play: MicPlayback::idle(),
         })))
     }
 
@@ -221,93 +365,50 @@ impl Speaker {
 
     /// Reset microphone RX, spectrum, playback, and PSRAM recording buffer on module hot-reload.
     pub fn reset_mic(&self) {
-        let mut out = self.0.borrow_mut();
-        out.stop_mic_rx();
-        out.mic_spectrum.reset();
-        out.mic_play.active = false;
-        out.mic_pcm.clear();
-        out.mic_ctl = MicControl {
-            play_rate: Fixed::ONE,
-            ..MicControl::default()
-        };
+        critical_section::with(|cs| {
+            let mut mb = AUDIO_MAILBOX.borrow(cs).borrow_mut();
+            mb.mic_reset_seq = mb.mic_reset_seq.wrapping_add(1);
+            mb.mic_ctl = MicControl {
+                play_rate: Fixed::ONE,
+                ..MicControl::default()
+            };
+            mb.mic_level = 0;
+            mb.mic_spectrum_packed = 0;
+            mb.mic_recorded_ms = 0;
+        });
+        AUDIO_WAKE.signal(());
     }
 
     /// Apply microphone listening/recording/clear/playback requests from `MosaicoMic`.
     pub fn sync_mic(&self, ctl: MicControl) {
-        let mut out = self.0.borrow_mut();
-        let prev = out.mic_ctl;
-        out.mic_ctl = ctl;
-
-        let actions = plan_mic_sync(
-            MicSyncState {
-                listening: prev.listening,
-                recording: prev.recording,
-                clear_seq: prev.clear_seq,
-                play_seq: prev.play_seq,
-            },
-            MicSyncState {
-                listening: ctl.listening,
-                recording: ctl.recording,
-                clear_seq: ctl.clear_seq,
-                play_seq: ctl.play_seq,
-            },
-            !out.mic_pcm.is_empty(),
-        );
-        if actions.stop_playback {
-            out.mic_play.active = false;
-        }
-        if actions.clear_pcm {
-            out.mic_pcm.clear();
-        }
-        if actions.start_recording && out.mic_pcm.capacity() < MAX_MIC_RECORD_SAMPLES {
-            let _ = out.mic_pcm.try_reserve(MAX_MIC_RECORD_SAMPLES);
-        }
-        if actions.start_playback {
-            let len = out.mic_pcm.len();
-            out.mic_play.start(ctl.play_rate, len);
-        }
-
-        let want_rx = out.codec_ready && actions.want_rx;
-        if !want_rx {
-            out.stop_mic_rx();
-            out.mic_spectrum.reset();
-        } else {
-            out.start_mic_rx();
-        }
+        critical_section::with(|cs| {
+            AUDIO_MAILBOX.borrow(cs).borrow_mut().mic_ctl = ctl;
+        });
+        AUDIO_WAKE.signal(());
     }
 
     /// Latest microphone spectrum & recording duration snapshot for `MosaicoTelemetry`.
     pub fn mic_snapshot(&self) -> MicSnapshot {
-        let out = self.0.borrow();
-        let recorded_ms = ((out.mic_pcm.len() as u64 * 1000) / u64::from(RATE)) as u32;
-        MicSnapshot {
-            level: out.mic_spectrum.level(),
-            spectrum_packed: out.mic_spectrum.packed(),
-            recorded_ms,
-        }
+        critical_section::with(|cs| {
+            let mb = AUDIO_MAILBOX.borrow(cs).borrow();
+            MicSnapshot {
+                level: mb.mic_level,
+                spectrum_packed: mb.mic_spectrum_packed,
+                recorded_ms: mb.mic_recorded_ms,
+            }
+        })
     }
 
     pub fn plugin(&self) -> AudioPlugin<Self, 16> {
         AudioPlugin::with_capacity(self.clone(), &BANK)
     }
 
-    /// Refill the I2S TX DMA stream and drain on-demand I2S RX mic DMA (called every loop tick).
-    pub fn pump(&self) {
-        let mut out = self.0.borrow_mut();
-        if !out.codec_ready {
-            return;
-        }
-        if out.state == AudioOutputState::Ready {
-            let playback = out.playback.take().expect("I2S TX DMA ownership");
-            out.playback = Some(out.refill_tx(playback));
-        }
-        if out.mic_ctl.listening || out.mic_ctl.recording {
-            out.pump_mic_rx();
-        }
-    }
+    /// Retained as a lightweight wake hook for symmetry with the Core 0 main loop; actual I2S TX/RX
+    /// DMA servicing runs preemptively inside `audio_dma_task` on `FROM_CPU_INTR3` (`Priority2`).
+    pub fn pump(&self) {}
 }
 
-impl OutputState {
+impl ControlState {
     fn is_output_audible(&self) -> bool {
         self.codec_ready && self.state == AudioOutputState::Ready && !self.muted && self.volume > 0
     }
@@ -333,126 +434,6 @@ impl OutputState {
             self.pa_ctrl.set_low();
         }
     }
-
-    fn start_mic_rx(&mut self) {
-        let rx_state = self.mic_rx.take().expect("I2S RX ownership");
-        self.mic_rx = Some(match rx_state {
-            MicRx::Active(stream) => MicRx::Active(stream),
-            MicRx::Idle(rx, buf) => match rx.read(buf) {
-                Ok(stream) => MicRx::Active(stream),
-                Err((_, rx, buf)) => MicRx::Idle(rx, buf),
-            },
-        });
-    }
-
-    fn stop_mic_rx(&mut self) {
-        let rx_state = self.mic_rx.take().expect("I2S RX ownership");
-        self.mic_rx = Some(match rx_state {
-            MicRx::Idle(rx, buf) => MicRx::Idle(rx, buf),
-            MicRx::Active(stream) => {
-                let (rx, buf) = stream.stop();
-                MicRx::Idle(rx, buf)
-            }
-        });
-    }
-
-    fn pump_mic_rx(&mut self) {
-        let mut rx_state = self.mic_rx.take().expect("I2S RX ownership");
-        let mut scratch = [0u8; 512];
-        if let MicRx::Active(ref mut stream) = rx_state {
-            for _ in 0..8 {
-                let n = stream.pop(&mut scratch);
-                if n < 4 {
-                    break;
-                }
-                for frame in scratch[..n].as_chunks::<4>().0 {
-                    // Left channel 16-bit LE mono sample from ES8311 ADC.
-                    let sample = i16::from_le_bytes([frame[0], frame[1]]);
-                    self.mic_spectrum.push(sample);
-                    let cap = self.mic_pcm.capacity().min(MAX_MIC_RECORD_SAMPLES);
-                    if self.mic_ctl.recording && self.mic_pcm.len() < cap {
-                        self.mic_pcm.push(sample);
-                    }
-                }
-            }
-            if stream.is_done()
-                && let MicRx::Active(s) = rx_state
-            {
-                let (_, rx, buf) = s.wait();
-                rx_state = match rx.read(buf) {
-                    Ok(stream) => MicRx::Active(stream),
-                    Err((_, rx, buf)) => MicRx::Idle(rx, buf),
-                };
-            }
-        }
-        self.mic_rx = Some(rx_state);
-    }
-
-    fn refill_tx(&mut self, playback: Playback) -> Playback {
-        let (tx, mut buffer) = match playback {
-            Playback::Idle(tx, buffer) => (tx, buffer),
-            Playback::Playing(mut stream) if !stream.is_done() => {
-                // Keep BCLK/WS/zero-PCM continuous so ES8311 never clicks or clips on short tones.
-                stream.push_with(|bytes| self.fill(bytes));
-                return Playback::Playing(stream);
-            }
-            Playback::Playing(stream) => {
-                let (result, tx, buffer) = stream.wait();
-                if result.is_err() {
-                    self.state = AudioOutputState::Failed;
-                    self.pa_ctrl.set_low();
-                    return Playback::Idle(tx, buffer);
-                }
-                (tx, buffer)
-            }
-        };
-        buffer.push_with(|bytes| self.fill(bytes));
-        match tx.write(buffer) {
-            Ok(stream) => {
-                if self.is_output_audible() {
-                    self.pa_ctrl.set_high();
-                } else {
-                    self.pa_ctrl.set_low();
-                }
-                Playback::Playing(stream)
-            }
-            Err((_, tx, buffer)) => {
-                self.state = AudioOutputState::Failed;
-                self.pa_ctrl.set_low();
-                Playback::Idle(tx, buffer)
-            }
-        }
-    }
-
-    fn fill(&mut self, bytes: &mut [u8]) -> usize {
-        if self.mixer.active_voice_count() == 0
-            && self.mixer.spectrum_packed() == 0
-            && !self.mic_play.active
-        {
-            bytes.fill(0);
-            return bytes.len();
-        }
-        let mut samples = [0i16; 32];
-        for block in bytes.chunks_mut(samples.len() * 4) {
-            let count = block.len() / 4;
-            let mono = &mut samples[..count];
-            self.mixer.render_mono(mono);
-            if self.mic_play.active {
-                for s in mono.iter_mut() {
-                    if let Some(m) = self.mic_play.next_sample(&self.mic_pcm) {
-                        *s = s.saturating_add(m);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            for (frame, sample) in block.as_chunks_mut::<4>().0.iter_mut().zip(mono) {
-                let [lo, hi] = sample.to_le_bytes();
-                *frame = [lo, hi, lo, hi];
-            }
-        }
-        bytes.len()
-    }
 }
 
 impl AudioSink for Speaker {
@@ -460,12 +441,25 @@ impl AudioSink for Speaker {
 
     fn start(&mut self, bank: &'static AudioBank) -> Result<(), Self::Error> {
         let mut out = self.0.borrow_mut();
-        out.mixer = AudioMixer::new(bank, RATE)?;
         out.state = if out.codec_ready {
             AudioOutputState::Ready
         } else {
             AudioOutputState::Failed
         };
+        AUDIO_OUTPUT_READY.store(out.state == AudioOutputState::Ready, Ordering::Release);
+        critical_section::with(|cs| {
+            let mut mb = AUDIO_MAILBOX.borrow(cs).borrow_mut();
+            mb.pending_bank = Some(bank);
+            mb.cmd_head = 0;
+            mb.cmd_tail = 0;
+            mb.cmd_len = 0;
+            mb.clip_len = 0;
+            for slot in &mut mb.clip_ops {
+                *slot = None;
+            }
+            mb.mixer_spectrum_packed = 0;
+        });
+        AUDIO_WAKE.signal(());
         if out.is_output_audible() {
             out.pa_ctrl.set_high();
         } else {
@@ -475,42 +469,57 @@ impl AudioSink for Speaker {
     }
 
     fn submit(&mut self, command: AudioCommand) -> Result<(), Self::Error> {
-        let mut out = self.0.borrow_mut();
-        out.mixer.apply(command)
+        critical_section::with(|cs| {
+            AUDIO_MAILBOX.borrow(cs).borrow_mut().push_cmd(command);
+        });
+        AUDIO_WAKE.signal(());
+        Ok(())
     }
 
     fn load_clip(&mut self, id: ClipId, clip: AudioClip) -> Result<(), Self::Error> {
-        self.0.borrow_mut().mixer.load_clip(id, clip);
+        critical_section::with(|cs| {
+            let _ = AUDIO_MAILBOX
+                .borrow(cs)
+                .borrow_mut()
+                .push_clip_op(ClipOp::Load(id, Core0Send(clip)));
+        });
+        AUDIO_WAKE.signal(());
         Ok(())
     }
 
     fn unload_clip(&mut self, id: ClipId) -> Result<(), Self::Error> {
-        self.0.borrow_mut().mixer.unload_clip(id);
+        critical_section::with(|cs| {
+            let _ = AUDIO_MAILBOX
+                .borrow(cs)
+                .borrow_mut()
+                .push_clip_op(ClipOp::Unload(id));
+        });
+        AUDIO_WAKE.signal(());
         Ok(())
     }
 
     fn spectrum_packed(&self) -> u64 {
-        self.0.borrow().mixer.spectrum_packed()
+        critical_section::with(|cs| AUDIO_MAILBOX.borrow(cs).borrow().mixer_spectrum_packed)
     }
 
     fn suspend(&mut self) {
         let mut out = self.0.borrow_mut();
         out.pa_ctrl.set_low();
-        out.stop_mic_rx();
         out.state = AudioOutputState::Suspended;
+        AUDIO_OUTPUT_READY.store(false, Ordering::Release);
+        AUDIO_WAKE.signal(());
     }
 
     fn resume(&mut self) -> Result<(), Self::Error> {
         let mut out = self.0.borrow_mut();
         if out.codec_ready {
             out.state = AudioOutputState::Ready;
+            AUDIO_OUTPUT_READY.store(true, Ordering::Release);
+            AUDIO_WAKE.signal(());
             if out.is_output_audible() {
                 out.pa_ctrl.set_high();
             } else {
                 out.pa_ctrl.set_low();
-            }
-            if out.mic_ctl.listening || out.mic_ctl.recording {
-                out.start_mic_rx();
             }
         }
         Ok(())
@@ -519,12 +528,268 @@ impl AudioSink for Speaker {
     fn stop(&mut self) {
         let mut out = self.0.borrow_mut();
         out.pa_ctrl.set_low();
-        out.stop_mic_rx();
         out.state = AudioOutputState::Stopped;
+        AUDIO_OUTPUT_READY.store(false, Ordering::Release);
+        AUDIO_WAKE.signal(());
     }
 
     fn state(&self) -> AudioOutputState {
         self.0.borrow().state
+    }
+}
+
+#[embassy_executor::task]
+async fn audio_dma_task(
+    i2s: I2s<'static, Blocking>,
+    bclk: GPIO37<'static>,
+    ws: GPIO49<'static>,
+    dout: GPIO52<'static>,
+    din: GPIO40<'static>,
+    mic_pcm: Vec<i16>,
+) {
+    let i2s = i2s.into_async();
+    let tx = i2s
+        .i2s_tx
+        .with_bclk(bclk)
+        .with_ws(ws)
+        .with_dout(dout)
+        .build();
+    let rx = i2s.i2s_rx.with_din(din).build();
+
+    // Heap-allocate engine struct once in PSRAM so the interrupt task stack stays tiny.
+    let mut engine = Box::new(AudioEngine::new(mic_pcm));
+
+    // Static internal DMA-capable SRAM ring buffers (never placed in PSRAM).
+    let mut tx_buffer = esp_hal::dma_tx_stream_buffer!(TX_DMA_BYTES, TX_DMA_CHUNK);
+    tx_buffer.push_with(|bytes| {
+        bytes.fill(0);
+        bytes.len()
+    });
+    let rx_buffer = esp_hal::dma_rx_stream_buffer!(RX_DMA_BYTES, RX_DMA_CHUNK);
+
+    let mut playback = match tx.write(tx_buffer) {
+        Ok(stream) => Playback::Playing(stream),
+        Err((_, tx, buf)) => Playback::Idle(tx, buf),
+    };
+    let mut mic_rx = MicRx::Idle(rx, rx_buffer);
+    let mut rx_scratch = [0u8; 512];
+
+    loop {
+        let output_ready = AUDIO_OUTPUT_READY.load(Ordering::Acquire);
+
+        // 1. Drain mailbox commands, clip ops, and mic state transitions under a brief critical section.
+        let mut pending_cmds = [None; CMD_QUEUE_CAP];
+        let mut cmd_count = 0usize;
+        let mut pending_clips: [Option<ClipOp>; CLIP_QUEUE_CAP] = [const { None }; CLIP_QUEUE_CAP];
+        let mut clip_count = 0usize;
+        let (pending_bank, next_mic_ctl, next_reset_seq) = critical_section::with(|cs| {
+            let mut mb = AUDIO_MAILBOX.borrow(cs).borrow_mut();
+            let bank = mb.pending_bank.take();
+            while cmd_count < CMD_QUEUE_CAP {
+                if let Some(cmd) = mb.pop_cmd() {
+                    pending_cmds[cmd_count] = Some(cmd);
+                    cmd_count += 1;
+                } else {
+                    break;
+                }
+            }
+            for i in 0..mb.clip_len {
+                pending_clips[i] = mb.clip_ops[i].take();
+            }
+            clip_count = mb.clip_len;
+            mb.clip_len = 0;
+            (bank, mb.mic_ctl, mb.mic_reset_seq)
+        });
+
+        if let Some(bank) = pending_bank
+            && let Ok(fresh) = AudioMixer::new(bank, RATE)
+        {
+            engine.mixer = fresh;
+        }
+        for op in pending_clips[..clip_count]
+            .iter_mut()
+            .filter_map(Option::take)
+        {
+            match op {
+                ClipOp::Load(id, Core0Send(clip)) => engine.mixer.load_clip(id, clip),
+                ClipOp::Unload(id) => engine.mixer.unload_clip(id),
+            }
+        }
+        for cmd in pending_cmds[..cmd_count]
+            .iter_mut()
+            .filter_map(Option::take)
+        {
+            let _ = engine.mixer.apply(cmd);
+        }
+
+        if next_reset_seq != engine.mic_reset_seq {
+            engine.mic_reset_seq = next_reset_seq;
+            mic_rx = stop_mic_rx(mic_rx);
+            engine.mic_spectrum.reset();
+            engine.mic_play.active = false;
+            engine.mic_pcm.clear();
+            engine.mic_ctl = MicControl {
+                play_rate: Fixed::ONE,
+                ..MicControl::default()
+            };
+        }
+
+        if next_mic_ctl != engine.mic_ctl {
+            let prev = engine.mic_ctl;
+            engine.mic_ctl = next_mic_ctl;
+            let actions = plan_mic_sync(
+                MicSyncState {
+                    listening: prev.listening,
+                    recording: prev.recording,
+                    clear_seq: prev.clear_seq,
+                    play_seq: prev.play_seq,
+                },
+                MicSyncState {
+                    listening: next_mic_ctl.listening,
+                    recording: next_mic_ctl.recording,
+                    clear_seq: next_mic_ctl.clear_seq,
+                    play_seq: next_mic_ctl.play_seq,
+                },
+                !engine.mic_pcm.is_empty(),
+            );
+            if actions.stop_playback {
+                engine.mic_play.active = false;
+            }
+            if actions.clear_pcm {
+                engine.mic_pcm.clear();
+            }
+            if actions.start_playback {
+                engine
+                    .mic_play
+                    .start(next_mic_ctl.play_rate, &engine.mic_pcm);
+            }
+            if output_ready && actions.want_rx {
+                mic_rx = start_mic_rx(mic_rx);
+            } else {
+                mic_rx = stop_mic_rx(mic_rx);
+                engine.mic_spectrum.reset();
+            }
+        } else if !output_ready {
+            mic_rx = stop_mic_rx(mic_rx);
+        }
+
+        // 2. Top up EVERY available byte in the circular TX DMA ring (handles wraparound completely).
+        playback = match playback {
+            Playback::Playing(mut stream) if !stream.is_done() => {
+                while stream.available_bytes() >= 4 {
+                    let pushed = stream.push_with(|bytes| engine.fill(bytes, output_ready));
+                    if pushed == 0 {
+                        break;
+                    }
+                }
+                Playback::Playing(stream)
+            }
+            other => {
+                let (tx, mut buf) = match other {
+                    Playback::Idle(tx, buf) => (tx, buf),
+                    Playback::Playing(stream) => {
+                        AUDIO_TX_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                        let (_, tx, buf) = stream.wait();
+                        (tx, buf)
+                    }
+                };
+                buf.push_with(|bytes| engine.fill(bytes, output_ready));
+                match tx.write(buf) {
+                    Ok(stream) => Playback::Playing(stream),
+                    Err((_, tx, buf)) => Playback::Idle(tx, buf),
+                }
+            }
+        };
+
+        // 3. Drain active on-demand I2S RX mic DMA completely on every ~5 ms wakeup (zero overruns!).
+        if output_ready && (engine.mic_ctl.listening || engine.mic_ctl.recording) {
+            if matches!(mic_rx, MicRx::Idle(_, _)) {
+                mic_rx = start_mic_rx(mic_rx);
+            }
+            if let MicRx::Active(stream) = &mut mic_rx {
+                loop {
+                    let n = stream.pop(&mut rx_scratch);
+                    if n < 4 {
+                        break;
+                    }
+                    let cap = engine.mic_pcm.capacity().min(MAX_MIC_RECORD_SAMPLES);
+                    for frame in rx_scratch[..n].as_chunks::<4>().0 {
+                        let sample = i16::from_le_bytes([frame[0], frame[1]]);
+                        engine.mic_spectrum.push(sample);
+                        if engine.mic_ctl.recording && engine.mic_pcm.len() < cap {
+                            engine.mic_pcm.push(sample);
+                        }
+                    }
+                }
+                if stream.is_done() {
+                    AUDIO_RX_RESTARTS.fetch_add(1, Ordering::Relaxed);
+                    mic_rx = restart_mic_rx(mic_rx);
+                }
+            }
+        }
+
+        // 4. Publish live spectrum & recording telemetry back to Core 0.
+        let mixer_spec = engine.mixer.spectrum_packed();
+        let mic_lvl = engine.mic_spectrum.level();
+        let mic_spec = engine.mic_spectrum.packed();
+        let rec_ms = ((engine.mic_pcm.len() as u64 * 1000) / u64::from(RATE)) as u32;
+        critical_section::with(|cs| {
+            let mut mb = AUDIO_MAILBOX.borrow(cs).borrow_mut();
+            mb.mixer_spectrum_packed = mixer_spec;
+            mb.mic_level = mic_lvl;
+            mb.mic_spectrum_packed = mic_spec;
+            mb.mic_recorded_ms = rec_ms;
+        });
+
+        // 5. Sleep until GDMA finishes the next 512 B descriptor (~5.33 ms), Core 0 sends a
+        //    command, or the 4 ms safety fallback expires.
+        match &mut playback {
+            Playback::Playing(stream) => {
+                if !stream.is_done() && stream.available_bytes() < 4 {
+                    let _ = select(
+                        stream.wait_for_available_async(),
+                        select(AUDIO_WAKE.wait(), Timer::after(Duration::from_millis(4))),
+                    )
+                    .await;
+                }
+            }
+            Playback::Idle(_, _) => {
+                let _ = select(AUDIO_WAKE.wait(), Timer::after(Duration::from_millis(4))).await;
+            }
+        }
+    }
+}
+
+fn start_mic_rx(rx_state: MicRx) -> MicRx {
+    match rx_state {
+        MicRx::Active(stream) => MicRx::Active(stream),
+        MicRx::Idle(rx, buf) => match rx.read(buf) {
+            Ok(stream) => MicRx::Active(stream),
+            Err((_, rx, buf)) => MicRx::Idle(rx, buf),
+        },
+    }
+}
+
+fn stop_mic_rx(rx_state: MicRx) -> MicRx {
+    match rx_state {
+        MicRx::Idle(rx, buf) => MicRx::Idle(rx, buf),
+        MicRx::Active(stream) => {
+            let (rx, buf) = stream.stop();
+            MicRx::Idle(rx, buf)
+        }
+    }
+}
+
+fn restart_mic_rx(rx_state: MicRx) -> MicRx {
+    match rx_state {
+        MicRx::Idle(rx, buf) => start_mic_rx(MicRx::Idle(rx, buf)),
+        MicRx::Active(stream) => {
+            let (_, rx, buf) = stream.wait();
+            match rx.read(buf) {
+                Ok(stream) => MicRx::Active(stream),
+                Err((_, rx, buf)) => MicRx::Idle(rx, buf),
+            }
+        }
     }
 }
 
