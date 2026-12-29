@@ -4,10 +4,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::pure::{
-    MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, atan2_deg, crc16_modbus,
-    decode_kv_map, encode_kv_map, extract_eeprom_board_name, is_gen_newer_or_eq, isqrt_u32,
+    MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, atan2_deg,
+    co5300_brightness_reg, co5300_power_brightness, crc16_modbus, decode_kv_map, encode_kv_map,
+    es8311_volume_reg, extract_eeprom_board_name, is_gen_newer_or_eq, isqrt_u32,
     parse_aht30_sample, parse_mosaico_eeprom_v1, plan_mic_sync, sht4x_crc8,
 };
+use mirui::app::power::PowerLevel;
 use mirui::prelude::Fixed;
 
 #[test]
@@ -297,4 +299,32 @@ fn plan_mic_sync_prevents_unsolicited_playback_on_hot_reload_and_preserves_norma
             want_rx: false,
         }
     );
+}
+
+#[test]
+fn perceptual_es8311_volume_and_co5300_brightness_follow_stevens_and_cie1931() {
+    // ES8311 Stevens' Power Law: 0 = mute, 100 = 0xCA (+5.5 dB), 50 = -9.5 dB below max (19 half-dB steps).
+    assert_eq!(es8311_volume_reg(0), 0x00);
+    assert_eq!(es8311_volume_reg(1), 0x76);
+    assert_eq!(es8311_volume_reg(100), 0xCA);
+    assert_eq!(es8311_volume_reg(100) - es8311_volume_reg(50), 19);
+    for p in 1..=100u8 {
+        assert!(es8311_volume_reg(p) >= es8311_volume_reg(p - 1));
+    }
+
+    // CO5300 CIE 1931 L*: 50% slider (~128) maps near ~52/255 (~20% linear luminance), not 128!
+    assert_eq!(co5300_brightness_reg(255), 255);
+    assert_eq!(co5300_brightness_reg(1), 6);
+    let mid = co5300_brightness_reg(128);
+    assert!((46..=58).contains(&mid), "mid={mid}");
+    for b in 1..=255u8 {
+        assert!(co5300_brightness_reg(b) >= co5300_brightness_reg(b - 1));
+    }
+
+    // Power-level dimming scales in perceptual space before CIE 1931 conversion.
+    let active = co5300_power_brightness(255, PowerLevel::Active).unwrap();
+    let dimmed = co5300_power_brightness(255, PowerLevel::Dimmed).unwrap();
+    let ambient = co5300_power_brightness(255, PowerLevel::Ambient).unwrap();
+    assert!(active > dimmed && dimmed > ambient && ambient >= 6);
+    assert_eq!(co5300_power_brightness(255, PowerLevel::Standby), None);
 }

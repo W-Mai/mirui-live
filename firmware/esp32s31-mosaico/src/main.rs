@@ -65,7 +65,8 @@ use static_cell::ConstStaticCell;
 use audio::{AUDIO_RX_RESTARTS, AUDIO_TX_RESTARTS, Speaker};
 use board::{
     BoardVariant, ButtonAction, FB_BYTES, HIDPI_SCALE, HapticMotor, LCD_H, LCD_W, SideButton,
-    clock_ns, enable_vcc_3v3_soft_start, init_co5300, init_i2c0, init_touch_on_i2c, now_ms, now_us,
+    TE_LOCKS, TE_TIMEOUTS, TE_WAIT_US, clock_ns, enable_vcc_3v3_soft_start, init_co5300, init_i2c0,
+    init_touch_on_i2c, now_ms, now_us,
 };
 use nand::{NandKvStorage, NandPinStore, Spi2Nand};
 use ppa_renderer::{
@@ -472,10 +473,13 @@ fn main() -> ! {
     let d2 = peripherals.GPIO35.degrade();
     let d3 = peripherals.GPIO9.degrade();
     let cs_pin = peripherals.GPIO50.degrade();
+    let te_pin = peripherals.GPIO43.degrade();
     let mut cpu_control = CpuControl::new(peripherals.CPU_CTRL);
     let _core1_guard = cpu_control
         .start_app_core(CORE1_STACK.take(), move || {
-            let mut lcd = init_co5300(spi3, dma_ch, lcd_scl, d0, d1, d2, d3, cs_pin, lcd_rst);
+            let mut lcd = init_co5300(
+                spi3, dma_ch, lcd_scl, d0, d1, d2, d3, cs_pin, lcd_rst, te_pin,
+            );
             let mut applied_power = PowerLevel::Active;
             let mut applied_brightness = DEFAULT_BRIGHTNESS;
             FLUSH_Q.lcd_ready.store(true, Ordering::Release);
@@ -911,11 +915,14 @@ fn main() -> ! {
             let us = |v: Option<u64>| v.map(|ns| (ns / 1000) as u32).unwrap_or(0);
             let aud_tx_r = AUDIO_TX_RESTARTS.load(Ordering::Relaxed);
             let aud_rx_r = AUDIO_RX_RESTARTS.load(Ordering::Relaxed);
+            let te_us = TE_WAIT_US.load(Ordering::Relaxed);
+            let te_ok = TE_LOCKS.load(Ordering::Relaxed);
+            let te_miss = TE_TIMEOUTS.load(Ordering::Relaxed);
             let (sl, slid, sr, srid) = subboards.borrow().summary();
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us px={px} ppa={ppa_calls}/{srm_calls} aud={aud_tx_r}/{aud_rx_r} sl={sl:?}#0x{slid:02x}/{sr:?}#0x{srid:02x}",
+                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls} aud={aud_tx_r}/{aud_rx_r} sl={sl:?}#0x{slid:02x}/{sr:?}#0x{srid:02x}",
                     us(t.input_ns()),
                     us(t.systems_ns()),
                     us(t.layout_ns()),

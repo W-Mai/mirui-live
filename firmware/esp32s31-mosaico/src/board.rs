@@ -10,6 +10,7 @@
 
 use alloc::rc::Rc;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use esp_hal::{
     delay::Delay,
@@ -27,6 +28,12 @@ use mirui::app::power::PowerLevel;
 use mirui::prelude::{Fixed, PhysicalRect};
 use mirui::surface::{DisplayRotation, InputEvent, PointerButton, PointerKind};
 use mirui_live::wire::{XrayRect, XrayState};
+use mirui_live_esp32s31_mosaico::pure::{co5300_brightness_reg, co5300_power_brightness};
+
+/// Diagnostic counters for CO5300 hardware TE (`GPIO43`) V-Sync lock on Core 1.
+pub static TE_WAIT_US: AtomicU32 = AtomicU32::new(0);
+pub static TE_LOCKS: AtomicU32 = AtomicU32::new(0);
+pub static TE_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 
 pub const LCD_W: u16 = 480;
 pub const LCD_H: u16 = 480;
@@ -93,13 +100,17 @@ pub fn enable_vcc_3v3_soft_start(vcc_en: &mut Output<'_>) {
 }
 
 /// CO5300 480x480 QSPI AMOLED driver over `SPI3` + `DMA_AXI_CH0` with ping-pong
-/// zero-copy DMA packing (CPU fills `buf_b` while AXI-GDMA streams `buf_a`).
+/// zero-copy DMA packing (CPU fills `buf_b` while AXI-GDMA streams `buf_a`)
+/// and hardware `TE` (`GPIO43`) V-blank synchronization for tear-free 60 Hz flushes.
 pub struct Co5300 {
     spi: Option<SpiDma<'static, esp_hal::Blocking>>,
     ping_a: Option<DmaTxBuf>,
     ping_b: Option<DmaTxBuf>,
     cs: Output<'static>,
     rst: Output<'static>,
+    te: Input<'static>,
+    te_miss_streak: u8,
+    te_probe_countdown: u8,
     brightness: u8,
     power_level: PowerLevel,
     sleeping: bool,
@@ -112,6 +123,7 @@ impl Co5300 {
         ping_b: DmaTxBuf,
         cs: Output<'static>,
         rst: Output<'static>,
+        te: Input<'static>,
     ) -> Self {
         Self {
             spi: Some(spi),
@@ -119,10 +131,60 @@ impl Co5300 {
             ping_b: Some(ping_b),
             cs,
             rst,
+            te,
+            te_miss_streak: 0,
+            te_probe_countdown: 0,
             brightness: 0xFF,
             power_level: PowerLevel::Active,
             sleeping: false,
         }
+    }
+
+    /// Synchronize the start of a QSPI RAMWR flush to the CO5300 `TE` (`GPIO43`)
+    /// rising edge (V-blank start at 60 Hz). Since 80 MHz QSPI finishes a full
+    /// 480x480 frame in ~13.6 ms (< 16.67 ms panel scan), starting on the TE edge
+    /// keeps RAM writes ahead of the OLED scanline sweep and eliminates tearing.
+    ///
+    /// Strictly time-bounded (`<= 18 ms`) with automatic backoff if TE is absent
+    /// or disabled during sleep so Core 1 can never stall.
+    fn wait_for_te(&mut self) {
+        if self.sleeping {
+            return;
+        }
+        if self.te_miss_streak >= 3 {
+            if self.te_probe_countdown > 0 {
+                self.te_probe_countdown -= 1;
+                return;
+            }
+            self.te_probe_countdown = 60;
+        }
+        let t0 = now_us();
+        // If TE is already high (mid-V-blank or stuck), wait briefly for low first
+        // so we lock onto a fresh rising edge rather than trailing V-blank.
+        if self.te.is_high() {
+            while self.te.is_high() {
+                if now_us().saturating_sub(t0) >= 2_500 {
+                    self.te_miss_streak = self.te_miss_streak.saturating_add(1);
+                    TE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                    TE_WAIT_US.store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
+                    return;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        while self.te.is_low() {
+            if now_us().saturating_sub(t0) >= 18_000 {
+                self.te_miss_streak = self.te_miss_streak.saturating_add(1);
+                TE_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                TE_WAIT_US.store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        self.te_miss_streak = 0;
+        self.te_probe_countdown = 0;
+        TE_LOCKS.fetch_add(1, Ordering::Relaxed);
+        TE_WAIT_US.store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
     }
 
     #[inline]
@@ -172,7 +234,7 @@ impl Co5300 {
         self.write_cmd(0x36, &[0x00]); // MADCTL: RGB, upright
         self.write_cmd(0x35, &[0x00]); // TEON (V-blank)
         self.write_cmd(0x53, &[0x20]); // CTRL display dim/brightness enable
-        self.write_cmd(0x51, &[self.brightness]); // WRDISBV brightness
+        self.write_cmd(0x51, &[co5300_brightness_reg(self.brightness)]); // CIE 1931 WRDISBV
         self.write_cmd(0x63, &[0xFF]); // HBM brightness
         self.write_cmd(0x2A, &[0x00, 0x00, 0x01, 0xDF]); // CASET 0..479
         self.write_cmd(0x2B, &[0x00, 0x00, 0x01, 0xDF]); // RASET 0..479
@@ -194,24 +256,21 @@ impl Co5300 {
         }
     }
 
-    /// Update hardware AMOLED brightness (0..=255) via CO5300 register `0x51`.
+    /// Update perceptual AMOLED brightness (`0..=255`, CIE 1931 $L^*$) via CO5300 register `0x51`.
     pub fn set_brightness(&mut self, level: u8) {
-        let clamped = level.max(12); // avoid pitch-black invisible screen
+        let clamped = level.max(1);
         if self.brightness != clamped {
             self.brightness = clamped;
-            match self.power_level {
-                PowerLevel::Active => self.write_cmd(0x51, &[clamped]),
-                PowerLevel::Dimmed => self.write_cmd(0x51, &[(clamped / 3).max(20)]),
-                PowerLevel::Ambient => self.write_cmd(0x51, &[(clamped / 6).max(16)]),
-                PowerLevel::Standby | PowerLevel::DeepSleep => {}
+            if let Some(reg) = co5300_power_brightness(clamped, self.power_level) {
+                self.write_cmd(0x51, &[reg]);
             }
         }
     }
 
     /// Apply a system [`PowerLevel`] transition to the CO5300 AMOLED panel:
-    /// - `Active`: full brightness, normal color mode (`0x38` IDMOFF, `0x29` DISPON)
-    /// - `Dimmed`: 1/3 brightness, normal color mode
-    /// - `Ambient`: hardware AOD idle mode (`0x39` IDMON) + low brightness
+    /// - `Active`: full perceptual brightness, normal color mode (`0x38` IDMOFF, `0x29` DISPON)
+    /// - `Dimmed`: half perceptual brightness (CIE 1931 $L^*$), normal color mode
+    /// - `Ambient`: hardware AOD idle mode (`0x39` IDMON) + low perceptual brightness
     /// - `Standby` / `DeepSleep`: display off (`0x28`) + panel sleep (`0x10` SLPIN)
     pub fn apply_power_level(&mut self, level: PowerLevel) {
         if self.power_level == level {
@@ -219,34 +278,22 @@ impl Co5300 {
         }
         let delay = Delay::new();
         match level {
-            PowerLevel::Active => {
+            PowerLevel::Active | PowerLevel::Dimmed | PowerLevel::Ambient => {
                 if self.sleeping {
                     self.write_cmd(0x11, &[]); // SLPOUT
                     delay.delay_millis(120);
                     self.sleeping = false;
+                    self.te_miss_streak = 0;
+                    self.te_probe_countdown = 0;
                 }
-                self.write_cmd(0x38, &[]); // IDMOFF
-                self.write_cmd(0x51, &[self.brightness]);
-                self.write_cmd(0x29, &[]); // DISPON
-            }
-            PowerLevel::Dimmed => {
-                if self.sleeping {
-                    self.write_cmd(0x11, &[]);
-                    delay.delay_millis(120);
-                    self.sleeping = false;
+                if level == PowerLevel::Ambient {
+                    self.write_cmd(0x39, &[]); // IDMON (Always-On Display low-power mode)
+                } else {
+                    self.write_cmd(0x38, &[]); // IDMOFF
                 }
-                self.write_cmd(0x38, &[]); // IDMOFF
-                self.write_cmd(0x51, &[(self.brightness / 3).max(20)]);
-                self.write_cmd(0x29, &[]); // DISPON
-            }
-            PowerLevel::Ambient => {
-                if self.sleeping {
-                    self.write_cmd(0x11, &[]);
-                    delay.delay_millis(120);
-                    self.sleeping = false;
+                if let Some(reg) = co5300_power_brightness(self.brightness, level) {
+                    self.write_cmd(0x51, &[reg]);
                 }
-                self.write_cmd(0x39, &[]); // IDMON (Always-On Display low-power mode)
-                self.write_cmd(0x51, &[(self.brightness / 6).max(16)]);
                 self.write_cmd(0x29, &[]); // DISPON
             }
             PowerLevel::Standby | PowerLevel::DeepSleep => {
@@ -448,6 +495,10 @@ impl Co5300 {
         let mut cur_bytes =
             Self::pack_rows_rotated_swap(&mut cur_buf, fb, cur_y, cur_rows, rotation, xray_opt);
         row += cur_rows;
+
+        // Pack the first DMA chunk BEFORE waiting for TE so pixel streaming starts
+        // within microseconds of the V-blank rising edge with zero tearing.
+        self.wait_for_te();
 
         loop {
             Self::set_window_on(
@@ -1077,6 +1128,7 @@ pub fn init_co5300(
     d3: AnyPin<'static>,
     cs_pin: AnyPin<'static>,
     rst_pin: AnyPin<'static>,
+    te_pin: AnyPin<'static>,
 ) -> Co5300 {
     let rx_buf = esp_hal::dma_rx_buffer!(16).expect("spi3 dma rx");
     let cmd_tx_buf = esp_hal::dma_tx_buffer!(64).expect("spi3 dma cmd tx");
@@ -1101,8 +1153,9 @@ pub fn init_co5300(
     let out_cfg = OutputConfig::default().with_drive_strength(DriveStrength::_20mA);
     let cs = Output::new(cs_pin, Level::High, out_cfg);
     let rst = Output::new(rst_pin, Level::High, OutputConfig::default());
+    let te = Input::new(te_pin, InputConfig::default().with_pull(Pull::Down));
 
-    let mut lcd = Co5300::new(spi, ping_a, ping_b, cs, rst);
+    let mut lcd = Co5300::new(spi, ping_a, ping_b, cs, rst, te);
     lcd.init();
     // Boost QSPI pixel clock from safe 40 MHz init speed to full 80 MHz (320 Mbps wire rate!).
     lcd.set_qspi_mhz(80);

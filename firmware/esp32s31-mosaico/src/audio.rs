@@ -51,7 +51,9 @@ use mirui::{
     },
     prelude::Fixed,
 };
-use mirui_live_esp32s31_mosaico::pure::{MicPlayback, MicSpectrum, MicSyncState, plan_mic_sync};
+use mirui_live_esp32s31_mosaico::pure::{
+    MicPlayback, MicSpectrum, MicSyncState, es8311_volume_reg, plan_mic_sync,
+};
 use mirui_mosaico::MicControl;
 use static_cell::StaticCell;
 
@@ -177,19 +179,6 @@ impl AudioMailbox {
 }
 
 static AUDIO_MAILBOX: Mutex<RefCell<AudioMailbox>> = Mutex::new(RefCell::new(AudioMailbox::new()));
-
-/// Map perceptual user volume (`0..=100`) onto ES8311 DAC register `0x32` (0.5 dB / LSB,
-/// `0xBF` = 0.0 dB): `0` => `0x00` (soft-muted), `1%` => `0x79` (-35.0 dB),
-/// `80%` (default) => `0xC0` (+0.5 dB), `100%` => `0xD2` (+9.5 dB).
-#[inline]
-pub const fn es8311_volume_reg(percent: u8) -> u8 {
-    let clamped = if percent > 100 { 100 } else { percent };
-    if clamped == 0 {
-        0x00
-    } else {
-        (120u16 + (clamped as u16 * 90 + 50) / 100) as u8
-    }
-}
 
 /// Snapshot of live microphone telemetry read back into `MosaicoTelemetry`.
 #[derive(Clone, Copy, Debug, Default)]

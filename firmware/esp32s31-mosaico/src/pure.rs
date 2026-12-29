@@ -4,7 +4,13 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use mirui::{audio::SPECTRUM_BANDS, core::storage::StorageError, prelude::Fixed};
+use mirui::{
+    app::power::PowerLevel,
+    audio::{SPECTRUM_BANDS, perceptual_volume_db_half},
+    core::storage::StorageError,
+    prelude::Fixed,
+    surface::cie1931_lightness_to_u8_clamped,
+};
 
 /// Zero-alloc, zero-float 8-band octave analyzer for live microphone input.
 pub struct MicSpectrum {
@@ -520,4 +526,48 @@ pub fn atan2_deg(y: i32, x: i32) -> Fixed {
         deg = -deg;
     }
     deg
+}
+
+/// Map perceptual user volume (`0..=100`, Stevens' Power Law) onto ES8311 DAC
+/// register `0x32` (`0.5 dB / LSB`, `0xBF = 0.0 dB`):
+/// - `0%`   => `0x00` (hardware soft-mute)
+/// - `1%`   => `0x76` (`-36.5 dB`, audible floor above Class-D speaker noise)
+/// - `50%`  => `0xB7` (`-4.0 dB`, `-9.5 dB` below max = perceived half-loudness)
+/// - `80%`  => `0xC4` (`+2.5 dB`, studio default)
+/// - `100%` => `0xCA` (`+5.5 dB`, full clean headroom without hard clipping)
+#[inline]
+pub const fn es8311_volume_reg(percent: u8) -> u8 {
+    match perceptual_volume_db_half(percent, 0x76, 0xCA) {
+        Some(reg) => reg as u8,
+        None => 0x00,
+    }
+}
+
+/// Map perceptual user brightness (`0..=255`, CIE 1931 $L^*$) onto CO5300
+/// AMOLED register `0x51 WRDISBV` (`6..=255`, keeping panel visibly lit).
+/// `128` (`50%`) maps to `~52/255` (`~20%` physical luminance = perceptual midpoint).
+#[inline]
+pub const fn co5300_brightness_reg(perceptual: u8) -> u8 {
+    let clamped = if perceptual == 0 { 1 } else { perceptual };
+    cie1931_lightness_to_u8_clamped(clamped, 6)
+}
+
+/// Compute the CIE 1931 linear `0x51 WRDISBV` value for `(perceptual, power_level)`.
+/// Scaling happens in **perceptual lightness space** before applying CIE 1931 so
+/// `Dimmed` looks genuinely half as bright and `Ambient` stays crisp for AOD.
+#[inline]
+pub const fn co5300_power_brightness(perceptual: u8, level: PowerLevel) -> Option<u8> {
+    let p = if perceptual == 0 { 1 } else { perceptual };
+    match level {
+        PowerLevel::Active => Some(co5300_brightness_reg(p)),
+        PowerLevel::Dimmed => {
+            let dim = p / 2;
+            Some(co5300_brightness_reg(if dim < 40 { 40 } else { dim }))
+        }
+        PowerLevel::Ambient => {
+            let aod = p / 4;
+            Some(co5300_brightness_reg(if aod < 24 { 24 } else { aod }))
+        }
+        PowerLevel::Standby | PowerLevel::DeepSleep => None,
+    }
 }
