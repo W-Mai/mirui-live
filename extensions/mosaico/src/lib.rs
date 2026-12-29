@@ -10,7 +10,7 @@
 //! - Exposes declarative [`HapticFeedback`] ECS component (`[HapticFeedback::Click]`)
 //!   and entity notification events (`SideButton`, `Shake`, `Knock`, `MagnetChanged`,
 //!   `SlotChanged`, `PowerAlert`).
-//! - Maps Tier 3 magnetic expansion slot rotary encoders & D-pads directly into
+//! - Maps Tier 3 2x10P pin-header expansion slot rotary encoders & buttons directly into
 //!   standard `mirui` `InputEvent::Rotary` / `InputEvent::Key` events, and carries
 //!   camera frames over a zero-copy `Handle<Texture<'static>>` data plane.
 //! - Exports [`MosaicoApi`] (`namespace = "mosaico"`) for `VmRuntime` and
@@ -59,12 +59,12 @@ pub const IMU_GYRO_DEADBAND_DPS: i16 = 2;
 pub const COMPASS_HEADING_DEADBAND: Fixed = Fixed::ONE;
 /// Dead-band threshold for magnetometer field magnitude (`15 uT`).
 pub const COMPASS_FIELD_DEADBAND_UT: i32 = 15;
-/// Dead-band threshold for magnetic slot analog joystick (`15 / 1000`).
+/// Dead-band threshold for expansion-slot analog joystick (`15 / 1000`).
 pub const SLOT_JOY_DEADBAND: i16 = 15;
 /// Low-battery alert threshold percentage when discharging.
 pub const LOW_BATTERY_PERCENT: u8 = 15;
 
-/// Left or right 2x10P magnetic expansion slot side.
+/// Left (`H2`, `0x50`) or right (`H1`, `0x51`) 2x10P pin-header expansion slot side.
 #[mirui::native(namespace = "mosaico")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -74,7 +74,7 @@ pub enum SlotSide {
     Right = 1,
 }
 
-/// Identified hardware module class read from the magnetic slot's AT24C02 EEPROM.
+/// Identified hardware module class read from a 2x10P expansion slot's AT24C02 EEPROM.
 #[mirui::native(namespace = "mosaico")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -114,7 +114,7 @@ pub struct SlotControl {
     pub ir_cmd: u8,
 }
 
-/// Snapshot of board sensor, fuel-gauge, magnetometer, mic, and magnetic-slot readings
+/// Snapshot of board sensor, fuel-gauge, magnetometer, mic, and 2x10P expansion-slot readings
 /// passed into [`MosaicoPlugin::ingest_telemetry`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MosaicoTelemetry {
@@ -165,12 +165,12 @@ pub struct MosaicoTelemetry {
     pub key_right: bool,
 }
 
-/// Standard `mirui` input or zero-copy camera frame produced by a Tier 3 magnetic slot.
+/// Standard `mirui` input or zero-copy camera frame produced by a Tier 3 2x10P expansion slot.
 #[derive(Clone)]
 pub enum MosaicoSlotInput {
-    /// Magnetic rotary knob detent delta -> standard `InputEvent::Rotary`.
+    /// Expansion rotary knob detent delta -> standard `InputEvent::Rotary`.
     Rotary { id: u8, delta: i16 },
-    /// Magnetic D-pad / button press or release -> standard `InputEvent::Key`.
+    /// Expansion button / capacitive touch pad press or release -> standard `InputEvent::Key`.
     Key { key: PhysicalKey, pressed: bool },
     /// Zero-copy camera frame handle -> bound directly to `ImageSource::Handle` & [`MosaicoCameraFeed`].
     CameraFrame(Handle<Texture<'static>>),
@@ -184,14 +184,19 @@ pub enum MosaicoSlotInput {
 struct MosaicoCameraBound;
 
 /// ECS resource retaining the latest zero-copy camera `Handle<Texture<'static>>`
-/// (zero pixel copies through VM or resource cache).
+/// (zero pixel copies through VM or resource cache) plus a reusable entity scratch list
+/// to guarantee zero per-frame heap allocations during camera binding sync.
 pub struct MosaicoCameraFeed {
     latest: Option<Handle<Texture<'static>>>,
+    scratch: Vec<Entity>,
 }
 
 impl MosaicoCameraFeed {
     fn new() -> Self {
-        Self { latest: None }
+        Self {
+            latest: None,
+            scratch: Vec::new(),
+        }
     }
 
     /// Borrow the latest zero-copy camera frame handle if active.
@@ -226,7 +231,7 @@ pub trait MosaicoBackend: 'static {
     /// Apply on-demand microphone listening/recording/playback controls to ES8311 I2S RX.
     fn sync_mic(&mut self, _control: MicControl) {}
 
-    /// Apply magnetic expansion-slot RGB LED & camera stream state to subboard hardware.
+    /// Apply 2x10P expansion-slot RGB LED, IR TX, camera flash & stream state to subboard hardware.
     fn sync_slots(&mut self, _control: SlotControl) {}
 }
 
@@ -331,7 +336,7 @@ impl Event for MagnetChanged {
     type Options = ();
 }
 
-/// Notification delivered when a Tier 3 2x10P magnetic expansion module is attached or detached.
+/// Notification delivered when a Tier 3 2x10P pin-header expansion module is attached or detached.
 #[mirui::native(event(no_emit), namespace = "mosaico")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SlotChanged {
@@ -839,20 +844,21 @@ impl MosaicoMic {
     }
 }
 
-/// Tier 3 left/right 2x10P magnetic expansion slots (I2C EEPROM auto-detection, analog joystick,
-/// environment telemetry, RGB LED control, and zero-copy camera texture seam) bound under `Mosaico::slots()`.
+/// Tier 3 left (`H2`, `0x50`) / right (`H1`, `0x51`) 2x10P pin-header expansion slots
+/// (I2C EEPROM auto-detection, Interaction touch/IR/PIR/LDR/RGB, analog joystick,
+/// environment telemetry, and zero-copy DVP camera texture seam) bound under `Mosaico::slots()`.
 #[model(export, namespace = "mosaico")]
 pub struct MosaicoSlots {
-    /// Detected module type on the left 2x10P magnetic slot (`0x50`).
+    /// Detected module type on the `H2` (`0x50`) 2x10P expansion slot.
     #[observe]
     pub left_kind: SlotModuleKind,
-    /// Raw EEPROM module ID on the left magnetic slot (`0` when empty).
+    /// Raw EEPROM module ID on the `H2` (`0x50`) expansion slot (`0` when empty).
     #[observe]
     pub left_id: u16,
-    /// Detected module type on the right 2x10P magnetic slot (`0x51`).
+    /// Detected module type on the `H1` (`0x51`) 2x10P expansion slot.
     #[observe]
     pub right_kind: SlotModuleKind,
-    /// Raw EEPROM module ID on the right magnetic slot (`0` when empty).
+    /// Raw EEPROM module ID on the `H1` (`0x51`) expansion slot (`0` when empty).
     #[observe]
     pub right_id: u16,
     /// Analog joystick X axis (`-1000..=1000`, dead-band filtered).
@@ -1417,7 +1423,7 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
         }
     }
 
-    /// Dispatch a Tier 3 magnetic expansion-slot input directly into standard `mirui`
+    /// Dispatch a Tier 3 2x10P expansion-slot input directly into standard `mirui`
     /// `InputEvent::Rotary` / `InputEvent::Key` events, or publish a zero-copy camera
     /// `Handle<Texture<'static>>` frame into [`MosaicoCameraFeed`] and [`CAMERA_TEXTURE_TOKEN`].
     pub fn dispatch_slot_input<S, F>(app: &mut App<S, F>, input: MosaicoSlotInput)
@@ -1467,10 +1473,15 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
     }
 
     fn sync_camera_images(world: &mut World) {
-        let latest = world
-            .resource::<MosaicoCameraFeed>()
-            .and_then(|feed| feed.latest.clone());
-        let mut to_update: Vec<Entity> = Vec::new();
+        let (latest, mut to_update) = match world.resource_mut::<MosaicoCameraFeed>() {
+            Some(feed) => {
+                let latest = feed.latest.clone();
+                let mut scratch = core::mem::take(&mut feed.scratch);
+                scratch.clear();
+                (latest, scratch)
+            }
+            None => (None, Vec::new()),
+        };
         match latest {
             Some(handle) => {
                 world.for_each_stable::<Image>(|w, entity| {
@@ -1484,7 +1495,7 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
                         to_update.push(entity);
                     }
                 });
-                for entity in to_update {
+                for &entity in &to_update {
                     if let Some(img) = world.get_mut::<Image>(entity) {
                         img.src = ImageSource::Handle(handle.clone());
                     }
@@ -1498,7 +1509,7 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
                 world.for_each_stable::<MosaicoCameraBound>(|_w, entity| {
                     to_update.push(entity);
                 });
-                for entity in to_update {
+                for &entity in &to_update {
                     if let Some(img) = world.get_mut::<Image>(entity) {
                         img.src = ImageSource::Texture(Cow::Borrowed(CAMERA_TEXTURE_TOKEN));
                     }
@@ -1506,6 +1517,10 @@ impl<B: MosaicoBackend> MosaicoPlugin<B> {
                     world.mark_subtree_dirty(entity);
                 }
             }
+        }
+        to_update.clear();
+        if let Some(feed) = world.resource_mut::<MosaicoCameraFeed>() {
+            feed.scratch = to_update;
         }
     }
 
