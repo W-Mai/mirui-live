@@ -57,6 +57,8 @@ use mirui_live_esp32s31_mosaico::pure::{
 use mirui_mosaico::MicControl;
 use static_cell::StaticCell;
 
+use crate::board::now_ms;
+
 const ES8311_ADDR: u8 = 0x19;
 const RATE: u32 = 24_000;
 /// 6 x 512 B = 3072 B (~32 ms of 16-bit stereo @ 24 kHz; 5.33 ms GDMA EOF cadence).
@@ -590,6 +592,8 @@ async fn audio_dma_task(
     };
     let mut tx_force_restart = false;
     let mut mic_rx = MicRx::Idle(rx, rx_buffer);
+    let mut rx_last_data_ms: u64 = 0;
+    let mut rx_warmup_skip: usize = 0;
     let mut rx_scratch = [0u8; 512];
 
     loop {
@@ -682,7 +686,11 @@ async fn audio_dma_task(
                     .start(next_mic_ctl.play_rate, &engine.mic_pcm);
             }
             if output_ready && actions.want_rx {
-                mic_rx = start_mic_rx(mic_rx);
+                if matches!(mic_rx, MicRx::Idle(_, _)) {
+                    mic_rx = start_mic_rx(mic_rx);
+                    rx_last_data_ms = now_ms();
+                    rx_warmup_skip = 256; // discard ~10.6 ms I2S RX FIFO startup transient
+                }
             } else {
                 mic_rx = stop_mic_rx(mic_rx);
                 engine.mic_spectrum.reset();
@@ -734,16 +742,24 @@ async fn audio_dma_task(
         if output_ready && (engine.mic_ctl.listening || engine.mic_ctl.recording) {
             if matches!(mic_rx, MicRx::Idle(_, _)) {
                 mic_rx = start_mic_rx(mic_rx);
+                rx_last_data_ms = now_ms();
+                rx_warmup_skip = 256;
             }
             if let MicRx::Active(stream) = &mut mic_rx {
+                let mut got_bytes = 0usize;
                 loop {
                     let n = stream.pop(&mut rx_scratch);
                     let aligned_rx = n & !3;
                     if aligned_rx == 0 {
                         break;
                     }
+                    got_bytes += aligned_rx;
                     let cap = engine.mic_pcm.capacity().min(MAX_MIC_RECORD_SAMPLES);
                     for frame in rx_scratch[..aligned_rx].as_chunks::<4>().0 {
+                        if rx_warmup_skip > 0 {
+                            rx_warmup_skip -= 1;
+                            continue;
+                        }
                         let sample = i16::from_le_bytes([frame[0], frame[1]]);
                         engine.mic_spectrum.push(sample);
                         if engine.mic_ctl.recording && engine.mic_pcm.len() < cap {
@@ -751,9 +767,19 @@ async fn audio_dma_task(
                         }
                     }
                 }
-                if stream.is_done() {
+                let now = now_ms();
+                if got_bytes > 0 {
+                    rx_last_data_ms = now;
+                } else if now.saturating_sub(rx_last_data_ms) >= 80 {
+                    // NOTE: Do NOT restart on `stream.is_done()`! On ESP32-S31 (I2S v3),
+                    // `rx_start(usize::MAX)` truncates into 16-bit `I2S_RX_EOF_NUM` (65,535 B),
+                    // asserting `I2S_INT_RAW.rx_done` every 682.65 ms while GDMA is still streaming
+                    // continuously. Only restart if no RX bytes arrive for 80 ms (true GDMA stall).
                     AUDIO_RX_RESTARTS.fetch_add(1, Ordering::Relaxed);
-                    mic_rx = restart_mic_rx(mic_rx);
+                    mic_rx = stop_mic_rx(mic_rx);
+                    mic_rx = start_mic_rx(mic_rx);
+                    rx_last_data_ms = now;
+                    rx_warmup_skip = 256;
                 }
             }
         }
@@ -810,19 +836,6 @@ fn stop_mic_rx(rx_state: MicRx) -> MicRx {
         MicRx::Active(stream) => {
             let (rx, buf) = stream.stop();
             MicRx::Idle(rx, buf)
-        }
-    }
-}
-
-fn restart_mic_rx(rx_state: MicRx) -> MicRx {
-    match rx_state {
-        MicRx::Idle(rx, buf) => start_mic_rx(MicRx::Idle(rx, buf)),
-        MicRx::Active(stream) => {
-            let (_, rx, buf) = stream.wait();
-            match rx.read(buf) {
-                Ok(stream) => MicRx::Active(stream),
-                Err((_, rx, buf)) => MicRx::Idle(rx, buf),
-            }
         }
     }
 }
