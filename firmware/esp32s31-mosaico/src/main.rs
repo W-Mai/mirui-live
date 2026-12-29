@@ -17,7 +17,10 @@ extern crate alloc;
 
 mod audio;
 mod board;
+mod nand;
 mod ppa_renderer;
+mod sensors;
+mod subboard;
 mod usb_stream;
 
 use alloc::rc::Rc;
@@ -35,6 +38,7 @@ use esp_hal::{
 };
 use mirui::app::StepOutcome;
 use mirui::app::plugin::{Plugin, PluginContext};
+use mirui::app::plugins::PersistencePlugin;
 use mirui::app::power::{PowerLevel, PowerPolicy};
 use mirui::core::cache::MaxSize;
 use mirui::ecs::{FrameTimings, World};
@@ -50,7 +54,10 @@ use mirui_live::device::{LiveHost, LiveLimits, LivePreview};
 use mirui_live::wire::{
     CobsLink, DEFAULT_MAX_ENCODED_FRAME, DeviceShell, ShellFittings, ShellKind, XrayState,
 };
-use mirui_mosaico::{DEFAULT_BRIGHTNESS, MosaicoApi, MosaicoBackend, MosaicoPlugin};
+use mirui_mosaico::{
+    DEFAULT_BRIGHTNESS, MicControl, MosaicoApi, MosaicoBackend, MosaicoPlugin, MosaicoSlotInput,
+    MosaicoTelemetry, SlotControl,
+};
 use mirui_sprite_stack::{SpriteStackApi, SpriteStackPlugin};
 use mirvm::{VerifyLimits, VmLimits, VmRuntime};
 use static_cell::ConstStaticCell;
@@ -60,9 +67,12 @@ use board::{
     BoardVariant, ButtonAction, FB_BYTES, HIDPI_SCALE, HapticMotor, LCD_H, LCD_W, SideButton,
     clock_ns, enable_vcc_3v3_soft_start, init_co5300, init_i2c0, init_touch_on_i2c, now_ms, now_us,
 };
+use nand::{NandKvStorage, NandPinStore, Spi2Nand};
 use ppa_renderer::{
     EspPpaBlitter, PPA_FILL_CALLS, PPA_FILL_PX, PPA_SRM_CALLS, PPA_SRM_PX, PpaEngine,
 };
+use sensors::{BoardSensors, ImuGesture};
+use subboard::{SlotBus, SubboardManager};
 use usb_stream::{clear_download_boot_flag, reboot_to_bootloader, start_usb_live_stream};
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -121,6 +131,9 @@ struct EspMosaicoBackend {
     revision: &'static str,
     speaker: Speaker,
     haptic: Rc<RefCell<HapticMotor>>,
+    status_led: Rc<RefCell<Option<Output<'static>>>>,
+    pwr_sw: Rc<RefCell<Output<'static>>>,
+    subboards: Rc<RefCell<SubboardManager>>,
 }
 
 impl MosaicoBackend for EspMosaicoBackend {
@@ -140,6 +153,26 @@ impl MosaicoBackend for EspMosaicoBackend {
     }
     fn haptic_pulse(&mut self, duration_ms: u16) {
         self.haptic.borrow_mut().pulse(u64::from(duration_ms));
+    }
+    fn set_led(&mut self, on: bool) {
+        if let Some(led) = self.status_led.borrow_mut().as_mut() {
+            // v1.0 status LED on GPIO3 is active-low.
+            if on {
+                led.set_low();
+            } else {
+                led.set_high();
+            }
+        }
+    }
+    fn request_power_off(&mut self) {
+        // SAM8108 power switch on GPIO57 is open-drain active-low.
+        self.pwr_sw.borrow_mut().set_low();
+    }
+    fn sync_mic(&mut self, control: MicControl) {
+        self.speaker.sync_mic(control);
+    }
+    fn sync_slots(&mut self, control: SlotControl) {
+        self.subboards.borrow_mut().sync_control(control);
     }
 }
 
@@ -378,10 +411,10 @@ fn main() -> ! {
     esp_rtos::start(timg0.timer0);
     let usb_stream = start_usb_live_stream(peripherals.FROM_CPU_INTR2, peripherals.USB_HS);
 
-    // 64 KiB fast internal HP SRAM heap (leaving generous >= 40 KiB HP SRAM `.stack`
+    // 48 KiB fast internal HP SRAM heap (leaving >= 40 KiB HP SRAM `.stack`
     // + ~220 KiB `.rwtext` zero-wait-state mirvm/rasterizer/paint/line/SDF kernel)
     // plus remaining ~8 MiB of 250 MHz Octal PSRAM.
-    esp_alloc::heap_allocator!(size: 64 * 1024);
+    esp_alloc::heap_allocator!(size: 48 * 1024);
     let psram = Psram::new(peripherals.PSRAM, PsramConfig::default());
     let (psram_ptr, psram_len) = psram.raw_parts();
     // 128-byte aligned for ESP32-S31 PSRAM DMA2D / PPA cache-line requirements.
@@ -414,11 +447,11 @@ fn main() -> ! {
     }
 
     // Power rails + automatic eFuse v1.0 / v1.2 board detection.
-    let _pwr_sw = Output::new(
+    let pwr_sw = Rc::new(RefCell::new(Output::new(
         peripherals.GPIO57,
         Level::High,
         OutputConfig::default().with_drive_mode(esp_hal::gpio::DriveMode::OpenDrain),
-    );
+    )));
     let mut vcc_en = Output::new(peripherals.GPIO60, Level::High, OutputConfig::default());
     enable_vcc_3v3_soft_start(&mut vcc_en);
 
@@ -427,21 +460,6 @@ fn main() -> ! {
         (peripherals.GPIO44.degrade(), peripherals.GPIO42.degrade())
     } else {
         (peripherals.GPIO42.degrade(), peripherals.GPIO44.degrade())
-    };
-    let (_codec_pwr, i2c_sda, i2c_scl) = if variant.is_v1_0() {
-        // v1.0 boards gate ES8311 CODEC_3V3 via GPIO56 (active-high); v1.2 ties it to VCC_3V3.
-        let codec_pwr = Output::new(peripherals.GPIO56, Level::High, OutputConfig::default());
-        (
-            Some(codec_pwr),
-            peripherals.GPIO0.degrade(),
-            peripherals.GPIO1.degrade(),
-        )
-    } else {
-        (
-            None,
-            peripherals.GPIO56.degrade(),
-            peripherals.GPIO3.degrade(),
-        )
     };
 
     // Launch Core 1 (320 MHz APP CPU) as our dedicated zero-copy 80 MHz QSPI DMA display engine!
@@ -555,14 +573,42 @@ fn main() -> ! {
     let fallback_cjk =
         Font::from_mirx_with("MiSans Studio", 12, FALLBACK_CJK_MIRX, font_limits).ok();
 
-    // Wait for Core 1's CO5300 init (~960 ms after VCC_3V3 ramp) before probing I2C0
-    // so both the ES8311 audio codec and CST9220 touch MCU are out of power-on reset!
+    // Wait for Core 1's CO5300 init (~960 ms after VCC_3V3 ramp) before probing I2C/SPI2
+    // so ES8311, CST9220, BMI270, BQ27220, BMM150, and SPI NAND are all out of POR!
     while !FLUSH_Q.lcd_ready.load(Ordering::Acquire) {
         haptic.borrow_mut().tick();
         core::hint::spin_loop();
     }
 
-    let i2c = Rc::new(RefCell::new(init_i2c0(peripherals.I2C0, i2c_sda, i2c_scl)));
+    let (i2c, slot_bus, status_led_pin, _codec_pwr) = if variant.is_v1_0() {
+        // v1.0 gates ES8311 CODEC_3V3 via GPIO56 (active-high), status LED on GPIO3 (active-low),
+        // and shares I2C0 (GPIO0/GPIO1) between onboard sensors and expansion slots.
+        let codec_pwr = Output::new(peripherals.GPIO56, Level::High, OutputConfig::default());
+        let led = Output::new(peripherals.GPIO3, Level::High, OutputConfig::default());
+        let i2c = Rc::new(RefCell::new(init_i2c0(
+            peripherals.I2C0,
+            peripherals.GPIO0.degrade(),
+            peripherals.GPIO1.degrade(),
+        )));
+        let slot_bus = SlotBus::Shared(Rc::clone(&i2c));
+        (i2c, slot_bus, Some(led), Some(codec_pwr))
+    } else {
+        // v1.2 ties CODEC_3V3 to VCC_3V3, uses GPIO56/GPIO3 for onboard I2C0, and dedicates
+        // I2C1 (GPIO0/GPIO1) to the left/right 2x10P magnetic expansion slots.
+        let i2c = Rc::new(RefCell::new(init_i2c0(
+            peripherals.I2C0,
+            peripherals.GPIO56.degrade(),
+            peripherals.GPIO3.degrade(),
+        )));
+        let slot_bus = SlotBus::dedicated_i2c1(
+            peripherals.I2C1,
+            peripherals.GPIO0.degrade(),
+            peripherals.GPIO1.degrade(),
+        );
+        (i2c, slot_bus, None, None)
+    };
+    let status_led = Rc::new(RefCell::new(status_led_pin));
+
     let speaker = Speaker::new(
         Rc::clone(&i2c),
         peripherals.I2S0,
@@ -571,14 +617,35 @@ fn main() -> ! {
         peripherals.GPIO37,
         peripherals.GPIO49,
         peripherals.GPIO52,
+        peripherals.GPIO40,
         peripherals.GPIO45,
     );
-    let mut touch = init_touch_on_i2c(i2c, peripherals.GPIO6.degrade());
+    let mut touch = init_touch_on_i2c(Rc::clone(&i2c), peripherals.GPIO6.degrade());
+    let mut sensors = BoardSensors::new(Rc::clone(&i2c));
+    let subboards = Rc::new(RefCell::new(SubboardManager::new(slot_bus)));
+    let nand = Rc::new(RefCell::new(Spi2Nand::new(
+        peripherals.SPI2,
+        peripherals.GPIO20,
+        peripherals.GPIO21,
+        peripherals.GPIO22,
+        peripherals.GPIO23,
+        peripherals.GPIO24,
+        peripherals.GPIO25,
+    )));
+    let nand_id = nand.borrow().jedec_id();
+    let nand_ready = nand.borrow().is_ready();
+    let nand_kv = NandKvStorage::open(Rc::clone(&nand));
+    if nand_ready {
+        live = live.with_pin_store(NandPinStore(Rc::clone(&nand)));
+    }
 
     let mosaico_backend = EspMosaicoBackend {
         revision: variant.label(),
         speaker: speaker.clone(),
         haptic: Rc::clone(&haptic),
+        status_led: Rc::clone(&status_led),
+        pwr_sw: Rc::clone(&pwr_sw),
+        subboards: Rc::clone(&subboards),
     };
     let speaker_for_preview = speaker.clone();
     let build_preview = move |host: &mut LiveHost<_>, surface| {
@@ -621,6 +688,7 @@ fn main() -> ! {
                 .wake_on_input(true)
                 .absorb_wake_tap(true),
         );
+        app.add_plugin(PersistencePlugin::new(nand_kv.clone()).autosave(5000));
         app.add_plugin(MosaicoPowerPlugin);
         app.add_plugin(MosaicoPlugin::new(mosaico_backend.clone()));
         app.add_plugin(SpriteStackPlugin);
@@ -643,26 +711,45 @@ fn main() -> ! {
     };
 
     let mut app = build_preview(&mut live, surface);
-    let root = app.spawn_root().id();
-    app.compose(root, splash_view());
+    let mounted_pinned = matches!(live.mount_pinned(&mut app), Ok(true));
+    if !mounted_pinned {
+        let root = app.spawn_root().id();
+        app.compose(root, splash_view());
+    }
     let _ = app.prepare_text_layout();
     let _ = app.try_step();
 
+    let (imu_id, imu_ok, bq_ok, bmm_l, bmm_r) = sensors.summary();
+    let (slot_l, slot_lid, slot_r, slot_rid) = subboards.borrow().summary();
     let mut preview = LivePreview::new(app, build_preview);
     live.send_log(
         0,
         &alloc::format!(
-            "{DEVICE_NAME} {} Dual-Core ready (80M QSPI + PPA Fill/SRM + 96K SDF + SpriteStack + ES8311 0x{:04x} ready={}, CST9220 0x{:04x} ready={}, free={} KiB)",
+            "{DEVICE_NAME} {} Dual-Core ready (ES8311 24k 0x{:04x}/{}, CST9220 0x{:04x}/{}, BMI270 0x{:02x}/{}, BQ27220={}, BMM150={}/{}, NAND 0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, pinned={}, free={} KiB)",
             variant.label(),
             speaker.codec_id(),
-            speaker.is_ready(),
+            speaker.is_ready() as u8,
             touch.chip_id(),
-            touch.is_ready(),
+            touch.is_ready() as u8,
+            imu_id,
+            imu_ok as u8,
+            bq_ok as u8,
+            bmm_l as u8,
+            bmm_r as u8,
+            nand_id,
+            nand_ready as u8,
+            slot_l,
+            slot_lid,
+            slot_r,
+            slot_rid,
+            mounted_pinned as u8,
             esp_alloc::HEAP.free() / 1024
         ),
     );
 
     let mut last_perf_log_ms = now_ms();
+    let mut last_telemetry_ingest_ms = now_ms();
+    let mut telemetry = MosaicoTelemetry::default();
     let mut last_c0_step_us: u32 = 0;
     let mut last_presented_timings = FrameTimings::default();
 
@@ -702,6 +789,50 @@ fn main() -> ! {
                 }
             }
             ButtonAction::None => {}
+        }
+
+        // Poll onboard sensors (BMI270 / BQ27220 / dual BMM150), live mic spectrum, and
+        // Tier 3 magnetic expansion slots (rotary/D-pad -> standard mirui input events).
+        if !preview.app_mut().is_suspended() {
+            if let Some(gesture) = sensors.poll(&mut telemetry) {
+                match gesture {
+                    ImuGesture::Shake { intensity } => {
+                        MosaicoPlugin::<EspMosaicoBackend>::emit_shake(
+                            preview.app_mut(),
+                            intensity,
+                        );
+                    }
+                    ImuGesture::Knock { axis, intensity } => {
+                        MosaicoPlugin::<EspMosaicoBackend>::emit_knock(
+                            preview.app_mut(),
+                            axis,
+                            intensity,
+                        );
+                    }
+                }
+            }
+            let mic_snap = speaker.mic_snapshot();
+            telemetry.mic_level = mic_snap.level;
+            telemetry.mic_spectrum_packed = mic_snap.spectrum_packed;
+            telemetry.mic_recorded_ms = mic_snap.recorded_ms;
+
+            let mut slot_inputs: [Option<MosaicoSlotInput>; 8] = core::array::from_fn(|_| None);
+            let slot_count = subboards
+                .borrow_mut()
+                .poll(&mut telemetry, &mut slot_inputs);
+            for input in slot_inputs[..slot_count]
+                .iter_mut()
+                .filter_map(Option::take)
+            {
+                live.notify_local_input(now_ms());
+                MosaicoPlugin::<EspMosaicoBackend>::dispatch_slot_input(preview.app_mut(), input);
+            }
+
+            let now_t = now_ms();
+            if now_t.saturating_sub(last_telemetry_ingest_ms) >= 40 {
+                last_telemetry_ingest_ms = now_t;
+                MosaicoPlugin::<EspMosaicoBackend>::ingest_telemetry(preview.app_mut(), &telemetry);
+            }
         }
 
         let frame_t0 = clock_ns();
