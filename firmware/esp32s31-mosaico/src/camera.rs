@@ -11,9 +11,9 @@
 //!   `GPIO34` (`CAM_FLASH`, `USJ_DP`) stay under pure GPIO/DVP control (without affecting
 //!   `USB_OTG_HS`), releases `GPIO14` (`DVP_D4`) as input while streaming (Camera AT24C02 is
 //!   internally fixed at `0x50`), and restores `GPIO14` on stop.
-//! - Downsamples each complete VSYNC-aligned `640x480` capture by 4x4 into alternating
-//!   double-buffered `160x120` native LE `RGB565` `SharedTexturePixels` (`Handle<Texture>`),
-//!   publishing zero-copy frames straight into `MosaicoPlugin`.
+//! - Downsamples each complete VSYNC-aligned `640x480` capture by 4x4 and rotates 90° CCW
+//!   (left) into alternating double-buffered upright `120x160` native LE `RGB565`
+//!   `SharedTexturePixels` (`Handle<Texture>`), publishing zero-copy frames into `MosaicoPlugin`.
 
 use esp_hal::{
     Blocking,
@@ -33,7 +33,7 @@ use esp_hal::{
 use mirui::core::cache::Handle;
 use mirui::render::texture::{AlignedBytes, ColorFormat, SharedTexturePixels, Texture};
 use mirui_live_esp32s31_mosaico::pure::{
-    downsample_rgb565_640x480_to_160x120, downsample_uyvy_640x480_to_rgb565_160x120,
+    downsample_rgb565_640x480_ccw90_120x160, downsample_uyvy_640x480_to_rgb565_ccw90_120x160,
 };
 use static_cell::StaticCell;
 
@@ -47,9 +47,9 @@ pub const CAM_SRC_H: usize = 480;
 pub const CAM_FRAME_BYTES: usize = CAM_SRC_W * CAM_SRC_H * 2;
 pub const CAM_DMA_BYTES: usize = CAM_FRAME_BYTES + 128;
 
-/// Published zero-copy texture dimensions (`160x120` native LE `RGB565` = 38,400 bytes).
-pub const CAM_OUT_W: u16 = 160;
-pub const CAM_OUT_H: u16 = 120;
+/// Published zero-copy upright texture dimensions (`120x160` CCW90 native LE `RGB565` = 38,400 bytes).
+pub const CAM_OUT_W: u16 = 120;
+pub const CAM_OUT_H: u16 = 160;
 const CAM_OUT_BYTES: usize = (CAM_OUT_W as usize) * (CAM_OUT_H as usize) * 2;
 
 /// 160 internal-SRAM descriptors cover `160 * 4032 = 645,120 B > CAM_DMA_BYTES` (64 B aligned).
@@ -865,10 +865,10 @@ impl DvpCamera {
                 let updated = tex.pixels[idx].update(|dst| {
                     match sensor {
                         CameraSensorKind::Ov3640 => {
-                            downsample_rgb565_640x480_to_160x120(src, dst);
+                            downsample_rgb565_640x480_ccw90_120x160(src, dst);
                         }
                         CameraSensorKind::Sc101iot => {
-                            downsample_uyvy_640x480_to_rgb565_160x120(src, dst);
+                            downsample_uyvy_640x480_to_rgb565_ccw90_120x160(src, dst);
                         }
                         CameraSensorKind::None => {}
                     }

@@ -583,48 +583,49 @@ pub const fn yuv_to_rgb565_le(y: u8, u: u8, v: u8) -> [u8; 2] {
     px.to_le_bytes()
 }
 
-/// Downsample a `640x480` little-endian RGB565 camera frame by 4x4 into `160x120` RGB565 (`dst.len() >= 38400`).
-pub fn downsample_rgb565_640x480_to_160x120(src: &[u8], dst: &mut [u8]) {
+/// Downsample a `640x480` little-endian RGB565 camera frame by 4x4 and rotate 90° CCW
+/// (left) into upright `120x160` RGB565 (`dst.len() >= 38400`).
+pub fn downsample_rgb565_640x480_ccw90_120x160(src: &[u8], dst: &mut [u8]) {
     const SRC_W: usize = 640;
-    const DST_W: usize = 160;
-    const DST_H: usize = 120;
+    const DST_W: usize = 120;
+    const DST_H: usize = 160;
     if src.len() < SRC_W * 480 * 2 || dst.len() < DST_W * DST_H * 2 {
         return;
     }
-    let mut out_i = 0usize;
-    for y in 0..DST_H {
-        let row_off = (y * 4) * SRC_W * 2;
-        for x in 0..DST_W {
-            let off = row_off + (x * 4) * 2;
-            dst[out_i] = src[off];
-            dst[out_i + 1] = src[off + 1];
-            out_i += 2;
+    // Iterate source rows sequentially (`sy = dx * 4`) so PSRAM reads stay linear while writes
+    // scatter into the small L1-cache-resident 38.4 KiB `dst` buffer.
+    for dx in 0..DST_W {
+        let row_off = (dx * 4) * SRC_W * 2;
+        for dy in 0..DST_H {
+            let sx = (DST_H - 1 - dy) * 4;
+            let off = row_off + sx * 2;
+            let dst_off = (dy * DST_W + dx) * 2;
+            dst[dst_off] = src[off];
+            dst[dst_off + 1] = src[off + 1];
         }
     }
 }
 
-/// Downsample and convert a `640x480` UYVY (YUV422) camera frame by 4x4 into `160x120`
-/// little-endian RGB565 (`dst.len() >= 38400`).
-pub fn downsample_uyvy_640x480_to_rgb565_160x120(src: &[u8], dst: &mut [u8]) {
+/// Downsample and convert a `640x480` UYVY (YUV422) camera frame by 4x4 and rotate 90° CCW
+/// (left) into upright `120x160` little-endian RGB565 (`dst.len() >= 38400`).
+pub fn downsample_uyvy_640x480_to_rgb565_ccw90_120x160(src: &[u8], dst: &mut [u8]) {
     const SRC_W: usize = 640;
-    const DST_W: usize = 160;
-    const DST_H: usize = 120;
+    const DST_W: usize = 120;
+    const DST_H: usize = 160;
     if src.len() < SRC_W * 480 * 2 || dst.len() < DST_W * DST_H * 2 {
         return;
     }
-    let mut out_i = 0usize;
-    for y in 0..DST_H {
-        let row_off = (y * 4) * SRC_W * 2;
-        for x in 0..DST_W {
-            // Each 4-byte macropixel at `(x * 4)` holds `[U, Y0, V, Y1]` for pixels `4x` and `4x+1`.
-            let off = row_off + (x * 4) * 2;
-            let u = src[off];
-            let y0 = src[off + 1];
-            let v = src[off + 2];
-            let le = yuv_to_rgb565_le(y0, u, v);
-            dst[out_i] = le[0];
-            dst[out_i + 1] = le[1];
-            out_i += 2;
+    for dx in 0..DST_W {
+        let row_off = (dx * 4) * SRC_W * 2;
+        for dy in 0..DST_H {
+            // `sx` is always a multiple of 4 (even), landing directly on a 4-byte `[U, Y0, V, Y1]`
+            // macropixel boundary (`U = src[off]`, `Y0 = src[off + 1]`, `V = src[off + 2]`).
+            let sx = (DST_H - 1 - dy) * 4;
+            let off = row_off + sx * 2;
+            let le = yuv_to_rgb565_le(src[off + 1], src[off], src[off + 2]);
+            let dst_off = (dy * DST_W + dx) * 2;
+            dst[dst_off] = le[0];
+            dst[dst_off + 1] = le[1];
         }
     }
 }

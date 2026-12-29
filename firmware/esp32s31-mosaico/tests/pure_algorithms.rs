@@ -6,10 +6,11 @@ use alloc::vec::Vec;
 use crate::pure::{
     MicPlayback, MicSpectrum, MicSyncActions, MicSyncState, SlotDebouncer, atan2_deg,
     co5300_brightness_reg, co5300_power_brightness, co5300_power_perceptual, crc16_modbus,
-    decode_kv_map, downsample_rgb565_640x480_to_160x120, downsample_uyvy_640x480_to_rgb565_160x120,
-    encode_ir_nec_frame, encode_kv_map, es8311_volume_reg, extract_eeprom_board_name,
-    is_gen_newer_or_eq, isqrt_u32, normalize_s31_ldr_adc, parse_aht30_sample,
-    parse_mosaico_eeprom_v1, plan_mic_sync, scale_ws2812_grb, sht4x_crc8, yuv_to_rgb565_le,
+    decode_kv_map, downsample_rgb565_640x480_ccw90_120x160,
+    downsample_uyvy_640x480_to_rgb565_ccw90_120x160, encode_ir_nec_frame, encode_kv_map,
+    es8311_volume_reg, extract_eeprom_board_name, is_gen_newer_or_eq, isqrt_u32,
+    normalize_s31_ldr_adc, parse_aht30_sample, parse_mosaico_eeprom_v1, plan_mic_sync,
+    scale_ws2812_grb, sht4x_crc8, yuv_to_rgb565_le,
 };
 use mirui::app::power::PowerLevel;
 use mirui::prelude::Fixed;
@@ -255,57 +256,62 @@ fn mosaico_eeprom_v1_and_aht30_decoders_validate_crcs_and_fields() {
     let blue_px = u16::from_le_bytes(yuv_to_rgb565_le(41, 240, 110));
     assert!((blue_px >> 11) <= 2 && ((blue_px >> 5) & 0x3F) <= 4 && (blue_px & 0x1F) >= 28);
 
-    // Non-uniform 4-quadrant spatial stride verification for UYVY and RGB565 4x4 downsamplers:
-    // TL=(0..320,0..240) white, TR=(320..640,0..240) red, BL=(0..320,240..480) green, BR=(320..640,240..480) blue.
+    // Non-uniform 4-quadrant spatial stride + 90° CCW rotation verification for UYVY & RGB565:
+    // Source (640x480): TL=white, TR=red, BL=green, BR=blue.
+    // After 90° CCW (left) into 120x160:
+    //   TL (dx<60, dy<80)   <- src TR (red)
+    //   TR (dx>=60, dy<80)  <- src BR (blue)
+    //   BL (dx<60, dy>=80)  <- src TL (white)
+    //   BR (dx>=60, dy>=80) <- src BL (green)
     let mut src_uyvy = vec![0u8; 640 * 480 * 2];
     for y in 0..480usize {
         for x_pair in 0..320usize {
             let quad = match (y >= 240, x_pair >= 160) {
-                (false, false) => [128u8, 235, 128, 235], // TL: white
-                (false, true) => [90, 81, 240, 81],       // TR: red (U=90, Y=81, V=240, Y=81)
-                (true, false) => [54, 145, 34, 145],      // BL: green
-                (true, true) => [240, 41, 110, 41],       // BR: blue
+                (false, false) => [128u8, 235, 128, 235], // src TL: white
+                (false, true) => [90, 81, 240, 81],       // src TR: red (U=90, Y=81, V=240, Y=81)
+                (true, false) => [54, 145, 34, 145],      // src BL: green
+                (true, true) => [240, 41, 110, 41],       // src BR: blue
             };
             let off = (y * 640 + x_pair * 2) * 2;
             src_uyvy[off..off + 4].copy_from_slice(&quad);
         }
     }
-    let mut dst_cam = vec![0u8; 160 * 120 * 2];
-    downsample_uyvy_640x480_to_rgb565_160x120(&src_uyvy, &mut dst_cam);
+    let mut dst_cam = vec![0u8; 120 * 160 * 2];
+    downsample_uyvy_640x480_to_rgb565_ccw90_120x160(&src_uyvy, &mut dst_cam);
     let px_at = |buf: &[u8], x: usize, y: usize| {
-        let i = (y * 160 + x) * 2;
+        let i = (y * 120 + x) * 2;
         u16::from_le_bytes([buf[i], buf[i + 1]])
     };
-    assert_eq!(px_at(&dst_cam, 10, 10), 0xFFFF); // TL white
-    assert_eq!(px_at(&dst_cam, 120, 10), red_px); // TR red
-    assert_eq!(px_at(&dst_cam, 10, 90), green_px); // BL green
-    assert_eq!(px_at(&dst_cam, 120, 90), blue_px); // BR blue
+    assert_eq!(px_at(&dst_cam, 10, 10), red_px); // dst TL <- src TR (red)
+    assert_eq!(px_at(&dst_cam, 90, 10), blue_px); // dst TR <- src BR (blue)
+    assert_eq!(px_at(&dst_cam, 10, 120), 0xFFFF); // dst BL <- src TL (white)
+    assert_eq!(px_at(&dst_cam, 90, 120), green_px); // dst BR <- src BL (green)
 
     let mut src_rgb565 = vec![0u8; 640 * 480 * 2];
     for y in 0..480usize {
         for x in 0..640usize {
             let color: [u8; 2] = match (y >= 240, x >= 320) {
-                (false, false) => [0xFF, 0xFF],
-                (false, true) => [0x00, 0xF8],
-                (true, false) => [0xE0, 0x07],
-                (true, true) => [0x1F, 0x00],
+                (false, false) => [0xFF, 0xFF], // src TL: white
+                (false, true) => [0x00, 0xF8],  // src TR: red
+                (true, false) => [0xE0, 0x07],  // src BL: green
+                (true, true) => [0x1F, 0x00],   // src BR: blue
             };
             let off = (y * 640 + x) * 2;
             src_rgb565[off..off + 2].copy_from_slice(&color);
         }
     }
-    downsample_rgb565_640x480_to_160x120(&src_rgb565, &mut dst_cam);
-    assert_eq!(px_at(&dst_cam, 10, 10), 0xFFFF);
-    assert_eq!(px_at(&dst_cam, 120, 10), 0xF800);
-    assert_eq!(px_at(&dst_cam, 10, 90), 0x07E0);
-    assert_eq!(px_at(&dst_cam, 120, 90), 0x001F);
+    downsample_rgb565_640x480_ccw90_120x160(&src_rgb565, &mut dst_cam);
+    assert_eq!(px_at(&dst_cam, 10, 10), 0xF800); // dst TL <- src TR (red)
+    assert_eq!(px_at(&dst_cam, 90, 10), 0x001F); // dst TR <- src BR (blue)
+    assert_eq!(px_at(&dst_cam, 10, 120), 0xFFFF); // dst BL <- src TL (white)
+    assert_eq!(px_at(&dst_cam, 90, 120), 0x07E0); // dst BR <- src BL (green)
 
     // Short-slice guard tests must return cleanly without panicking or corrupting dst.
     let mut sentinel = vec![0xA5u8; 32];
-    downsample_uyvy_640x480_to_rgb565_160x120(&src_uyvy[..100], &mut dst_cam);
-    downsample_uyvy_640x480_to_rgb565_160x120(&src_uyvy, &mut sentinel);
-    downsample_rgb565_640x480_to_160x120(&src_rgb565[..100], &mut dst_cam);
-    downsample_rgb565_640x480_to_160x120(&src_rgb565, &mut sentinel);
+    downsample_uyvy_640x480_to_rgb565_ccw90_120x160(&src_uyvy[..100], &mut dst_cam);
+    downsample_uyvy_640x480_to_rgb565_ccw90_120x160(&src_uyvy, &mut sentinel);
+    downsample_rgb565_640x480_ccw90_120x160(&src_rgb565[..100], &mut dst_cam);
+    downsample_rgb565_640x480_ccw90_120x160(&src_rgb565, &mut sentinel);
     assert!(sentinel.iter().all(|&b| b == 0xA5));
 
     // Single-bit corruption must be rejected.
