@@ -26,7 +26,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use critical_section::Mutex;
-use embassy_futures::select::select;
+use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::CriticalSectionRawMutex, signal::Signal};
 use embassy_time::{Duration, Timer};
 use esp_hal::{
@@ -78,17 +78,24 @@ pub static AUDIO_RX_RESTARTS: AtomicU32 = AtomicU32::new(0);
 static AUDIO_OUTPUT_READY: AtomicBool = AtomicBool::new(false);
 static AUDIO_WAKE: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Wrapper for transferring `!Send` `Rc`-backed values strictly between Core 0 `main` and
-/// Core 0's `FROM_CPU_INTR3` `InterruptExecutor`.
+/// Narrow non-generic wrapper for transferring an owned [`AudioClip`] from Core 0 `main`
+/// (`AudioSink::load_clip`) into Core 0's `FROM_CPU_INTR3` (`Priority2`) `audio_dma_task`.
 ///
-/// SAFETY invariant: both producer and consumer execute exclusively on Core 0 and only access
-/// `AUDIO_MAILBOX` while interrupts are disabled inside `critical_section::with`; Core 1 never
-/// touches this module.
-struct Core0Send<T>(T);
-unsafe impl<T> Send for Core0Send<T> {}
+/// SAFETY invariant:
+/// 1. On `no_std`, `AudioClip` contains `alloc::rc::Rc<[u8]>` (`mirui/src/audio/clip.rs`).
+///    `mirui::audio::clip::ClipRegistry::register` + `drain_ops` moves each freshly built
+///    `AudioClip` by value into `AudioSink::load_clip` without retaining any clone, so
+///    Core 0 `main` holds zero remaining `Rc` references after transfer (`strong_count == 1`).
+/// 2. Both producer (`main`) and consumer (`FROM_CPU_INTR3`) execute strictly on Core 0 and
+///    only access `AUDIO_MAILBOX` under `critical_section::with`; Core 1 never touches this
+///    module or any `AudioClip`.
+/// 3. All `AudioClip` drops occur either inside `audio_dma_task` or on Core 0 `main` outside
+///    `critical_section::with`, never concurrently on two refcount holders.
+struct UniqueAudioClip(AudioClip);
+unsafe impl Send for UniqueAudioClip {}
 
 enum ClipOp {
-    Load(ClipId, Core0Send<AudioClip>),
+    Load(ClipId, UniqueAudioClip),
     Unload(ClipId),
 }
 
@@ -159,13 +166,13 @@ impl AudioMailbox {
         cmd
     }
 
-    fn push_clip_op(&mut self, op: ClipOp) -> bool {
+    fn push_clip_op(&mut self, op: ClipOp) -> Result<(), ClipOp> {
         if self.clip_len >= CLIP_QUEUE_CAP {
-            return false;
+            return Err(op);
         }
         self.clip_ops[self.clip_len] = Some(op);
         self.clip_len += 1;
-        true
+        Ok(())
     }
 }
 
@@ -447,18 +454,23 @@ impl AudioSink for Speaker {
             AudioOutputState::Failed
         };
         AUDIO_OUTPUT_READY.store(out.state == AudioOutputState::Ready, Ordering::Release);
+        let mut stale_clips: [Option<ClipOp>; CLIP_QUEUE_CAP] = [const { None }; CLIP_QUEUE_CAP];
         critical_section::with(|cs| {
             let mut mb = AUDIO_MAILBOX.borrow(cs).borrow_mut();
             mb.pending_bank = Some(bank);
             mb.cmd_head = 0;
             mb.cmd_tail = 0;
             mb.cmd_len = 0;
+            let n = mb.clip_len;
             mb.clip_len = 0;
-            for slot in &mut mb.clip_ops {
-                *slot = None;
+            for i in 0..n {
+                stale_clips[i] = mb.clip_ops[i].take();
             }
             mb.mixer_spectrum_packed = 0;
         });
+        // Drop any displaced `AudioClip`s OUTSIDE `critical_section::with` so `esp_alloc`
+        // deallocation never executes while interrupts are globally masked.
+        drop(stale_clips);
         AUDIO_WAKE.signal(());
         if out.is_output_audible() {
             out.pa_ctrl.set_high();
@@ -477,24 +489,39 @@ impl AudioSink for Speaker {
     }
 
     fn load_clip(&mut self, id: ClipId, clip: AudioClip) -> Result<(), Self::Error> {
-        critical_section::with(|cs| {
-            let _ = AUDIO_MAILBOX
-                .borrow(cs)
-                .borrow_mut()
-                .push_clip_op(ClipOp::Load(id, Core0Send(clip)));
-        });
+        if !self.0.borrow().codec_ready {
+            return Ok(());
+        }
+        let op = ClipOp::Load(id, UniqueAudioClip(clip));
+        let overflow =
+            critical_section::with(|cs| AUDIO_MAILBOX.borrow(cs).borrow_mut().push_clip_op(op));
         AUDIO_WAKE.signal(());
+        if let Err(retry_op) = overflow {
+            // `AUDIO_WAKE.signal(())` outside `critical_section` immediately preempts Core 0
+            // into `Priority2` `audio_dma_task`, draining `clip_ops`; retry once cleanly.
+            let dropped = critical_section::with(|cs| {
+                AUDIO_MAILBOX.borrow(cs).borrow_mut().push_clip_op(retry_op)
+            });
+            drop(dropped);
+            AUDIO_WAKE.signal(());
+        }
         Ok(())
     }
 
     fn unload_clip(&mut self, id: ClipId) -> Result<(), Self::Error> {
-        critical_section::with(|cs| {
-            let _ = AUDIO_MAILBOX
-                .borrow(cs)
-                .borrow_mut()
-                .push_clip_op(ClipOp::Unload(id));
-        });
+        if !self.0.borrow().codec_ready {
+            return Ok(());
+        }
+        let op = ClipOp::Unload(id);
+        let overflow =
+            critical_section::with(|cs| AUDIO_MAILBOX.borrow(cs).borrow_mut().push_clip_op(op));
         AUDIO_WAKE.signal(());
+        if let Err(retry_op) = overflow {
+            let _ = critical_section::with(|cs| {
+                AUDIO_MAILBOX.borrow(cs).borrow_mut().push_clip_op(retry_op)
+            });
+            AUDIO_WAKE.signal(());
+        }
         Ok(())
     }
 
@@ -556,7 +583,8 @@ async fn audio_dma_task(
         .build();
     let rx = i2s.i2s_rx.with_din(din).build();
 
-    // Heap-allocate engine struct once in PSRAM so the interrupt task stack stays tiny.
+    // Heap-allocate engine struct once so the interrupt task stack stays tiny (lands in Region 0
+    // fast internal HP SRAM heap; the 192 KiB `mic_pcm` buffer was pre-allocated in 8 MiB PSRAM).
     let mut engine = Box::new(AudioEngine::new(mic_pcm));
 
     // Static internal DMA-capable SRAM ring buffers (never placed in PSRAM).
@@ -567,10 +595,11 @@ async fn audio_dma_task(
     });
     let rx_buffer = esp_hal::dma_rx_stream_buffer!(RX_DMA_BYTES, RX_DMA_CHUNK);
 
-    let mut playback = match tx.write(tx_buffer) {
-        Ok(stream) => Playback::Playing(stream),
-        Err((_, tx, buf)) => Playback::Idle(tx, buf),
+    let (mut playback, mut tx_prefilled) = match tx.write(tx_buffer) {
+        Ok(stream) => (Playback::Playing(stream), false),
+        Err((_, tx, buf)) => (Playback::Idle(tx, buf), true),
     };
+    let mut tx_force_restart = false;
     let mut mic_rx = MicRx::Idle(rx, rx_buffer);
     let mut rx_scratch = [0u8; 512];
 
@@ -611,7 +640,7 @@ async fn audio_dma_task(
             .filter_map(Option::take)
         {
             match op {
-                ClipOp::Load(id, Core0Send(clip)) => engine.mixer.load_clip(id, clip),
+                ClipOp::Load(id, UniqueAudioClip(clip)) => engine.mixer.load_clip(id, clip),
                 ClipOp::Unload(id) => engine.mixer.unload_clip(id),
             }
         }
@@ -671,11 +700,12 @@ async fn audio_dma_task(
             }
         } else if !output_ready {
             mic_rx = stop_mic_rx(mic_rx);
+            engine.mic_spectrum.reset();
         }
 
         // 2. Top up EVERY available byte in the circular TX DMA ring (handles wraparound completely).
         playback = match playback {
-            Playback::Playing(mut stream) if !stream.is_done() => {
+            Playback::Playing(mut stream) if !tx_force_restart && !stream.is_done() => {
                 while stream.available_bytes() >= 4 {
                     let pushed = stream.push_with(|bytes| engine.fill(bytes, output_ready));
                     if pushed == 0 {
@@ -685,17 +715,27 @@ async fn audio_dma_task(
                 Playback::Playing(stream)
             }
             other => {
+                tx_force_restart = false;
                 let (tx, mut buf) = match other {
                     Playback::Idle(tx, buf) => (tx, buf),
                     Playback::Playing(stream) => {
                         AUDIO_TX_RESTARTS.fetch_add(1, Ordering::Relaxed);
-                        let (_, tx, buf) = stream.wait();
-                        (tx, buf)
+                        // `stop()` cleanly halts DMA and resets `DmaTxStreamBuf::pre_filled` via
+                        // `from_view`, recovering immediately even on `TotalEof`/`DescriptorError`
+                        // without blocking on `tx_idle`.
+                        tx_prefilled = false;
+                        stream.stop()
                     }
                 };
-                buf.push_with(|bytes| engine.fill(bytes, output_ready));
+                if !tx_prefilled {
+                    buf.push_with(|bytes| engine.fill(bytes, output_ready));
+                    tx_prefilled = true;
+                }
                 match tx.write(buf) {
-                    Ok(stream) => Playback::Playing(stream),
+                    Ok(stream) => {
+                        tx_prefilled = false;
+                        Playback::Playing(stream)
+                    }
                     Err((_, tx, buf)) => Playback::Idle(tx, buf),
                 }
             }
@@ -709,11 +749,12 @@ async fn audio_dma_task(
             if let MicRx::Active(stream) = &mut mic_rx {
                 loop {
                     let n = stream.pop(&mut rx_scratch);
-                    if n < 4 {
+                    let aligned_rx = n & !3;
+                    if aligned_rx == 0 {
                         break;
                     }
                     let cap = engine.mic_pcm.capacity().min(MAX_MIC_RECORD_SAMPLES);
-                    for frame in rx_scratch[..n].as_chunks::<4>().0 {
+                    for frame in rx_scratch[..aligned_rx].as_chunks::<4>().0 {
                         let sample = i16::from_le_bytes([frame[0], frame[1]]);
                         engine.mic_spectrum.push(sample);
                         if engine.mic_ctl.recording && engine.mic_pcm.len() < cap {
@@ -742,15 +783,19 @@ async fn audio_dma_task(
         });
 
         // 5. Sleep until GDMA finishes the next 512 B descriptor (~5.33 ms), Core 0 sends a
-        //    command, or the 4 ms safety fallback expires.
+        //    command, or the 4 ms safety fallback expires. Surface `TotalEof`/`DescriptorError`
+        //    immediately so TX restarts without stalling or discarding 32 ms of PCM.
         match &mut playback {
             Playback::Playing(stream) => {
-                if !stream.is_done() && stream.available_bytes() < 4 {
-                    let _ = select(
+                if !stream.is_done()
+                    && stream.available_bytes() < 4
+                    && let Either::First(Err(_)) = select(
                         stream.wait_for_available_async(),
                         select(AUDIO_WAKE.wait(), Timer::after(Duration::from_millis(4))),
                     )
-                    .await;
+                    .await
+                {
+                    tx_force_restart = true;
                 }
             }
             Playback::Idle(_, _) => {

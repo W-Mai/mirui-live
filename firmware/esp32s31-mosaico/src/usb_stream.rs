@@ -186,14 +186,14 @@ async fn usb_live_task(usb_hs: USB_HS<'static>) {
     let usb_fut = usb_dev.run();
     let io_fut = async {
         loop {
-            USB_ONLINE.store(false, core::sync::atomic::Ordering::Relaxed);
+            USB_ONLINE.store(false, core::sync::atomic::Ordering::Release);
             class.wait_connection().await;
             critical_section::with(|cs| {
                 TX_RING.borrow(cs).borrow_mut().clear();
             });
-            USB_ONLINE.store(true, core::sync::atomic::Ordering::Relaxed);
+            USB_ONLINE.store(true, core::sync::atomic::Ordering::Release);
             let _ = pump_stream(&mut class).await;
-            USB_ONLINE.store(false, core::sync::atomic::Ordering::Relaxed);
+            USB_ONLINE.store(false, core::sync::atomic::Ordering::Release);
         }
     };
 

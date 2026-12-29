@@ -67,6 +67,41 @@ fn mic_playback_converts_q24_8_fixed_rates_removes_dc_and_fades_edges() {
     assert_eq!(out_half.len(), 1200);
     assert_eq!(out_half[0], 0);
     assert_eq!(*out_half.last().unwrap(), 0);
+
+    // Regression for P0-1: full-scale i16::MIN <-> i16::MAX transitions at fractional rates
+    // (0.25x, 0.75x, 1.25x, 4.0x) must never overflow `(b - a) * frac` or corrupt the DC filter.
+    let extreme: Vec<i16> = (0..64)
+        .map(|i| if i % 2 == 0 { i16::MIN } else { i16::MAX })
+        .collect();
+    for rate in [
+        Fixed::from_ratio(1, 4),
+        Fixed::from_ratio(3, 4),
+        Fixed::from_ratio(5, 4),
+        Fixed::from_int(4),
+    ] {
+        pb.start(rate, &extreme);
+        let mut out = Vec::new();
+        while let Some(s) = pb.next_sample(&extreme) {
+            out.push(s);
+        }
+        assert!(!out.is_empty());
+        assert_eq!(out[0], 0);
+        assert_eq!(*out.last().unwrap(), 0);
+    }
+
+    // Short PCM boundary lengths (0, 1, 2, 3 samples) at slow & fast rates must terminate cleanly.
+    for len in 0..=3usize {
+        let short: Vec<i16> = (0..len).map(|i| (i as i16) * 5_000).collect();
+        for rate in [Fixed::from_ratio(1, 4), Fixed::ONE, Fixed::from_int(4)] {
+            pb.start(rate, &short);
+            let mut count = 0usize;
+            while pb.next_sample(&short).is_some() {
+                count += 1;
+                assert!(count <= 32, "short playback must terminate");
+            }
+            assert_eq!(count > 0, len > 0);
+        }
+    }
 }
 
 #[test]

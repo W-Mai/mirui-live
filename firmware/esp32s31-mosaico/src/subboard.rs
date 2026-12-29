@@ -22,7 +22,7 @@ use esp_hal::{
     Blocking,
     delay::Delay,
     gpio::{AnyPin, Level, Output, OutputConfig},
-    i2c::master::{Config as I2cConfig, I2c, SoftwareTimeout},
+    i2c::master::{Config as I2cConfig, Error as I2cError, I2c, SoftwareTimeout},
     peripherals::I2C1,
     time::{Duration, Rate},
 };
@@ -70,6 +70,13 @@ pub enum SlotBus {
     Dedicated(I2c<'static, Blocking>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum I2cProbeResult {
+    Ack,
+    Nack,
+    BusFault,
+}
+
 impl SlotBus {
     pub fn dedicated_i2c1(i2c1: I2C1<'static>, sda: AnyPin<'static>, scl: AnyPin<'static>) -> Self {
         // Match official `esp-mosaico-bsp` (`EEPROM_I2C_FREQ_HZ = 100000U`): magnetic pogo pins
@@ -89,6 +96,18 @@ impl SlotBus {
 
     fn is_dedicated(&self) -> bool {
         matches!(self, Self::Dedicated(_))
+    }
+
+    fn probe_addr(&mut self, addr: u8) -> I2cProbeResult {
+        let res = match self {
+            Self::Shared(i2c) => i2c.borrow_mut().write(addr, &[]),
+            Self::Dedicated(i2c) => i2c.write(addr, &[]),
+        };
+        match res {
+            Ok(()) => I2cProbeResult::Ack,
+            Err(I2cError::AcknowledgeCheckFailed(_)) => I2cProbeResult::Nack,
+            Err(_) => I2cProbeResult::BusFault,
+        }
     }
 
     fn write(&mut self, addr: u8, bytes: &[u8]) -> bool {
@@ -171,26 +190,59 @@ impl SubboardManager {
         (lk, lid, rk, rid)
     }
 
-    /// One-shot boot diagnostic scanning the dedicated subboard `I2C1` bus (`0x08..=0x77`) and
-    /// dumping raw `0x50`/`0x51` AT24C02 headers so connected peripherals can be verified live.
+    /// Bounded one-shot boot diagnostic scanning the dedicated subboard `I2C1` bus
+    /// (`0x08..=0x77`) with fail-fast abort on the first bus fault or 60 ms time budget
+    /// (preventing a shorted/half-seated pogo pin from stalling Core 0), plus raw `0x50`/`0x51`
+    /// AT24C02 headers.
     pub fn boot_diagnostic(&mut self) -> String {
         let mut out = String::new();
         if self.bus.is_dedicated() {
             out.push_str("i2c1@100k=[");
             let mut first = true;
+            let scan_start = now_ms();
             for addr in 0x08u8..=0x77u8 {
-                if self.bus.write(addr, &[]) {
+                if now_ms().saturating_sub(scan_start) >= 60 {
                     if !first {
                         out.push(',');
                     }
-                    first = false;
-                    let _ = write!(out, "0x{addr:02x}");
+                    let _ = write!(out, "budget@0x{addr:02x}");
+                    break;
+                }
+                match self.bus.probe_addr(addr) {
+                    I2cProbeResult::Ack => {
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        let _ = write!(out, "0x{addr:02x}");
+                    }
+                    I2cProbeResult::Nack => {}
+                    I2cProbeResult::BusFault => {
+                        if !first {
+                            out.push(',');
+                        }
+                        let _ = write!(out, "fault@0x{addr:02x}");
+                        break;
+                    }
                 }
             }
             out.push_str("] ");
         } else {
             out.push_str("i2c0_shared ");
         }
+        self.append_eeprom_diag(&mut out);
+        out
+    }
+
+    /// Fast reconnect diagnostic probing only the two AT24C02 slot addresses (`0x50`/`0x51`)
+    /// without sweeping all 112 I2C addresses on Core 0.
+    pub fn slot_diagnostic(&mut self) -> String {
+        let mut out = String::new();
+        self.append_eeprom_diag(&mut out);
+        out
+    }
+
+    fn append_eeprom_diag(&mut self, out: &mut String) {
         for (label, addr) in [("L@0x50", EEPROM_LEFT_ADDR), ("R@0x51", EEPROM_RIGHT_ADDR)] {
             let mut raw = [0u8; 0x36];
             if self.read_eeprom_image(addr, &mut raw) {
@@ -211,7 +263,6 @@ impl SubboardManager {
                 let _ = write!(out, "{label}=nack ");
             }
         }
-        out
     }
 
     /// Forward `MosaicoSlots` RGB LED & camera stream state to mounted expansion modules.

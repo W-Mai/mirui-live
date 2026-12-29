@@ -187,8 +187,8 @@ impl MicPlayback {
         } else {
             a
         };
-        let frac = (self.phase_fp & 0xFFFF) as i32;
-        let interp = a + (((b - a) * frac) >> 16);
+        let frac = i64::from(self.phase_fp & 0xFFFF);
+        let interp = a + (((i64::from(b - a) * frac) >> 16) as i32);
 
         // 1st-order DC-blocking high-pass filter: lp += (x - lp) / 256, y = x - lp.
         let x_q8 = interp << 8;

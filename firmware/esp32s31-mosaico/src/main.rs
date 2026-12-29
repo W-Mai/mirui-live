@@ -752,9 +752,9 @@ fn main() -> ! {
         mounted_pinned as u8,
         esp_alloc::HEAP.free() / 1024
     );
-    let subboard_log = alloc::format!("[SUBBOARD] {subboard_diag}");
+    let boot_subboard_log = alloc::format!("[SUBBOARD] {subboard_diag}");
     live.send_log(0, &boot_log);
-    live.send_log(0, &subboard_log);
+    live.send_log(0, &boot_subboard_log);
     let mut prev_usb_online = is_usb_online();
 
     let mut last_perf_log_ms = now_ms();
@@ -776,8 +776,9 @@ fn main() -> ! {
         let usb_now = is_usb_online();
         if usb_now && !prev_usb_online {
             live.send_log(0, &boot_log);
-            let live_diag = subboards.borrow_mut().boot_diagnostic();
-            live.send_log(0, &alloc::format!("[SUBBOARD] {live_diag}"));
+            live.send_log(0, &boot_subboard_log);
+            let live_slots = subboards.borrow_mut().slot_diagnostic();
+            live.send_log(0, &alloc::format!("[SUBBOARD live] {live_slots}"));
         }
         prev_usb_online = usb_now;
 
