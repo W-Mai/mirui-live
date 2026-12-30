@@ -291,7 +291,7 @@ impl Co5300 {
     pub fn reveal_after_first_frame(&mut self) {
         if self.awaiting_first_frame {
             self.awaiting_first_frame = false;
-            if !self.sleeping {
+            if !self.sleeping && self.pending_sleep.is_none() {
                 let target = self.brightness_ramp.current();
                 let reg = if target == 0 {
                     0
@@ -334,12 +334,17 @@ impl Co5300 {
             if self.pending_sleep.is_none()
                 && let Some(target_l) = co5300_power_perceptual(clamped, self.power_level)
             {
-                self.brightness_ramp.set_target(target_l, now);
-                if !self.brightness_ramp.is_active() && !self.sleeping && !self.awaiting_first_frame
-                {
-                    self.write_brightness_reg(co5300_brightness_reg(
-                        self.brightness_ramp.current(),
-                    ));
+                if self.awaiting_first_frame {
+                    // While optically blanked before Frame 0, snap directly to the latest
+                    // requested lightness so reveal never flashes a stale higher brightness.
+                    self.brightness_ramp.snap(target_l);
+                } else {
+                    self.brightness_ramp.set_target(target_l, now);
+                    if !self.brightness_ramp.is_active() && !self.sleeping {
+                        self.write_brightness_reg(co5300_brightness_reg(
+                            self.brightness_ramp.current(),
+                        ));
+                    }
                 }
             }
         }
@@ -416,25 +421,40 @@ impl Co5300 {
                 self.write_cmd(0x29, &[]); // DISPON
                 self.power_level = level;
                 if let Some(target_l) = co5300_power_perceptual(self.brightness, level) {
-                    if woke_from_sleep {
-                        let wake_now = now_ms();
-                        self.brightness_ramp.set_target_with_duration(
-                            target_l,
-                            wake_now,
-                            BrightnessRamp::DEFAULT_DURATION_MS,
-                        );
+                    if self.awaiting_first_frame {
+                        self.brightness_ramp.snap(target_l);
                     } else {
-                        self.brightness_ramp.set_target(target_l, now);
-                    }
-                    self.last_ramp_ms = 0;
-                    if !self.brightness_ramp.is_active() {
-                        self.write_brightness_reg(co5300_brightness_reg(target_l));
+                        if woke_from_sleep {
+                            let wake_now = now_ms();
+                            self.brightness_ramp.set_target_with_duration(
+                                target_l,
+                                wake_now,
+                                BrightnessRamp::DEFAULT_DURATION_MS,
+                            );
+                        } else {
+                            self.brightness_ramp.set_target(target_l, now);
+                        }
+                        self.last_ramp_ms = 0;
+                        if !self.brightness_ramp.is_active() {
+                            self.write_brightness_reg(co5300_brightness_reg(target_l));
+                        }
                     }
                 }
             }
             PowerLevel::Standby | PowerLevel::DeepSleep => {
                 if self.sleeping {
                     self.pending_sleep = None;
+                    self.power_level = level;
+                } else if self.awaiting_first_frame {
+                    // Panel is still optically blanked (`WRDISBV = 0`) before Frame 0;
+                    // enter sleep directly without flashing uninitialized GRAM.
+                    self.awaiting_first_frame = false;
+                    self.pending_sleep = None;
+                    self.brightness_ramp.snap(0);
+                    self.write_brightness_reg(0);
+                    self.write_cmd(0x28, &[]); // DISPOFF
+                    self.write_cmd(0x10, &[]); // SLPIN
+                    self.sleeping = true;
                     self.power_level = level;
                 } else {
                     self.pending_sleep = Some(level);

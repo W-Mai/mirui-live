@@ -846,15 +846,21 @@ fn init_es8311_24k(i2c: &mut I2c<'static, Blocking>) -> (u16, bool) {
     let delay = Delay::new();
     let mut id_hi = [0u8; 1];
     let mut id_lo = [0u8; 1];
+    let mut chip_id = 0u16;
     let mut probed = false;
     // Allow a brief retry window when called early in parallel boot right after
-    // `VCC_3V3` / `CODEC_3V3` ramps up; succeeds on attempt 0 with zero delay once ready.
+    // `VCC_3V3` / `CODEC_3V3` ramps up; verify the ES8311 ID family (`0x83xx`) rather
+    // than accepting a mid-POR ACK returning `0x0000` / `0xFFFF`.
     for attempt in 0..4 {
         if i2c.write_read(ES8311_ADDR, &[0xFD], &mut id_hi).is_ok()
             && i2c.write_read(ES8311_ADDR, &[0xFE], &mut id_lo).is_ok()
         {
-            probed = true;
-            break;
+            let id = (u16::from(id_hi[0]) << 8) | u16::from(id_lo[0]);
+            if id_hi[0] == 0x83 && id != 0xFFFF {
+                chip_id = id;
+                probed = true;
+                break;
+            }
         }
         if attempt < 3 {
             delay.delay_millis(5);
@@ -863,7 +869,6 @@ fn init_es8311_24k(i2c: &mut I2c<'static, Blocking>) -> (u16, bool) {
     if !probed {
         return (0, false);
     }
-    let chip_id = (u16::from(id_hi[0]) << 8) | u16::from(id_lo[0]);
 
     const INIT_SEQ: &[(u8, u8)] = &[
         (0x0D, 0xFA), // System power-down baseline

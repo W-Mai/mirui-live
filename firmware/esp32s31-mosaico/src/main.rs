@@ -803,7 +803,7 @@ fn main() -> ! {
     let subboard_diag = sb_mgr.boot_diagnostic();
     let (slot_l, slot_lid, slot_r, slot_rid) = sb_mgr.summary();
     *subboards.borrow_mut() = Some(sb_mgr);
-    while !FLUSH_Q.lcd_ready.load(Ordering::Acquire) {
+    while !FLUSH_Q.lcd_ready.load(Ordering::Acquire) || FLUSH_Q.busy.load(Ordering::Acquire) {
         haptic.borrow_mut().tick();
         core::hint::spin_loop();
     }

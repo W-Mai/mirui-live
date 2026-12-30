@@ -301,24 +301,29 @@ fn init_bmi270(i2c: &SharedI2c) -> (u8, bool) {
         }
         delay.delay_micros(500);
 
-        // Upload 8 KiB Bosch config in 128-byte bursts (even length per BMI270 datasheet;
-        // ~2.9 ms @ 400 kHz, well below I2C0's 5 ms transaction timeout), cutting I2C
-        // transactions 4x compared to 32-byte chunks.
+        // Upload 8 KiB Bosch config in 64-byte bursts (even length per BMI270 datasheet;
+        // ~1.53 ms @ 400 kHz leaving ~3.47 ms margin under I2C0's 5 ms transaction timeout
+        // during preemptive USB/audio IRQs) with 1 idempotent retry per chunk.
         let cfg = &bmi2::config::BMI270_CONFIG_FILE;
-        let mut tx = [0u8; 129];
+        let mut tx = [0u8; 65];
         tx[0] = 0x5E; // INIT_DATA
         let mut offset = 0usize;
         while offset < cfg.len() {
-            let chunk = (cfg.len() - offset).min(128);
+            let chunk = (cfg.len() - offset).min(64);
             let word_addr = (offset / 2) as u16;
             let addr_lo = (word_addr & 0x0F) as u8;
             let addr_hi = ((word_addr >> 4) & 0xFF) as u8;
             tx[1..1 + chunk].copy_from_slice(&cfg[offset..offset + chunk]);
-            let ok = {
+            let mut ok = false;
+            for _attempt in 0..2 {
                 let mut bus = i2c.borrow_mut();
-                bus.write(BMI270_ADDR, &[0x5B, addr_lo, addr_hi]).is_ok()
+                if bus.write(BMI270_ADDR, &[0x5B, addr_lo, addr_hi]).is_ok()
                     && bus.write(BMI270_ADDR, &tx[..1 + chunk]).is_ok()
-            };
+                {
+                    ok = true;
+                    break;
+                }
+            }
             if !ok {
                 return (chip_id[0], false);
             }
