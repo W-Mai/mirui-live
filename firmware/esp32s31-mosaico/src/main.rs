@@ -374,12 +374,13 @@ fn studio_palette(dark: bool) -> Theme {
 #[esp_hal::main]
 fn main() -> ! {
     clear_download_boot_flag();
-    let boot_t0_ms = now_ms();
 
     // 320 MHz dual-core RISC-V + 500 MHz MPLL (enables 250 MHz Octal PSRAM!).
     let mut clk = ClockConfig::from(CpuClock::_320MHz);
     clk.mpll_clk = Some(MpllClkConfig::_500);
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(clk));
+    // `Instant::now()` requires `SYSTIMER` initialized by `esp_hal::init` first.
+    let boot_t0_ms = now_ms();
 
     // Start preemptive High-Speed USB-OTG CDC-ACM FIRST so `\x00MIRUI_BOOT\x00` always works.
     let timg0 = TimerGroup::new(peripherals.TIMG0);

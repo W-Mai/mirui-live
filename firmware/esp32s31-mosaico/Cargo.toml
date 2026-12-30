@@ -39,12 +39,16 @@ critical-section = "1.2"
 # `opt-level = "s"` + fat LTO preserves full scalar rasterizer, layout, glyph, and VM
 # throughput on RV32IMAFC (matching `-O3` on non-SIMD paths while improving 32 KiB L1
 # I-cache hit rates) and cuts Flash/PSRAM code bloat & `code_in_psram` boot copy time
-# dramatically. Keep `mirx` / `mirui-live` / `mirui-mosaico` / `esp-hal` compact too.
+# dramatically. `esp-hal` MUST stay at `opt-level = 3` (documented requirement in
+# `esp-hal/src/lib.rs` for `code_in_psram` / cache-suspend MSPI clock retiming).
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = false
+
+[profile.release.package.esp-hal]
+opt-level = 3
 
 [profile.release.package.mirx]
 opt-level = "z"
