@@ -3,8 +3,9 @@
 //! Industrial-design craft principles:
 //! - Pure `#000000` AMOLED true black so the active panel disappears invisibly into
 //!   the glossy black glass bezel (no boxed cards, no blue-tinted panels, no divider bars).
-//! - Explicitly honors `FramebufSurface`'s logical [`SafeAreaInsets`] (`12px` clearance
-//!   for ESP-Mosaico's `28px` rounded AMOLED corners) via `[SafeAreaPadding::all()]`.
+//! - Explicitly honors `FramebufSurface`'s auto-derived [`SafeAreaInsets`] (`~8.2px`
+//!   clearance from `DisplayContour` for ESP-Mosaico's `28px` rounded AMOLED corners)
+//!   via `[SafeAreaPadding::all()]`.
 //! - Renders the exact official `mirui` optical-aperture emblem (`Path::from_static`
 //!   vector geometry from `docs/assets/logo-dark.svg`) and the exact official `"mirui"`
 //!   product wordmark (`assets/mirui_wordmark.mirx`, with `#e5533b` vermilion dot above
@@ -310,7 +311,7 @@ fn boot_splash_view(
     ui! {
         // Full-bleed `#000000` AMOLED canvas (zero outer gray frame) combining
         // `[IgnoreSafeArea::all(), SafeAreaPadding::all()]` so the true-black
-        // backdrop reaches every physical corner while content honors `SafeAreaInsets(12)`.
+        // backdrop reaches every physical corner while content honors auto-derived safe insets.
         Column (
             width: Dimension::FULL,
             height: Dimension::FULL,
