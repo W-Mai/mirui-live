@@ -248,6 +248,7 @@ export const bridgeTransport = {
           dark: Boolean(opts.dark ?? true),
           theme: opts.themeId || 'studio',
           force: Boolean(opts.force),
+          full: Boolean(opts.forceFull),
         }, opts.valid);
       },
       selectPreview: (index, valid) => activate({ type: 'select_preview', index }, valid),
