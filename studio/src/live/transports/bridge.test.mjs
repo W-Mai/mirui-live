@@ -170,11 +170,11 @@ test('bridge supports queryApiDesc, setPowerLevel, and session-scoped display_ch
   const link = setupBridge(t, msg => events.push(msg));
   await link.connect();
   const ws = Socket.last;
-  ws.emit({ type: 'welcome', session: 9, rotation: 0 });
+  ws.emit({ type: 'welcome', session: 9, rotation: 0, screen_insets: [1, 1, 1, 1] });
 
   // Stale display_changed from another session must be ignored; active session passes through.
-  ws.emit({ type: 'display_changed', session: 8, w: 240, h: 240, rotation: 1 });
-  const dc = { type: 'display_changed', session: 9, w: 240, h: 240, rotation: 1 };
+  ws.emit({ type: 'display_changed', session: 8, w: 240, h: 240, rotation: 1, screen_insets: [2, 2, 2, 2] });
+  const dc = { type: 'display_changed', session: 9, w: 240, h: 240, rotation: 1, screen_insets: [1, 1, 1, 1] };
   ws.emit(dc);
   assert.deepEqual(events.filter(e => e.type === 'display_changed'), [dc]);
 

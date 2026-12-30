@@ -50,7 +50,7 @@ use mirui::render::texture::ColorFormat;
 use mirui::render::{RenderError, SwQuality, SwRendererFactory};
 use mirui::surface::framebuf::FramebufSurface;
 use mirui::surface::transport::{PixelTransport, TransferFrame};
-use mirui::surface::{DisplayRotation, InputEvent};
+use mirui::surface::{DisplayRotation, InputEvent, SafeAreaInsets};
 use mirui::text::TextEngine;
 use mirui_live::device::{LiveHost, LiveLimits, LivePreview, ModelSyncMode};
 use mirui_live::wire::{
@@ -505,7 +505,7 @@ fn main() -> ! {
     let mosaico_shell = DeviceShell {
         kind: ShellKind::Parametric,
         bezel_insets: [12, 12, 12, 12],
-        housing_radius: 36,
+        housing_radius: 46,
         ring_width: 7,
         housing_rgba: [232, 229, 222, 255],
         accent_rgba: [78, 84, 96, 255],
@@ -527,13 +527,17 @@ fn main() -> ! {
     let transport = Core1QspiTransport {
         xray: live.xray_shared(),
     };
-    /// Physical corner radius of ESP-Mosaico's curved AMOLED cover glass (logical px).
-    /// Safe-area insets are derived automatically by `FramebufSurface` from `DisplayContour`.
-    const MOSAICO_SCREEN_RADIUS: Fixed = Fixed::from_int(28);
+    /// Physical corner radius and straight-edge cover-glass bezel overhang of
+    /// ESP-Mosaico's curved AMOLED window (logical px, measured on silicon).
+    /// Safe-area insets are derived automatically by `FramebufSurface` from
+    /// `screen_insets` and `DisplayContour`.
+    const MOSAICO_SCREEN_RADIUS: Fixed = Fixed::from_int(34);
+    const MOSAICO_SCREEN_INSETS: SafeAreaInsets = SafeAreaInsets::uniform(Fixed::from_int(1));
     let surface =
         FramebufSurface::ping_pong(fb_a, fb_b, LCD_W, LCD_H, ColorFormat::RGB565, transport)
             .scale(Fixed::from_int(HIDPI_SCALE))
             .screen_radius(MOSAICO_SCREEN_RADIUS)
+            .screen_insets(MOSAICO_SCREEN_INSETS)
             .input(|| pending_input.borrow_mut().take())
             .build()
             .expect("480x480 2x HiDPI zero-copy ping-pong FramebufSurface");

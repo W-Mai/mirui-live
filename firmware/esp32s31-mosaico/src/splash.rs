@@ -3,9 +3,9 @@
 //! Industrial-design craft principles:
 //! - Pure `#000000` AMOLED true black so the active panel disappears invisibly into
 //!   the glossy black glass bezel (no boxed cards, no blue-tinted panels, no divider bars).
-//! - Explicitly honors `FramebufSurface`'s auto-derived [`SafeAreaInsets`] (`~8.2px`
-//!   clearance from `DisplayContour` for ESP-Mosaico's `28px` rounded AMOLED corners)
-//!   via `[SafeAreaPadding::all()]`.
+//! - Explicitly honors `FramebufSurface`'s auto-derived [`SafeAreaInsets`] (`~11px`
+//!   clearance from `1px` straight-edge bezel overhang plus `DisplayContour` for
+//!   ESP-Mosaico's `34px` rounded AMOLED corners) via `[SafeAreaPadding::all()]`.
 //! - Renders the exact official `mirui` optical-aperture emblem (`Path::from_static`
 //!   vector geometry from `docs/assets/logo-dark.svg`) and the exact official `"mirui"`
 //!   product wordmark (`assets/mirui_wordmark.mirx`, with `#e5533b` vermilion dot above

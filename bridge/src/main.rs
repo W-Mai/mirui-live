@@ -310,6 +310,7 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "color_format_label": info.color_format.label(),
             "rotation": info.rotation,
             "safe_insets": info.safe_insets,
+            "screen_insets": info.screen_insets,
             "screen_radius": info.screen_radius,
             "shell": info.shell.map(|s| json!({
                 "kind": s.kind as u8,
@@ -380,6 +381,7 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "color_format_label": display.color_format.label(),
             "rotation": display.rotation,
             "safe_insets": display.safe_insets,
+            "screen_insets": display.screen_insets,
             "screen_radius": display.screen_radius,
         }),
         HostEvent::Log { level, msg } => json!({
