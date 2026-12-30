@@ -52,6 +52,9 @@ pub struct BoardSensors {
 
     left_magnet: bool,
     right_magnet: bool,
+    last_bmm_left_xy: Option<(i32, i32)>,
+    last_bmm_right_xy: Option<(i32, i32)>,
+    next_bmm_right: bool,
 }
 
 impl BoardSensors {
@@ -81,6 +84,9 @@ impl BoardSensors {
             shake_energy: 0,
             left_magnet: false,
             right_magnet: false,
+            last_bmm_left_xy: None,
+            last_bmm_right_xy: None,
+            next_bmm_right: false,
         }
     }
 
@@ -94,14 +100,15 @@ impl BoardSensors {
         )
     }
 
-    /// Rate-limited non-blocking sensor poll (IMU 50 Hz, compass 15 Hz, battery 1 Hz).
-    /// Returns any newly detected `Shake` / `Knock` gesture.
+    /// Rate-limited non-blocking sensor poll (IMU 25 Hz, compass ~15 Hz staggered
+    /// L/R across frames, battery 1 Hz). Performs at most one I2C sensor transaction
+    /// per call so no single render frame stalls on back-to-back 400 kHz I2C bursts.
     pub fn poll(&mut self, out: &mut MosaicoTelemetry) -> Option<ImuGesture> {
         let now = now_ms();
-        let mut gesture = None;
 
-        // 1. BMI270 6-axis IMU @ 50 Hz (20 ms)
-        if self.imu_ready && now.saturating_sub(self.last_imu_ms) >= 20 {
+        // 1. BMI270 6-axis IMU @ 25 Hz (40 ms)
+        if self.imu_ready && now.saturating_sub(self.last_imu_ms) >= 40 {
+            let mut gesture = None;
             let dt_ms = now.saturating_sub(self.last_imu_ms).clamp(1, 100) as i32;
             self.last_imu_ms = now;
             if let Some((ax, ay, az, gx, gy, gz)) = read_bmi270(&self.i2c) {
@@ -174,37 +181,49 @@ impl BoardSensors {
                 out.gyro_y_dps = gy_dps;
                 out.gyro_z_dps = gz_dps;
             }
+            return gesture;
         }
 
-        // 2. Dual BMM150 magnetometers @ ~15 Hz (66 ms)
+        // 2. Dual BMM150 magnetometers @ ~15 Hz each (alternating L/R every 33 ms so max 1 I2C read/frame)
         if (self.bmm_left_ready || self.bmm_right_ready)
-            && now.saturating_sub(self.last_compass_ms) >= 66
+            && now.saturating_sub(self.last_compass_ms) >= 33
         {
             self.last_compass_ms = now;
-            let mut sum_x = 0i32;
-            let mut sum_y = 0i32;
-            let mut active = 0i32;
-
-            if self.bmm_left_ready
+            let read_right = if self.bmm_left_ready && self.bmm_right_ready {
+                let r = self.next_bmm_right;
+                self.next_bmm_right = !r;
+                r
+            } else {
+                self.bmm_right_ready
+            };
+            if !read_right
+                && self.bmm_left_ready
                 && let Some((mx, my, mz)) = read_bmm150(&self.i2c, BMM150_LEFT_ADDR)
             {
                 let mag = field_mag_ut(mx, my, mz);
                 out.left_field_ut = mag;
                 self.left_magnet = update_magnet_hysteresis(self.left_magnet, mag);
                 out.left_magnet = self.left_magnet;
-                sum_x += mx;
-                sum_y += my;
-                active += 1;
-            }
-            if self.bmm_right_ready
+                self.last_bmm_left_xy = Some((mx, my));
+            } else if read_right
+                && self.bmm_right_ready
                 && let Some((mx, my, mz)) = read_bmm150(&self.i2c, BMM150_RIGHT_ADDR)
             {
                 let mag = field_mag_ut(mx, my, mz);
                 out.right_field_ut = mag;
                 self.right_magnet = update_magnet_hysteresis(self.right_magnet, mag);
                 out.right_magnet = self.right_magnet;
-                sum_x += mx;
-                sum_y += my;
+                self.last_bmm_right_xy = Some((mx, my));
+            }
+            let (mut sum_x, mut sum_y, mut active) = (0i32, 0i32, 0i32);
+            if let Some((x, y)) = self.last_bmm_left_xy {
+                sum_x += x;
+                sum_y += y;
+                active += 1;
+            }
+            if let Some((x, y)) = self.last_bmm_right_xy {
+                sum_x += x;
+                sum_y += y;
                 active += 1;
             }
             if active > 0 {
@@ -215,6 +234,7 @@ impl BoardSensors {
                 }
                 out.heading_deg = deg;
             }
+            return None;
         }
 
         // 3. BQ27220 battery fuel gauge @ 1 Hz (1000 ms)
@@ -230,7 +250,7 @@ impl BoardSensors {
             }
         }
 
-        gesture
+        None
     }
 }
 

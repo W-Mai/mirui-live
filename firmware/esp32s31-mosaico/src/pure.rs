@@ -8,8 +8,8 @@ use mirui::{
     app::power::PowerLevel,
     audio::{SPECTRUM_BANDS, perceptual_volume_db_half},
     core::storage::StorageError,
-    prelude::Fixed,
-    surface::cie1931_lightness_to_u8_clamped,
+    prelude::{Fixed, PhysicalRect},
+    surface::{DisplayRotation, cie1931_lightness_to_u8_clamped},
 };
 
 /// Zero-alloc, zero-float 8-band octave analyzer for live microphone input.
@@ -909,4 +909,107 @@ pub const fn splash_breathe_alpha(phase_ms: u32) -> u8 {
     let t3 = (t2 * t) >> 12;
     let s = (3 * t2).saturating_sub(2 * t3);
     (132 + ((s * 123 + 2048) >> 12)) as u8
+}
+
+/// Maximum number of disjoint horizontal Y bands streamed by a single Core 1 QSPI flush.
+pub const MAX_FLUSH_Y_BANDS: usize = 4;
+
+/// 2-pixel-aligned full-width panel horizontal band `[y0..y1)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelYBand {
+    pub y0: u16,
+    pub y1: u16,
+}
+
+impl PanelYBand {
+    pub const EMPTY: Self = Self { y0: 0, y1: 0 };
+
+    #[inline]
+    pub const fn height(self) -> u16 {
+        self.y1.saturating_sub(self.y0)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.y0 >= self.y1
+    }
+}
+
+/// Project dirty logical-surface rectangles into physical panel coordinates, 2-pixel-align
+/// their vertical spans (`y0 & !1 .. ((y1 + 1) & !1).min(panel_h)`), sort and coalesce
+/// overlapping or adjacent bands, and collapse the smallest inter-band gap until at most
+/// [`MAX_FLUSH_Y_BANDS`] (4) disjoint bands remain. Performs zero heap allocations.
+pub fn merge_panel_y_bands(
+    rects: &[PhysicalRect],
+    rotation: DisplayRotation,
+    panel_w: u16,
+    panel_h: u16,
+) -> ([PanelYBand; MAX_FLUSH_Y_BANDS], usize) {
+    let mut buf = [PanelYBand::EMPTY; 17];
+    let mut len = 0usize;
+
+    let collapse_smallest_gap = |bands: &mut [PanelYBand], n: &mut usize| {
+        if *n <= 1 {
+            return;
+        }
+        let mut best_i = 0usize;
+        let mut best_gap = u16::MAX;
+        for i in 0..(*n - 1) {
+            let gap = bands[i + 1].y0.saturating_sub(bands[i].y1);
+            if gap < best_gap {
+                best_gap = gap;
+                best_i = i;
+            }
+        }
+        bands[best_i].y1 = bands[best_i].y1.max(bands[best_i + 1].y1);
+        for j in (best_i + 1)..(*n - 1) {
+            bands[j] = bands[j + 1];
+        }
+        *n -= 1;
+    };
+
+    for &rect in rects {
+        let Some(panel_area) = rotation.rotate_physical_rect(rect, panel_w, panel_h) else {
+            continue;
+        };
+        let y0 = panel_area.y() & !1;
+        let y1 = (panel_area
+            .y()
+            .saturating_add(panel_area.height())
+            .saturating_add(1)
+            & !1)
+            .min(panel_h);
+        if y0 >= y1 {
+            continue;
+        }
+        if len == buf.len() {
+            collapse_smallest_gap(&mut buf, &mut len);
+        }
+        let mut pos = len;
+        while pos > 0 && buf[pos - 1].y0 > y0 {
+            buf[pos] = buf[pos - 1];
+            pos -= 1;
+        }
+        buf[pos] = PanelYBand { y0, y1 };
+        len += 1;
+
+        let mut write = 0usize;
+        for read in 1..len {
+            if buf[read].y0 <= buf[write].y1 {
+                buf[write].y1 = buf[write].y1.max(buf[read].y1);
+            } else {
+                write += 1;
+                buf[write] = buf[read];
+            }
+        }
+        len = write + 1;
+    }
+
+    while len > MAX_FLUSH_Y_BANDS {
+        collapse_smallest_gap(&mut buf, &mut len);
+    }
+
+    let mut out = [PanelYBand::EMPTY; MAX_FLUSH_Y_BANDS];
+    out[..len].copy_from_slice(&buf[..len]);
+    (out, len)
 }

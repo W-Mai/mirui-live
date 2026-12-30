@@ -711,6 +711,7 @@ pub struct SubboardManager {
     left: SlotDebouncer<SlotModuleKind>,
     right: SlotDebouncer<SlotModuleKind>,
     last_probe_ms: u64,
+    probe_right_next: bool,
     last_poll_ms: u64,
     last_ldr_ms: u64,
     last_env_ms: u64,
@@ -819,6 +820,7 @@ impl SubboardManager {
             left: SlotDebouncer::new(SlotModuleKind::Empty),
             right: SlotDebouncer::new(SlotModuleKind::Empty),
             last_probe_ms: 0,
+            probe_right_next: false,
             last_poll_ms: 0,
             last_ldr_ms: 0,
             last_env_ms: 0,
@@ -1423,39 +1425,46 @@ impl SubboardManager {
     }
 
     fn probe_slots(&mut self) -> (bool, bool) {
-        let cur_l = self.left.current();
-        let (lk, lid) = self.probe_slot_smart(EEPROM_LEFT_ADDR, cur_l);
-        let mut resync_pins = false;
-        // Hot-unplug / swap electrical guard: if Camera misses even one EEPROM presence poll,
-        // release `GPIO48` (`CAM_PWDN` / `H2` IR MOSFET gate) and `GPIO53` (`CAM_RESET`)
-        // immediately so swapping to an Interaction module cannot bias its IR LED ON, and
-        // re-enable `H1` `LP_TOUCH` while camera streaming is paused.
-        if cur_l.0 == SlotModuleKind::Camera && lk != SlotModuleKind::Camera {
-            let mut reset = Flex::new(self.left_ldr.pin.reborrow());
-            let mut pwdn = Flex::new(self.left_ir_or_pwdn.reborrow());
-            self.camera
-                .stop(&mut reset, &mut pwdn, &mut self.left_addr_sel, false);
-            self.left_gpio.set_mode_floating();
-            self.camera_early_stopped = true;
-            // Re-enable `H1` LP_TOUCH immediately since DVP is no longer clocking.
-            if !self.suspended && self.right.current().0 == SlotModuleKind::Interaction {
-                self.touch_pads
-                    .configure_mask((1 << TOUCH_CH_H1_KEY_L) | (1 << TOUCH_CH_H1_KEY_R));
+        // Alternate probing LEFT and RIGHT slots on consecutive 500 ms ticks so no single
+        // render frame stalls on two back-to-back 100 kHz EEPROM I2C transactions.
+        let probe_right = self.probe_right_next;
+        self.probe_right_next = !probe_right;
+        if !probe_right {
+            let cur_l = self.left.current();
+            let (lk, lid) = self.probe_slot_smart(EEPROM_LEFT_ADDR, cur_l);
+            let mut resync_pins = false;
+            // Hot-unplug / swap electrical guard: if Camera misses even one EEPROM presence poll,
+            // release `GPIO48` (`CAM_PWDN` / `H2` IR MOSFET gate) and `GPIO53` (`CAM_RESET`)
+            // immediately so swapping to an Interaction module cannot bias its IR LED ON, and
+            // re-enable `H1` `LP_TOUCH` while camera streaming is paused.
+            if cur_l.0 == SlotModuleKind::Camera && lk != SlotModuleKind::Camera {
+                let mut reset = Flex::new(self.left_ldr.pin.reborrow());
+                let mut pwdn = Flex::new(self.left_ir_or_pwdn.reborrow());
+                self.camera
+                    .stop(&mut reset, &mut pwdn, &mut self.left_addr_sel, false);
+                self.left_gpio.set_mode_floating();
+                self.camera_early_stopped = true;
+                // Re-enable `H1` LP_TOUCH immediately since DVP is no longer clocking.
+                if !self.suspended && self.right.current().0 == SlotModuleKind::Interaction {
+                    self.touch_pads
+                        .configure_mask((1 << TOUCH_CH_H1_KEY_L) | (1 << TOUCH_CH_H1_KEY_R));
+                }
+            } else if cur_l.0 == SlotModuleKind::Camera
+                && lk == SlotModuleKind::Camera
+                && self.camera_early_stopped
+            {
+                // Transient I2C glitch recovered before detach threshold: re-apply Camera pin modes.
+                self.camera_early_stopped = false;
+                resync_pins = true;
             }
-        } else if cur_l.0 == SlotModuleKind::Camera
-            && lk == SlotModuleKind::Camera
-            && self.camera_early_stopped
-        {
-            // Transient I2C glitch recovered before detach threshold: re-apply Camera pin modes.
-            self.camera_early_stopped = false;
-            resync_pins = true;
+            let (_, _, l_changed) = self.left.update(lk, lid);
+            (l_changed, resync_pins)
+        } else {
+            let cur_r = self.right.current();
+            let (rk, rid) = self.probe_slot_smart(EEPROM_RIGHT_ADDR, cur_r);
+            let (_, _, r_changed) = self.right.update(rk, rid);
+            (r_changed, false)
         }
-        let (_, _, l_changed) = self.left.update(lk, lid);
-
-        let cur_r = self.right.current();
-        let (rk, rid) = self.probe_slot_smart(EEPROM_RIGHT_ADDR, cur_r);
-        let (_, _, r_changed) = self.right.update(rk, rid);
-        (l_changed || r_changed, resync_pins)
     }
 
     /// Read the 54-byte (`0x36`) V1 AT24C02 descriptor in `<=16`-byte chunks (safe below

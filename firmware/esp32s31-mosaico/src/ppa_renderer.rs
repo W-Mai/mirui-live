@@ -2,9 +2,11 @@
 //! [`mirui::render::PixelBlitter`].
 //!
 //! Attached directly to `SwRendererFactory::affine().with_blitter(EspPpaBlitter::new(...))`:
-//! - `fill_rect` -> `PPA::fill` (212 MB/s solid RGB565 fills, including rounded-rect interior bands)
-//! - `copy_rect` -> `PPA::srm` 1:1 DMA2D copy (`BGRA8888`, `RGB888`, `RGB565`, plus `RGBA8888`
-//!   only when verified bit-exact by the boot-time silicon probe)
+//! - `fill_rect` -> `PPA::fill` (212 MB/s solid RGB565 fills for large panels >= 24,576 px,
+//!   keeping smaller button interiors hot in L1 D-Cache for immediately following CPU text)
+//! - `copy_rect` -> 64-bit `DMA_AXI_CH2` 128-byte-burst linear M2M for full-width non-overlapping
+//!   1:1 RGB565 frame copies (scroll blits), falling back to `PPA::srm` 1:1 DMA2D copy (`BGRA8888`,
+//!   `RGB888`, `RGB565`, plus `RGBA8888` when verified bit-exact by the boot-time silicon probe)
 //! - `scale_blit` -> `PPA::srm` hardware Q4 scaled blit (for `sw >= 2 && sh >= 2` with exact
 //!   integer output width/height match)
 //! - `blend_blit` -> `PPA::blend` hardware 1:1 Porter-Duff source-over alpha blending via a
@@ -17,7 +19,12 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use esp_hal::{
-    peripherals::{DMA2D_RX_CH0, DMA2D_TX_CH0, DMA2D_TX_CH1, PPA},
+    Blocking,
+    dma::{
+        AxiExternalBurst, AxiGdma, AxiGdmaConfig, AxiInternalBurst, DmaDescriptor, Mem2Mem,
+        SimpleMem2Mem,
+    },
+    peripherals::{DMA_AXI_CH2, DMA2D_RX_CH0, DMA2D_TX_CH0, DMA2D_TX_CH1, PPA},
     ppa::{
         AlphaUpdate, Offset as PpaOffset, Size as PpaSize,
         blend::{
@@ -35,8 +42,17 @@ use esp_hal::{
 use mirui::render::PixelBlitter;
 use mirui::render::texture::{AlphaMode, ColorFormat, TexturePixels, TexturePixelsMut};
 use mirui::types::{Color, PhysicalRect};
+use static_cell::ConstStaticCell;
 
 use crate::board::{LCD_H, LCD_W};
+
+#[repr(C, align(64))]
+struct AlignedM2mDescs([DmaDescriptor; 128]);
+
+static M2M_RX_DESC: ConstStaticCell<AlignedM2mDescs> =
+    ConstStaticCell::new(AlignedM2mDescs([DmaDescriptor::EMPTY; 128]));
+static M2M_TX_DESC: ConstStaticCell<AlignedM2mDescs> =
+    ConstStaticCell::new(AlignedM2mDescs([DmaDescriptor::EMPTY; 128]));
 
 /// ESP32-S31 internal HP SRAM (DRAM) address range accessible to DMA2D.
 const ESP32S31_DRAM_RANGE: Range<usize> = 0x2F00_0000..0x2F08_0000;
@@ -44,20 +60,26 @@ const ESP32S31_DRAM_RANGE: Range<usize> = 0x2F00_0000..0x2F08_0000;
 /// Diagnostic counters for live `[PERF]` telemetry (reset every perf print).
 pub static PPA_FILL_CALLS: AtomicU32 = AtomicU32::new(0);
 pub static PPA_FILL_PX: AtomicU32 = AtomicU32::new(0);
+pub static PPA_FILL_US: AtomicU32 = AtomicU32::new(0);
 pub static PPA_SRM_CALLS: AtomicU32 = AtomicU32::new(0);
 pub static PPA_SRM_PX: AtomicU32 = AtomicU32::new(0);
+pub static PPA_SRM_US: AtomicU32 = AtomicU32::new(0);
 pub static PPA_BLEND_CALLS: AtomicU32 = AtomicU32::new(0);
 pub static PPA_BLEND_PX: AtomicU32 = AtomicU32::new(0);
 
 /// `(byte_swap, rgb_swap)` pair verified on actual ESP32-S31 silicon at boot.
 type SwapPair = (bool, bool);
 
-/// Shared ESP32-S31 PPA + DMA2D hardware peripheral bundle.
+/// Shared ESP32-S31 PPA + DMA2D + AXI-GDMA M2M hardware peripheral bundle.
 pub struct PpaEngine {
     ppa: PPA<'static>,
     tx0: DMA2D_TX_CH0<'static>,
     tx1: DMA2D_TX_CH1<'static>,
     rx0: DMA2D_RX_CH0<'static>,
+    /// Dedicated 64-bit AXI-GDMA channel (`DMA_AXI_CH2`, 128-byte bursts) for
+    /// linear full-width 1:1 RGB565 frame copies (skips PPA SRM bilinear tiling
+    /// and unnecessary destination cache writeback).
+    m2m: Option<SimpleMem2Mem<'static, Blocking, AxiGdma>>,
     /// Reusable 128-byte-aligned PSRAM background staging buffer for `PPA::blend` so
     /// `Background(&[u8])` and `Output(&mut [u8])` never alias across Rust references.
     bg_scratch: &'static mut [u8],
@@ -77,14 +99,25 @@ impl PpaEngine {
         tx0: DMA2D_TX_CH0<'static>,
         tx1: DMA2D_TX_CH1<'static>,
         rx0: DMA2D_RX_CH0<'static>,
+        dma_axi_ch2: DMA_AXI_CH2<'static>,
         bg_scratch: &'static mut [u8],
         psram_range: Range<usize>,
     ) -> Self {
+        let mut raw_m2m = Mem2Mem::new(dma_axi_ch2);
+        let _ = raw_m2m.apply_dma_config(
+            &AxiGdmaConfig::default()
+                .with_internal_burst(AxiInternalBurst::Size128)
+                .with_external_burst(AxiExternalBurst::Size128),
+        );
+        let m2m = raw_m2m
+            .with_descriptors(&mut M2M_RX_DESC.take().0, &mut M2M_TX_DESC.take().0, None)
+            .ok();
         let mut eng = Self {
             ppa,
             tx0,
             tx1,
             rx0,
+            m2m,
             bg_scratch,
             psram_range,
             rgba8888_srm_swap: None,
@@ -456,10 +489,32 @@ impl EspPpaBlitter {
             return false;
         };
 
+        let (src_data, src_input_h, crop_y) = {
+            let row_bytes = usize::from(LCD_W) * 2;
+            if src_format == ColorFormat::RGB565
+                && src_w == usize::from(LCD_W)
+                && src_h == usize::from(LCD_H)
+                && src_bytes.len() >= src_h * row_bytes
+            {
+                let sy1 = sy0 + sh;
+                let band_sy0 = sy0 & !1;
+                let band_sy1 = ((sy1 + 1) & !1).min(src_h);
+                let s_off = band_sy0 * row_bytes;
+                let e_off = band_sy1 * row_bytes;
+                (
+                    &src_bytes[s_off..e_off],
+                    band_sy1 - band_sy0,
+                    sy0 - band_sy0,
+                )
+            } else {
+                (src_bytes, src_h, sy0)
+            }
+        };
+
         let cfg = PpaSrmConfig::default()
             .with_scale_x(scale_x_q4 as f32 / 16.0)
             .with_scale_y(scale_y_q4 as f32 / 16.0)
-            .with_crop_offset(PpaOffset { x: sx0, y: sy0 })
+            .with_crop_offset(PpaOffset { x: sx0, y: crop_y })
             .with_crop_size(PpaSize {
                 width: sw,
                 height: sh,
@@ -468,13 +523,14 @@ impl EspPpaBlitter {
             .with_rgb_swap(rgb_swap);
 
         let mut srm = PpaSrm::new(eng.ppa.reborrow(), eng.tx0.reborrow(), eng.rx0.reborrow());
-        if srm
+        let t0 = crate::board::now_us();
+        let ok = srm
             .run(
                 PpaSrmInput {
-                    data: src_bytes,
+                    data: src_data,
                     size: PpaSize {
                         width: src_w,
-                        height: src_h,
+                        height: src_input_h,
                     },
                     format: in_fmt,
                 },
@@ -492,10 +548,12 @@ impl EspPpaBlitter {
                 },
                 cfg,
             )
-            .is_ok()
-        {
+            .is_ok();
+        let dt = crate::board::now_us().saturating_sub(t0) as u32;
+        if ok {
             PPA_SRM_CALLS.fetch_add(1, Ordering::Relaxed);
             PPA_SRM_PX.fetch_add((dw * dh) as u32, Ordering::Relaxed);
+            PPA_SRM_US.fetch_add(dt, Ordering::Relaxed);
             true
         } else {
             false
@@ -512,7 +570,10 @@ impl PixelBlitter for EspPpaBlitter {
     ) -> bool {
         let fw = usize::from(rect.width());
         let fh = usize::from(rect.height());
-        if color.a != 255 || fw < 160 || fh < 16 || fw * fh < 8192 {
+        // Keep smaller widget interiors (< 24,576 px) in hot L1 D-Cache so
+        // immediately following CPU glyph blending avoids cache-invalidation stalls,
+        // while routing large background/panel clears through 212 MB/s PPA::fill.
+        if color.a != 255 || fw < 160 || fh < 32 || fw * fh < 24_576 {
             return false;
         }
         let x0 = usize::from(rect.x());
@@ -543,12 +604,15 @@ impl PixelBlitter for EspPpaBlitter {
         let mut guard = self.ppa.borrow_mut();
         let eng = &mut *guard;
         let mut fill = PpaFill::new(eng.ppa.reborrow(), eng.rx0.reborrow());
-        if fill
+        let t0 = crate::board::now_us();
+        let ok = fill
             .run(out, PpaFillColor::Rgb565(pack_color_565(color)))
-            .is_ok()
-        {
+            .is_ok();
+        let dt = crate::board::now_us().saturating_sub(t0) as u32;
+        if ok {
             PPA_FILL_CALLS.fetch_add(1, Ordering::Relaxed);
             PPA_FILL_PX.fetch_add((fw * fh) as u32, Ordering::Relaxed);
+            PPA_FILL_US.fetch_add(dt, Ordering::Relaxed);
             true
         } else {
             false
@@ -562,6 +626,79 @@ impl PixelBlitter for EspPpaBlitter {
         src: &TexturePixels<'_>,
         src_rect: PhysicalRect,
     ) -> bool {
+        let row_bytes = usize::from(LCD_W) * 2;
+        let w = usize::from(src_rect.width());
+        let h = usize::from(src_rect.height());
+        if src.direct_format() == Some(ColorFormat::RGB565)
+            && dst.format() == ColorFormat::RGB565
+            && dst.alpha_mode() == AlphaMode::Opaque
+            && dst_origin.0 == 0
+            && src_rect.x() == 0
+            && w == usize::from(LCD_W)
+            && h >= 16
+            && dst.width() == LCD_W
+            && dst.height() == LCD_H
+            && dst.stride() == row_bytes
+            && src.stride() == row_bytes
+        {
+            let dst_y0 = usize::from(dst_origin.1);
+            let dst_y1 = dst_y0 + h;
+            let src_y0 = usize::from(src_rect.y());
+            let src_y1 = src_y0 + h;
+            if dst_y1 <= usize::from(LCD_H) && src_y1 <= usize::from(src.height()) {
+                let align_dst_y0 = (dst_y0 + 1) & !1;
+                let align_dst_y1 = dst_y1 & !1;
+                if align_dst_y1 > align_dst_y0 {
+                    let leading = align_dst_y0 - dst_y0;
+                    let dma_rows = align_dst_y1 - align_dst_y0;
+                    let rx_start = align_dst_y0 * row_bytes;
+                    let rx_len = dma_rows * row_bytes;
+                    let tx_start = (src_y0 + leading) * row_bytes;
+                    let src_bytes = src.bytes();
+                    let dst_buf = dst.bytes_mut();
+                    let dst_ptr = dst_buf[rx_start..rx_start + rx_len].as_ptr();
+                    let src_ptr = src_bytes[tx_start..tx_start + rx_len].as_ptr();
+                    if ((dst_ptr as usize) & 127) == 0
+                        && (rx_len & 127) == 0
+                        && !ranges_overlap(dst_ptr, rx_len, src_ptr, rx_len)
+                    {
+                        let mut guard = self.ppa.borrow_mut();
+                        let eng = &mut *guard;
+                        if eng.slice_in_dma_ram(&src_bytes[tx_start..tx_start + rx_len])
+                            && let Some(m2m) = eng.m2m.as_mut()
+                        {
+                            let t0 = crate::board::now_us();
+                            let ok = m2m
+                                .start_transfer(
+                                    &mut dst_buf[rx_start..rx_start + rx_len],
+                                    &src_bytes[tx_start..tx_start + rx_len],
+                                )
+                                .and_then(|xfer| xfer.wait())
+                                .is_ok();
+                            if ok {
+                                if leading == 1 {
+                                    let d0 = dst_y0 * row_bytes;
+                                    let s0 = src_y0 * row_bytes;
+                                    dst_buf[d0..d0 + row_bytes]
+                                        .copy_from_slice(&src_bytes[s0..s0 + row_bytes]);
+                                }
+                                if align_dst_y1 < dst_y1 {
+                                    let d1 = align_dst_y1 * row_bytes;
+                                    let s1 = (src_y0 + (align_dst_y1 - dst_y0)) * row_bytes;
+                                    dst_buf[d1..d1 + row_bytes]
+                                        .copy_from_slice(&src_bytes[s1..s1 + row_bytes]);
+                                }
+                                let dt = crate::board::now_us().saturating_sub(t0) as u32;
+                                PPA_SRM_CALLS.fetch_add(1, Ordering::Relaxed);
+                                PPA_SRM_PX.fetch_add((w * h) as u32, Ordering::Relaxed);
+                                PPA_SRM_US.fetch_add(dt, Ordering::Relaxed);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let Some(dst_rect) = PhysicalRect::new(
             dst_origin.0,
             dst_origin.1,

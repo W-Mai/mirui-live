@@ -70,10 +70,11 @@ use board::{
     TE_LOCKS, TE_TIMEOUTS, TE_WAIT_US, clock_ns, enable_vcc_3v3_soft_start, init_co5300, init_i2c0,
     init_touch_on_i2c, now_ms, now_us,
 };
+use mirui_live_esp32s31_mosaico::pure::{MAX_FLUSH_Y_BANDS, PanelYBand, merge_panel_y_bands};
 use nand::{NandKvStorage, NandPinStore, Spi2Nand};
 use ppa_renderer::{
-    EspPpaBlitter, PPA_BLEND_CALLS, PPA_BLEND_PX, PPA_FILL_CALLS, PPA_FILL_PX, PPA_SRM_CALLS,
-    PPA_SRM_PX, PpaEngine,
+    EspPpaBlitter, PPA_BLEND_CALLS, PPA_BLEND_PX, PPA_FILL_CALLS, PPA_FILL_PX, PPA_FILL_US,
+    PPA_SRM_CALLS, PPA_SRM_PX, PPA_SRM_US, PpaEngine,
 };
 use sensors::{BoardSensors, ImuGesture};
 use subboard::{SlotBus, SubboardManager, SubboardPins, format_slot_change};
@@ -97,7 +98,8 @@ static CORE1_STACK: ConstStaticCell<Stack<8192>> = ConstStaticCell::new(Stack::n
 struct FlushJob {
     ptr: *const u8,
     len: usize,
-    area: PhysicalRect,
+    bands: [PanelYBand; MAX_FLUSH_Y_BANDS],
+    band_count: u8,
     rotation: DisplayRotation,
     xray: XrayState,
 }
@@ -123,7 +125,8 @@ static FLUSH_Q: AsyncFlushQueue = AsyncFlushQueue {
     job: UnsafeCell::new(FlushJob {
         ptr: core::ptr::null(),
         len: 0,
-        area: PhysicalRect::EMPTY,
+        bands: [PanelYBand::EMPTY; MAX_FLUSH_Y_BANDS],
+        band_count: 0,
         rotation: DisplayRotation::Deg0,
         xray: XrayState::empty(),
     }),
@@ -232,28 +235,30 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
         while FLUSH_Q.busy.load(Ordering::Acquire) {
             core::hint::spin_loop();
         }
-        let area = frame.bounding_rect();
+        let (bands, band_count) = merge_panel_y_bands(frame.regions, frame.rotation, LCD_W, LCD_H);
         let suspended = FLUSH_Q.desired_power.load(Ordering::Acquire) >= PowerLevel::Standby as u8;
-        if !area.is_empty() && !suspended {
+        if band_count > 0 && !suspended {
             let xray = *self.xray.borrow();
             let ptr = buf.as_ptr();
             let len = buf.len();
             let rotation = frame.rotation;
+            let dirty_px: u32 = bands[..band_count]
+                .iter()
+                .map(|b| u32::from(LCD_W) * u32::from(b.height()))
+                .sum();
             // SAFETY: `busy == false` guarantees Core 1 is idle. `Core1Transfer` retains
             // ownership of `buf` until `wait()` / `Drop` observes `busy == false`.
             unsafe {
                 *FLUSH_Q.job.get() = FlushJob {
                     ptr,
                     len,
-                    area,
+                    bands,
+                    band_count: band_count as u8,
                     rotation,
                     xray,
                 };
             }
-            FLUSH_Q.last_dirty_px.store(
-                u32::from(area.width()) * u32::from(area.height()),
-                Ordering::Relaxed,
-            );
+            FLUSH_Q.last_dirty_px.store(dirty_px, Ordering::Relaxed);
             FLUSH_Q.busy.store(true, Ordering::Release);
         }
         Ok(Core1Transfer { buf: Some(buf) })
@@ -276,6 +281,11 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
     #[inline]
     fn is_done(&self, _transfer: &Self::Transfer) -> bool {
         !FLUSH_Q.busy.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn transfer_slice<'a>(transfer: &'a Self::Transfer) -> Option<&'a [u8]> {
+        transfer.buf.as_deref()
     }
 }
 
@@ -359,14 +369,13 @@ fn main() -> ! {
     const PPA_BG_SCRATCH_BYTES: usize = 128 * 1024;
     let fb_stride_aligned = (FB_BYTES + 127) & !127;
     let cam_dma_aligned = (camera::CAM_DMA_BYTES + 127) & !127;
+    let heap_offset = fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES + cam_dma_aligned;
     assert_eq!(
         (psram_ptr as usize) & 127,
         0,
         "PSRAM base must be 128-byte aligned for ESP32-S31 PPA DMA2D"
     );
-    assert!(
-        psram_len > fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES + cam_dma_aligned + 256 * 1024
-    );
+    assert!(psram_len > heap_offset + 256 * 1024);
     let psram_range = (psram_ptr as usize)..(psram_ptr as usize + psram_len);
 
     // Zero-copy ping-pong 480x480 native little-endian `RGB565` framebuffers, PPA blend
@@ -393,6 +402,7 @@ fn main() -> ! {
         peripherals.DMA2D_TX_CH0,
         peripherals.DMA2D_TX_CH1,
         peripherals.DMA2D_RX_CH0,
+        peripherals.DMA_AXI_CH2,
         ppa_bg_scratch,
         psram_range,
     )));
@@ -401,7 +411,6 @@ fn main() -> ! {
     fb_a.fill(0);
     fb_b.fill(0);
 
-    let heap_offset = fb_stride_aligned * 2 + PPA_BG_SCRATCH_BYTES + cam_dma_aligned;
     unsafe {
         esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
             psram_ptr.add(heap_offset),
@@ -461,18 +470,19 @@ fn main() -> ! {
                 if FLUSH_Q.busy.load(Ordering::Acquire) {
                     // SAFETY: Core 0 transferred exclusive read ownership of `ptr..ptr+len` via
                     // `Core1Transfer` until we clear `busy` with `Release`.
-                    let (fb, area, rotation, xray) = unsafe {
+                    let (fb, bands, band_count, rotation, xray) = unsafe {
                         let r = &*FLUSH_Q.job.get();
                         (
                             core::slice::from_raw_parts(r.ptr, r.len),
-                            r.area,
+                            r.bands,
+                            usize::from(r.band_count).min(MAX_FLUSH_Y_BANDS),
                             r.rotation,
                             r.xray,
                         )
                     };
                     if !applied_power.is_suspended() {
                         let t0 = now_us();
-                        lcd.flush_region_with_xray(fb, area, rotation, &xray);
+                        lcd.flush_bands_with_xray(fb, &bands[..band_count], rotation, &xray);
                         FLUSH_Q
                             .last_c1_flush_us
                             .store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
@@ -769,8 +779,18 @@ fn main() -> ! {
     let mut last_perf_log_ms = now_ms();
     let mut last_telemetry_ingest_ms = now_ms();
     let mut telemetry = MosaicoTelemetry::default();
+    let mut last_ingested_telemetry = MosaicoTelemetry::default();
+    let mut telemetry_ingested_once = false;
     let mut last_c0_step_us: u32 = 0;
-    let mut last_presented_timings = FrameTimings::default();
+    let mut win_frames: u32 = 0;
+    let mut win_io_us: u64 = 0;
+    let mut win_in_us: u64 = 0;
+    let mut win_sys_us: u64 = 0;
+    let mut win_lay_us: u64 = 0;
+    let mut win_rnd_us: u64 = 0;
+    let mut win_flsh_us: u64 = 0;
+    let mut win_seed_us: u64 = 0;
+    let mut win_step_us: u64 = 0;
 
     // Smooth post-mount frame pacing: when a route switch mounts a new VM page
     // and runs initial layout (40-120 ms on Frame 0), capping the very next
@@ -783,6 +803,7 @@ fn main() -> ! {
 
     let idle_delay = Delay::new();
     loop {
+        let io_t0 = now_us();
         let usb_now = is_usb_online();
         if !usb_now {
             host_boot_log_sent = false;
@@ -794,9 +815,11 @@ fn main() -> ! {
         }
         prev_usb_online = usb_now;
 
+        let mut touch_polled_i2c = false;
         if pending_input.borrow().is_none()
             && let Some(ev) = touch.poll_event(preview.app_mut().display_rotation())
         {
+            touch_polled_i2c = true;
             live.notify_local_input(now_ms());
             *pending_input.borrow_mut() = Some(ev);
         }
@@ -830,20 +853,27 @@ fn main() -> ! {
             subboards.borrow_mut().set_suspended(is_suspended);
         }
         if !is_suspended {
-            if let Some(gesture) = sensors.poll(&mut telemetry) {
-                match gesture {
-                    ImuGesture::Shake { intensity } => {
-                        MosaicoPlugin::<EspMosaicoBackend>::emit_shake(
-                            preview.app_mut(),
-                            intensity,
-                        );
-                    }
-                    ImuGesture::Knock { axis, intensity } => {
-                        MosaicoPlugin::<EspMosaicoBackend>::emit_knock(
-                            preview.app_mut(),
-                            axis,
-                            intensity,
-                        );
+            let now_t = now_ms();
+            // Stagger onboard I2C sensor reads and telemetry ingest away from frames
+            // that already read touch I2C so Core 0 stays under the 16.67 ms VSync budget.
+            if !touch_polled_i2c
+                && (!prev_presented || now_t.saturating_sub(last_telemetry_ingest_ms) >= 50)
+            {
+                if let Some(gesture) = sensors.poll(&mut telemetry) {
+                    match gesture {
+                        ImuGesture::Shake { intensity } => {
+                            MosaicoPlugin::<EspMosaicoBackend>::emit_shake(
+                                preview.app_mut(),
+                                intensity,
+                            );
+                        }
+                        ImuGesture::Knock { axis, intensity } => {
+                            MosaicoPlugin::<EspMosaicoBackend>::emit_knock(
+                                preview.app_mut(),
+                                axis,
+                                intensity,
+                            );
+                        }
                     }
                 }
             }
@@ -868,15 +898,22 @@ fn main() -> ! {
                 MosaicoPlugin::<EspMosaicoBackend>::dispatch_slot_input(preview.app_mut(), input);
             }
 
-            let now_t = now_ms();
-            if now_t.saturating_sub(last_telemetry_ingest_ms) >= 40 {
+            if !touch_polled_i2c && now_t.saturating_sub(last_telemetry_ingest_ms) >= 50 {
                 last_telemetry_ingest_ms = now_t;
-                MosaicoPlugin::<EspMosaicoBackend>::ingest_telemetry(preview.app_mut(), &telemetry);
+                if !telemetry_ingested_once || telemetry != last_ingested_telemetry {
+                    telemetry_ingested_once = true;
+                    last_ingested_telemetry = telemetry;
+                    MosaicoPlugin::<EspMosaicoBackend>::ingest_telemetry(
+                        preview.app_mut(),
+                        &telemetry,
+                    );
+                }
             }
         } else {
             MosaicoPlugin::<EspMosaicoBackend>::sync_wake_if_suspended(preview.app_mut());
         }
 
+        let io_elapsed_us = now_us().saturating_sub(io_t0);
         let frame_t0 = clock_ns();
         let raw_dt_ns = frame_t0.saturating_sub(last_wall_ns);
         last_wall_ns = frame_t0;
@@ -902,7 +939,15 @@ fn main() -> ! {
                 live.record_frame_us(elapsed_us);
             }
             if let Some(t) = preview.app_mut().world.resource::<FrameTimings>() {
-                last_presented_timings = *t;
+                win_frames += 1;
+                win_io_us += io_elapsed_us;
+                win_step_us += u64::from(elapsed_us);
+                win_in_us += t.input_ns().unwrap_or(0) / 1000;
+                win_sys_us += t.systems_ns().unwrap_or(0) / 1000;
+                win_lay_us += t.layout_ns().unwrap_or(0) / 1000;
+                win_rnd_us += t.render_ns().unwrap_or(0) / 1000;
+                win_flsh_us += t.flush_ns().unwrap_or(0) / 1000;
+                win_seed_us += t.seed_prev_ns().unwrap_or(0) / 1000;
             }
         } else {
             prev_presented = false;
@@ -919,19 +964,43 @@ fn main() -> ! {
         }
 
         let now = now_ms();
-        if now.saturating_sub(last_perf_log_ms) >= 1500 && last_c0_step_us > 0 {
+        let perf_elapsed_ms = now.saturating_sub(last_perf_log_ms);
+        if perf_elapsed_ms >= 1500 && last_c0_step_us > 0 {
             last_perf_log_ms = now;
             let wait_us = FLUSH_Q.last_wait_us.load(Ordering::Relaxed);
             let c1_us = FLUSH_Q.last_c1_flush_us.load(Ordering::Relaxed);
             let px = FLUSH_Q.last_dirty_px.load(Ordering::Relaxed);
             let ppa_calls = PPA_FILL_CALLS.swap(0, Ordering::Relaxed);
             let _ = PPA_FILL_PX.swap(0, Ordering::Relaxed);
+            let ppa_us = PPA_FILL_US.swap(0, Ordering::Relaxed);
             let srm_calls = PPA_SRM_CALLS.swap(0, Ordering::Relaxed);
             let _ = PPA_SRM_PX.swap(0, Ordering::Relaxed);
+            let srm_us = PPA_SRM_US.swap(0, Ordering::Relaxed);
             let blend_calls = PPA_BLEND_CALLS.swap(0, Ordering::Relaxed);
             let _ = PPA_BLEND_PX.swap(0, Ordering::Relaxed);
-            let t = last_presented_timings;
-            let us = |v: Option<u64>| v.map(|ns| (ns / 1000) as u32).unwrap_or(0);
+            let n = win_frames.max(1) as u64;
+            let fps_x10 = (win_frames as u64 * 10_000 / perf_elapsed_ms.max(1)) as u32;
+            let avg_io = (win_io_us / n) as u32;
+            let avg_step = (win_step_us / n) as u32;
+            let avg_in = (win_in_us / n) as u32;
+            let avg_sys = (win_sys_us / n) as u32;
+            let avg_lay = (win_lay_us / n) as u32;
+            let avg_rnd = (win_rnd_us / n) as u32;
+            let avg_flsh = (win_flsh_us / n) as u32;
+            let avg_seed = (win_seed_us / n) as u32;
+            let avg_rem =
+                avg_step.saturating_sub(avg_in + avg_sys + avg_lay + avg_rnd + avg_flsh + avg_seed);
+            let avg_ppa = (u64::from(ppa_us) / n) as u32;
+            let avg_srm = (u64::from(srm_us) / n) as u32;
+            win_frames = 0;
+            win_io_us = 0;
+            win_step_us = 0;
+            win_in_us = 0;
+            win_sys_us = 0;
+            win_lay_us = 0;
+            win_rnd_us = 0;
+            win_flsh_us = 0;
+            win_seed_us = 0;
             let aud_tx_r = AUDIO_TX_RESTARTS.load(Ordering::Relaxed);
             let aud_rx_r = AUDIO_RX_RESTARTS.load(Ordering::Relaxed);
             let te_us = TE_WAIT_US.load(Ordering::Relaxed);
@@ -944,11 +1013,9 @@ fn main() -> ! {
             live.send_log(
                 0,
                 &alloc::format!(
-                    "[PERF] step={last_c0_step_us}us [in={} sys={} lay={} rnd={}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls}/{blend_calls} cst=0x{:04x}/{} aud={aud_tx_r}/{aud_rx_r}",
-                    us(t.input_ns()),
-                    us(t.systems_ns()),
-                    us(t.layout_ns()),
-                    us(t.render_ns()),
+                    "[PERF] fps={}.{} io={avg_io}us step={avg_step}us [in={avg_in} sys={avg_sys} lay={avg_lay} rnd={avg_rnd}(ppa={avg_ppa}+srm={avg_srm}) flsh={avg_flsh} seed={avg_seed} rem={avg_rem}] c1={c1_us}us w={wait_us}us te={te_us}us({te_ok}/{te_miss}) px={px} ppa={ppa_calls}/{srm_calls}/{blend_calls} cst=0x{:04x}/{} aud={aud_tx_r}/{aud_rx_r}",
+                    fps_x10 / 10,
+                    fps_x10 % 10,
                     touch.chip_id(),
                     touch.is_ready() as u8,
                 ),

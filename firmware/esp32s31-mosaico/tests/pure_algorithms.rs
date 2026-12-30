@@ -735,3 +735,76 @@ fn mirui_wordmark_mirx_decodes_zero_copy_rgb565() {
         "expected cobalt dot on 2nd i, got ({r2},{g2},{b2})"
     );
 }
+
+#[test]
+fn merge_panel_y_bands_aligns_coalesces_rotates_and_bounds_to_four_bands() {
+    use crate::pure::{PanelYBand, merge_panel_y_bands};
+    use mirui::prelude::PhysicalRect;
+    use mirui::surface::DisplayRotation;
+
+    let r = |x, y, w, h| PhysicalRect::new(x, y, w, h).unwrap();
+
+    // Empty input -> 0 bands.
+    let (_, n) = merge_panel_y_bands(&[], DisplayRotation::Deg0, 480, 480);
+    assert_eq!(n, 0);
+
+    // Odd Y coordinates 2-pixel align cleanly, and unsorted disjoint header + footer stay disjoint.
+    let (bands, n) = merge_panel_y_bands(
+        &[r(20, 441, 100, 17), r(10, 3, 200, 13)],
+        DisplayRotation::Deg0,
+        480,
+        480,
+    );
+    assert_eq!(n, 2);
+    assert_eq!(bands[0], PanelYBand { y0: 2, y1: 16 });
+    assert_eq!(bands[1], PanelYBand { y0: 440, y1: 458 });
+
+    // Overlapping and strictly touching bands coalesce into one band.
+    let (bands, n) = merge_panel_y_bands(
+        &[r(0, 100, 480, 20), r(0, 120, 480, 10), r(0, 110, 480, 16)],
+        DisplayRotation::Deg0,
+        480,
+        480,
+    );
+    assert_eq!(n, 1);
+    assert_eq!(bands[0], PanelYBand { y0: 100, y1: 130 });
+
+    // More than 4 disjoint bands collapse the smallest inter-band gaps first.
+    let (bands, n) = merge_panel_y_bands(
+        &[
+            r(0, 10, 480, 10),  // 10..20
+            r(0, 26, 480, 10),  // 26..36 (gap 6 -> smallest!)
+            r(0, 100, 480, 10), // 100..110 (gap 64)
+            r(0, 200, 480, 10), // 200..210 (gap 90)
+            r(0, 220, 480, 10), // 220..230 (gap 10 -> 2nd smallest!)
+            r(0, 400, 480, 20), // 400..420 (gap 170)
+        ],
+        DisplayRotation::Deg0,
+        480,
+        480,
+    );
+    assert_eq!(n, 4);
+    assert_eq!(bands[0], PanelYBand { y0: 10, y1: 36 });
+    assert_eq!(bands[1], PanelYBand { y0: 100, y1: 110 });
+    assert_eq!(bands[2], PanelYBand { y0: 200, y1: 230 });
+    assert_eq!(bands[3], PanelYBand { y0: 400, y1: 420 });
+
+    // Rotated displays project rects into panel Y coordinates accurately.
+    let rect = r(10, 20, 30, 40);
+    for rot in [
+        DisplayRotation::Deg90,
+        DisplayRotation::Deg180,
+        DisplayRotation::Deg270,
+    ] {
+        let expected = rot.rotate_physical_rect(rect, 480, 480).unwrap();
+        let ey0 = expected.y() & !1;
+        let ey1 = (expected.y() + expected.height() + 1) & !1;
+        let (bands, n) = merge_panel_y_bands(&[rect], rot, 480, 480);
+        assert_eq!(n, 1, "rotation={rot:?}");
+        assert_eq!(
+            bands[0],
+            PanelYBand { y0: ey0, y1: ey1 },
+            "rotation={rot:?}"
+        );
+    }
+}

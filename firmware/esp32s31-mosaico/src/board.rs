@@ -4,7 +4,7 @@
 //! - Automatic v1.0 / v1.2 board revision detection from eFuse `BLOCK_USR_DATA`
 //! - `GPIO60` (active-low) VCC_3V3 peripheral power rail with soft-start ramp
 //! - `GPIO57` (open-drain high) SAM8108 power-switch release
-//! - CO5300 480x480 QSPI AMOLED on `SPI3` + `DMA_AXI_CH0` @ 40 MHz
+//! - CO5300 480x480 QSPI AMOLED on `SPI3` + `DMA_AXI_CH0` @ 80 MHz
 //! - CST9220 capacitive touch on `I2C0` @ 400 kHz (`0x5A`, INT `GPIO6`)
 //! - Haptic motor on `GPIO8` and AI side button on `GPIO7`
 
@@ -31,7 +31,9 @@ use mirui::app::power::PowerLevel;
 use mirui::prelude::{Fixed, PhysicalRect};
 use mirui::surface::{BrightnessRamp, DisplayRotation, InputEvent, PointerButton, PointerKind};
 use mirui_live::wire::{XrayRect, XrayState};
-use mirui_live_esp32s31_mosaico::pure::{co5300_brightness_reg, co5300_power_perceptual};
+use mirui_live_esp32s31_mosaico::pure::{
+    PanelYBand, co5300_brightness_reg, co5300_power_perceptual, merge_panel_y_bands,
+};
 
 /// Diagnostic counters for CO5300 hardware TE (`GPIO43`) V-Sync lock on Core 1.
 pub static TE_WAIT_US: AtomicU32 = AtomicU32::new(0);
@@ -44,9 +46,12 @@ pub const LCD_H: u16 = 480;
 pub const HIDPI_SCALE: i32 = 2;
 pub const FB_BYTES: usize = LCD_W as usize * LCD_H as usize * 2;
 
-/// Size of each ping-pong internal-SRAM QSPI DMA buffer (16,320 B = 17 full 480px rows).
-/// Two alternating buffers = 32.6 KiB total SRAM, zero double-copy, CPU packing overlaps DMA.
-pub const DMA_PING_CAP: usize = 16_320;
+/// Size of each ping-pong internal HP SRAM QSPI DMA buffer (19,200 B = 20 full 480px RGB565
+/// rows, exact divisor of 480 -> 24 uniform chunks per full frame). Keeping TX ping-pong buffers
+/// in 0-wait-state HP SRAM avoids synchronous PSRAM L1 cache writebacks and Octal PSRAM bus
+/// contention with Core 0/PPA/DMA2D, keeping Core 1 QSPI strictly below the 16.67 ms 60 Hz TE
+/// budget while preserving >= 42 KiB HP SRAM `.stack` headroom.
+pub const DMA_PING_CAP: usize = 19_200;
 
 /// Detected ESP-Mosaico board revision from eFuse `BLOCK_USR_DATA`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,14 +543,8 @@ impl Co5300 {
         chunk_bytes
     }
 
-    /// Flush a dirty region from the full 480x480 native `RGB565` framebuffer using
-    /// ping-pong zero-copy QSPI DMA while byte-swapping to big-endian wire order,
-    /// applying any active [`DisplayRotation`] on the fly, and optionally compositing
-    /// Studio's 2D X-Ray overlay.
-    ///
-    /// Always sends full-width even-Y horizontal bands (`x = 0..479`) with an explicit
-    /// `CASET`/`RASET` + `0x2C` (`RAMWR`) per DMA chunk (never partial-X `CASET` and
-    /// never `0x3C` `RAMWRC`), completely eliminating CO5300 partial-window edge glitches.
+    /// Flush one dirty region by delegating to [`Self::flush_bands_with_xray`].
+    #[allow(dead_code)]
     pub fn flush_region_with_xray(
         &mut self,
         fb: &[u8],
@@ -553,59 +552,91 @@ impl Co5300 {
         rotation: DisplayRotation,
         xray: &XrayState,
     ) {
-        let rotated_xray = xray.enabled().then(|| rotate_xray_state(xray, rotation));
-        let xray_opt = rotated_xray.as_ref();
-        let Some(panel_area) = rotation.rotate_physical_rect(area, LCD_W, LCD_H) else {
-            return;
-        };
-        // CO5300 requires 2-pixel Y alignment (`y0 % 2 == 0`, `y_end % 2 == 0`).
-        // Expanding X to full width (0..480) eliminates partial-X left-edge glitches
-        // while keeping pack_rows a single contiguous 32-bit byte-swap loop.
-        let y0 = panel_area.y() & !1;
-        let y_end = (panel_area
-            .y()
-            .saturating_add(panel_area.height())
-            .saturating_add(1)
-            & !1)
-            .min(LCD_H);
-        if y0 >= y_end {
+        let (bands, count) = merge_panel_y_bands(&[area], rotation, LCD_W, LCD_H);
+        self.flush_bands_with_xray(fb, &bands[..count], rotation, xray);
+    }
+
+    /// Flush 1..=4 disjoint 2-pixel-aligned full-width horizontal Y bands from the 480x480
+    /// native `RGB565` framebuffer using 20-row (`19,200 B`) internal-SRAM ping-pong QSPI DMA
+    /// bursts while byte-swapping to big-endian wire order, applying any active [`DisplayRotation`]
+    /// on the fly, and optionally compositing Studio's 2D X-Ray overlay.
+    ///
+    /// Waits for CO5300 `TE` V-blank once per frame after packing chunk 0, emits a single
+    /// full-width `CASET`/`RASET` + `0x2C` (`RAMWR`) at the start of each Y band, and streams
+    /// continuation chunks within that band with `0x3C` (`RAMWRC`).
+    pub fn flush_bands_with_xray(
+        &mut self,
+        fb: &[u8],
+        bands: &[PanelYBand],
+        rotation: DisplayRotation,
+        xray: &XrayState,
+    ) {
+        if bands.is_empty() {
             return;
         }
-        let h = usize::from(y_end - y0);
         let row_bytes = usize::from(LCD_W) * 2;
         let raw_rows = (DMA_PING_CAP / row_bytes).max(1);
         let max_rows_per_chunk = if raw_rows >= 2 { raw_rows & !1 } else { 1 };
+
+        let mut band_idx = 0usize;
+        let mut row_in_band = 0usize;
+        let mut next_chunk = || -> Option<(usize, usize, Option<u16>)> {
+            while band_idx < bands.len() {
+                let band = bands[band_idx];
+                let band_h = usize::from(band.height());
+                if row_in_band < band_h {
+                    let is_first = row_in_band == 0;
+                    let y_start = usize::from(band.y0) + row_in_band;
+                    let rows = (band_h - row_in_band).min(max_rows_per_chunk);
+                    row_in_band += rows;
+                    if row_in_band >= band_h {
+                        band_idx += 1;
+                        row_in_band = 0;
+                    }
+                    return Some((y_start, rows, is_first.then_some(band.y1)));
+                }
+                band_idx += 1;
+                row_in_band = 0;
+            }
+            None
+        };
+
+        let Some((mut cur_y, cur_rows, mut cur_band_end)) = next_chunk() else {
+            return;
+        };
+        let rotated_xray = xray.enabled().then(|| rotate_xray_state(xray, rotation));
+        let xray_opt = rotated_xray.as_ref();
 
         let mut cur_buf = self.ping_a.take().expect("ping_a");
         let mut alt_buf = self.ping_b.take().expect("ping_b");
         let mut spi = self.spi.take().expect("spi");
 
-        let mut row = 0usize;
-        let mut cur_y = usize::from(y0);
-        let mut cur_rows = h.min(max_rows_per_chunk);
         let mut cur_bytes =
             Self::pack_rows_rotated_swap(&mut cur_buf, fb, cur_y, cur_rows, rotation, xray_opt);
-        row += cur_rows;
 
-        // Pack the first DMA chunk BEFORE waiting for TE so pixel streaming starts
-        // within microseconds of the V-blank rising edge with zero tearing.
+        // Pack chunk 0 BEFORE waiting for TE so pixel streaming starts within microseconds of V-blank.
         self.wait_for_te();
 
         loop {
-            Self::set_window_on(
-                &mut spi,
-                &mut self.cs,
-                0,
-                cur_y as u16,
-                LCD_W - 1,
-                (cur_y + cur_rows - 1) as u16,
-            );
+            let ram_cmd = if let Some(band_y1) = cur_band_end {
+                Self::set_window_on(
+                    &mut spi,
+                    &mut self.cs,
+                    0,
+                    cur_y as u16,
+                    LCD_W - 1,
+                    band_y1 - 1,
+                );
+                0x00_2C_00u32
+            } else {
+                0x00_3C_00u32
+            };
 
             self.cs.set_low();
             let xfer = match spi.half_duplex_write_buffer(
                 DataMode::Quad,
                 Command::_8Bit(0x32, DataMode::Single),
-                Address::_24Bit(0x00_2C_00, DataMode::Single),
+                Address::_24Bit(ram_cmd, DataMode::Single),
                 0,
                 cur_bytes,
                 cur_buf,
@@ -620,34 +651,29 @@ impl Co5300 {
                 }
             };
 
-            // Overlap CPU byte-swap/rotation packing (+ optional X-Ray compositing) of the NEXT
-            // chunk into `alt_buf` while `DMA_AXI_CH0` streams `cur_buf` at 80 MHz!
-            let next_y = usize::from(y0) + row;
-            let (next_rows, next_bytes) = if row < h {
-                let nr = (h - row).min(max_rows_per_chunk);
-                let n =
-                    Self::pack_rows_rotated_swap(&mut alt_buf, fb, next_y, nr, rotation, xray_opt);
-                row += nr;
-                (nr, n)
-            } else {
-                (0, 0)
-            };
+            // Overlap CPU byte-swap/rotation packing (+ optional X-Ray) of the NEXT chunk
+            // (including across disjoint band boundaries) into `alt_buf` while DMA streams `cur_buf`.
+            let next = next_chunk().map(|(ny, nr, n_band_end)| {
+                let nbytes =
+                    Self::pack_rows_rotated_swap(&mut alt_buf, fb, ny, nr, rotation, xray_opt);
+                (ny, nbytes, n_band_end)
+            });
 
             let (done_spi, done_buf) = xfer.wait();
             self.cs.set_high();
             spi = done_spi;
 
-            if next_bytes == 0 {
+            let Some((ny, nbytes, n_band_end)) = next else {
                 self.spi = Some(spi);
                 self.ping_a = Some(done_buf);
                 self.ping_b = Some(alt_buf);
                 return;
-            }
+            };
             cur_buf = alt_buf;
             alt_buf = done_buf;
-            cur_y = next_y;
-            cur_rows = next_rows;
-            cur_bytes = next_bytes;
+            cur_y = ny;
+            cur_bytes = nbytes;
+            cur_band_end = n_band_end;
         }
     }
 }
@@ -977,15 +1003,14 @@ impl Cst9220 {
     ///
     /// NOTE: CST9220 `INT` (`GPIO6`) is a short falling-edge pulse rather than a
     /// steady level-held line, and the controller holds each report until `0xAB`
-    /// ACK is written. We therefore poll `0xD000` unconditionally (throttled to
-    /// ~5 ms while idle, bypassed immediately if `INT` happens to be low or a
-    /// finger is down) — matching `esp-mosaico-bsp`'s polled touch path.
+    /// ACK is written. We therefore poll `0xD000` immediately whenever `INT` is low
+    /// or a finger is pressed, with a 40 ms idle fallback poll when no finger is down.
     pub fn poll_event(&mut self, rotation: DisplayRotation) -> Option<InputEvent> {
         if !self.ready {
             return None;
         }
         let now = now_ms();
-        if !self.pressed && self.int_pin.is_high() && now.saturating_sub(self.last_poll_ms) < 5 {
+        if !self.pressed && self.int_pin.is_high() && now.saturating_sub(self.last_poll_ms) < 40 {
             return None;
         }
         self.last_poll_ms = now;
@@ -1207,7 +1232,8 @@ pub fn clock_ns() -> u64 {
     now_us().saturating_mul(1000)
 }
 
-/// Construct the QSPI3 + AXI DMA bus for the CO5300 panel.
+/// Construct the QSPI3 + AXI DMA bus for the CO5300 panel using 20-row (`19,200 B`)
+/// internal HP SRAM ping-pong TX buffers (zero PSRAM writeback or bus contention).
 #[allow(clippy::too_many_arguments)]
 pub fn init_co5300(
     spi3: esp_hal::peripherals::SPI3<'static>,
