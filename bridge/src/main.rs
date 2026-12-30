@@ -52,6 +52,8 @@ enum ClientCmd {
         #[serde(default)]
         force: bool,
         #[serde(default)]
+        full: bool,
+        #[serde(default)]
         token: String,
     },
     SelectPreview {
@@ -327,6 +329,8 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "window_size": info.window_size,
             "caps": info.caps.0,
             "free_heap": info.free_heap,
+            "active_mirx_len": info.active_mirx_len,
+            "active_mirx_crc32": info.active_mirx_crc32,
         }),
         HostEvent::Pong {
             timestamp_ms,
@@ -648,6 +652,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                     dark,
                     theme,
                     force,
+                    full,
                     token,
                 } => {
                     let reply = |payload| {
@@ -690,13 +695,24 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                         continue;
                     }
                     let t0 = Instant::now();
-                    let result = hc.upload_module(
-                        &preview.token,
-                        &preview.bytes,
-                        preview_idx,
-                        dark,
-                        &preview.theme,
-                    );
+                    let result = if full {
+                        hc.upload_module_full(
+                            &preview.token,
+                            &preview.bytes,
+                            preview_idx,
+                            dark,
+                            &preview.theme,
+                        )
+                    } else {
+                        hc.upload_module(
+                            &preview.token,
+                            &preview.bytes,
+                            preview_idx,
+                            dark,
+                            &preview.theme,
+                        )
+                    };
+                    let stats = hc.last_upload_stats();
                     match result {
                         Ok(HostEvent::ModuleStatus {
                             ok,
@@ -705,8 +721,21 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                             preview_count,
                             msg,
                         }) => {
+                            let (upload_kind, wire_bytes) = match stats {
+                                Some(s) => (
+                                    match s.kind {
+                                        mirui_live::host::UploadKind::Full => "full",
+                                        mirui_live::host::UploadKind::DeltaFullBase => "delta_full",
+                                        mirui_live::host::UploadKind::DeltaChunkBase => {
+                                            "delta_chunks"
+                                        }
+                                    },
+                                    s.wire_bytes,
+                                ),
+                                None => ("full", preview.bytes.len()),
+                            };
                             eprintln!(
-                                "[bridge] uploaded {}B .mirx (total={}ms, ok={ok})",
+                                "[bridge] uploaded {}B .mirx via {upload_kind} ({wire_bytes}B wire, total={}ms, ok={ok})",
                                 preview.bytes.len(),
                                 t0.elapsed().as_millis()
                             );
@@ -721,6 +750,7 @@ fn transport_worker(cmd_rx: Receiver<ClientCmd>, clients: BroadcastList, transpo
                             reply(json!({
                                 "type":"module_status", "ok":ok, "load_ms":load_ms,
                                 "free_heap":free_heap, "preview_count":preview_count, "msg":msg,
+                                "upload_kind":upload_kind, "wire_bytes":wire_bytes,
                             }));
                             Ok(())
                         }

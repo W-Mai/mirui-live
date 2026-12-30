@@ -79,6 +79,8 @@ fn welcome() -> Vec<u8> {
             screen_radius: 0,
             screen_insets: [0; 4],
             shell: None,
+            active_mirx_len: 0,
+            active_mirx_crc32: 0,
         },
         &mut frame,
     )
