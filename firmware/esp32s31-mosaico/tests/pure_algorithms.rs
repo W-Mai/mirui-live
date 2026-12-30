@@ -807,4 +807,38 @@ fn merge_panel_y_bands_aligns_coalesces_rotates_and_bounds_to_four_bands() {
             "rotation={rot:?}"
         );
     }
+
+    // Odd u16::MAX height must clamp cleanly without saturating wraparound.
+    let (bands, n) = merge_panel_y_bands(
+        &[PhysicalRect::new(0, u16::MAX - 2, 10, 2).unwrap()],
+        DisplayRotation::Deg0,
+        u16::MAX,
+        u16::MAX,
+    );
+    assert_eq!(n, 1);
+    assert_eq!(
+        bands[0],
+        PanelYBand {
+            y0: u16::MAX - 3,
+            y1: u16::MAX,
+        }
+    );
+}
+
+#[test]
+fn pick_due_sensor_slot_prevents_starvation_under_continuous_due_load() {
+    use crate::pure::pick_due_sensor_slot;
+
+    let mut cursor = 0u8;
+    let mut hits = [0u32; 3];
+    for _ in 0..9 {
+        let (slot, next) = pick_due_sensor_slot(cursor, [true, true, true]).unwrap();
+        hits[usize::from(slot)] += 1;
+        cursor = next;
+    }
+    assert_eq!(hits, [3, 3, 3]);
+
+    assert_eq!(pick_due_sensor_slot(0, [false, false, false]), None);
+    assert_eq!(pick_due_sensor_slot(0, [false, true, false]), Some((1, 2)));
+    assert_eq!(pick_due_sensor_slot(2, [true, false, false]), Some((0, 1)));
 }

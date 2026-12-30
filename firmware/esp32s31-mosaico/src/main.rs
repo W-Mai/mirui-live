@@ -197,12 +197,13 @@ impl Plugin for MosaicoPowerPlugin {
 }
 
 struct Core1Transfer {
-    buf: Option<&'static mut [u8]>,
+    ptr: Option<core::ptr::NonNull<u8>>,
+    len: usize,
 }
 
 impl Drop for Core1Transfer {
     fn drop(&mut self) {
-        if self.buf.is_some() {
+        if self.ptr.is_some() {
             while FLUSH_Q.busy.load(Ordering::Acquire) {
                 core::hint::spin_loop();
             }
@@ -237,20 +238,25 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
         }
         let (bands, band_count) = merge_panel_y_bands(frame.regions, frame.rotation, LCD_W, LCD_H);
         let suspended = FLUSH_Q.desired_power.load(Ordering::Acquire) >= PowerLevel::Standby as u8;
+        // Convert the exclusive `'static` `&mut [u8]` into a raw pointer with read-write
+        // provenance before publishing `busy = true` so no live `&mut [u8]` exists while
+        // Core 1 and Core 0 (`transfer_slice`) perform concurrent shared reads.
+        let len = buf.len();
+        let raw_ptr = (buf as *mut [u8]).cast::<u8>();
         if band_count > 0 && !suspended {
             let xray = *self.xray.borrow();
-            let ptr = buf.as_ptr();
-            let len = buf.len();
             let rotation = frame.rotation;
             let dirty_px: u32 = bands[..band_count]
                 .iter()
                 .map(|b| u32::from(LCD_W) * u32::from(b.height()))
                 .sum();
-            // SAFETY: `busy == false` guarantees Core 1 is idle. `Core1Transfer` retains
-            // ownership of `buf` until `wait()` / `Drop` observes `busy == false`.
+            // SAFETY: `busy == false` guarantees Core 1 is idle. `raw_ptr..raw_ptr + len`
+            // originates from a `'static` PSRAM framebuffer whose `&mut` borrow has been
+            // surrendered above and will not be reconstructed until `wait()` / `Drop`
+            // observes `busy == false` with `Acquire`.
             unsafe {
                 *FLUSH_Q.job.get() = FlushJob {
-                    ptr,
+                    ptr: raw_ptr as *const u8,
                     len,
                     bands,
                     band_count: band_count as u8,
@@ -261,7 +267,10 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
             FLUSH_Q.last_dirty_px.store(dirty_px, Ordering::Relaxed);
             FLUSH_Q.busy.store(true, Ordering::Release);
         }
-        Ok(Core1Transfer { buf: Some(buf) })
+        Ok(Core1Transfer {
+            ptr: core::ptr::NonNull::new(raw_ptr),
+            len,
+        })
     }
 
     fn wait(
@@ -275,7 +284,11 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
         FLUSH_Q
             .last_wait_us
             .store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
-        Ok(transfer.buf.take().expect("Core1Transfer buf"))
+        let ptr = transfer.ptr.take().expect("Core1Transfer ptr");
+        // SAFETY: `busy == false` (`Acquire`) synchronizes with Core 1's final read, and
+        // consuming `transfer` guarantees no shared `&[u8]` from `transfer_slice` remains
+        // alive when we reconstruct the unique `'static` `&mut [u8]`.
+        Ok(unsafe { core::slice::from_raw_parts_mut(ptr.as_ptr(), transfer.len) })
     }
 
     #[inline]
@@ -285,7 +298,11 @@ impl PixelTransport<&'static mut [u8]> for Core1QspiTransport {
 
     #[inline]
     fn transfer_slice<'a>(transfer: &'a Self::Transfer) -> Option<&'a [u8]> {
-        transfer.buf.as_deref()
+        let ptr = transfer.ptr?;
+        // SAFETY: While `transfer` holds `ptr`, no `&mut [u8]` exists for this framebuffer
+        // (until `wait()` consumes `transfer` after Core 1 finishes), and Core 1 only
+        // performs shared reads on `ptr..ptr + len`.
+        Some(unsafe { core::slice::from_raw_parts(ptr.as_ptr(), transfer.len) })
     }
 }
 
@@ -468,8 +485,11 @@ fn main() -> ! {
                 }
                 lcd.tick_brightness(now);
                 if FLUSH_Q.busy.load(Ordering::Acquire) {
-                    // SAFETY: Core 0 transferred exclusive read ownership of `ptr..ptr+len` via
-                    // `Core1Transfer` until we clear `busy` with `Release`.
+                    // SAFETY: Core 0 surrendered its `&'static mut [u8]` before publishing
+                    // `busy = true` (`Release`) and will not reconstruct `&mut` until
+                    // `wait()` / `Drop` observes `busy == false` (`Acquire`). Both Core 1
+                    // and Core 0 (`transfer_slice`) perform strictly shared read-only
+                    // accesses to `ptr..ptr+len` while `busy == true`.
                     let (fb, bands, band_count, rotation, xray) = unsafe {
                         let r = &*FLUSH_Q.job.get();
                         (
@@ -777,6 +797,7 @@ fn main() -> ! {
     let mut host_boot_log_sent = false;
 
     let mut last_perf_log_ms = now_ms();
+    let mut last_sensor_poll_ms = now_ms();
     let mut last_telemetry_ingest_ms = now_ms();
     let mut telemetry = MosaicoTelemetry::default();
     let mut last_ingested_telemetry = MosaicoTelemetry::default();
@@ -854,11 +875,14 @@ fn main() -> ! {
         }
         if !is_suspended {
             let now_t = now_ms();
-            // Stagger onboard I2C sensor reads and telemetry ingest away from frames
-            // that already read touch I2C so Core 0 stays under the 16.67 ms VSync budget.
+            // Stagger onboard I2C sensor reads away from frames that already read touch
+            // I2C so Core 0 stays under the 16.67 ms VSync budget, on an independent
+            // 20 ms cadence decoupled from the 50 ms telemetry ingest window so BMI270,
+            // BMM150, and BQ27220 rotate fairly without starving each other.
             if !touch_polled_i2c
-                && (!prev_presented || now_t.saturating_sub(last_telemetry_ingest_ms) >= 50)
+                && (!prev_presented || now_t.saturating_sub(last_sensor_poll_ms) >= 20)
             {
+                last_sensor_poll_ms = now_t;
                 if let Some(gesture) = sensors.poll(&mut telemetry) {
                     match gesture {
                         ImuGesture::Shake { intensity } => {

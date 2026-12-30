@@ -7,7 +7,7 @@
 
 /* Hot mirui software rasterizer, path AET, layout/damage/seed walk, and native RGB565 SDF glyph loops
  * in 320 MHz 0-wait-state HP SRAM. Keep cold transformed/posed/swapped-565/large-aa/indexed-blit
- * helpers in Flash XIP so HP SRAM `.stack` stays >= 50 KiB. */
+ * helpers in Flash XIP so HP SRAM `.stack` stays >= 40 KiB. */
 *(.text.*5mirui6render7texture6pixels*)
 *(.text.*5mirui6render6raster*flatten_into*)
 *(.text.*5mirui6render6raster*prepare_edges_aet*)

@@ -7,7 +7,7 @@
 
 use esp_hal::delay::Delay;
 use mirui::prelude::Fixed;
-use mirui_live_esp32s31_mosaico::pure::{atan2_deg, isqrt_u32};
+use mirui_live_esp32s31_mosaico::pure::{atan2_deg, isqrt_u32, pick_due_sensor_slot};
 use mirui_mosaico::MosaicoTelemetry;
 
 use crate::audio::SharedI2c;
@@ -55,6 +55,7 @@ pub struct BoardSensors {
     last_bmm_left_xy: Option<(i32, i32)>,
     last_bmm_right_xy: Option<(i32, i32)>,
     next_bmm_right: bool,
+    poll_cursor: u8,
 }
 
 impl BoardSensors {
@@ -87,6 +88,7 @@ impl BoardSensors {
             last_bmm_left_xy: None,
             last_bmm_right_xy: None,
             next_bmm_right: false,
+            poll_cursor: 0,
         }
     }
 
@@ -101,156 +103,165 @@ impl BoardSensors {
     }
 
     /// Rate-limited non-blocking sensor poll (IMU 25 Hz, compass ~15 Hz staggered
-    /// L/R across frames, battery 1 Hz). Performs at most one I2C sensor transaction
-    /// per call so no single render frame stalls on back-to-back 400 kHz I2C bursts.
+    /// L/R across frames, battery 1 Hz). Uses round-robin selection across due
+    /// sensors and performs at most one I2C sensor transaction per call so no
+    /// single render frame stalls on back-to-back 400 kHz I2C bursts and no
+    /// sensor can starve another.
     pub fn poll(&mut self, out: &mut MosaicoTelemetry) -> Option<ImuGesture> {
         let now = now_ms();
+        let due = [
+            self.imu_ready && now.saturating_sub(self.last_imu_ms) >= 40,
+            (self.bmm_left_ready || self.bmm_right_ready)
+                && now.saturating_sub(self.last_compass_ms) >= 33,
+            self.bq_ready && now.saturating_sub(self.last_battery_ms) >= 1000,
+        ];
+        let (slot, next_cursor) = pick_due_sensor_slot(self.poll_cursor, due)?;
+        self.poll_cursor = next_cursor;
 
-        // 1. BMI270 6-axis IMU @ 25 Hz (40 ms)
-        if self.imu_ready && now.saturating_sub(self.last_imu_ms) >= 40 {
-            let mut gesture = None;
-            let dt_ms = now.saturating_sub(self.last_imu_ms).clamp(1, 100) as i32;
-            self.last_imu_ms = now;
-            if let Some((ax, ay, az, gx, gy, gz)) = read_bmi270(&self.i2c) {
-                // ±4g range -> 8192 LSB/g => mg = raw * 1000 / 8192
-                let ax_mg = ((i32::from(ax) * 1000) >> 13).clamp(-16000, 16000) as i16;
-                let ay_mg = ((i32::from(ay) * 1000) >> 13).clamp(-16000, 16000) as i16;
-                let az_mg = ((i32::from(az) * 1000) >> 13).clamp(-16000, 16000) as i16;
-                // ±1000 dps range -> 32.768 LSB/dps => dps = raw * 1000 / 32768
-                let gx_dps = ((i32::from(gx) * 1000) >> 15).clamp(-2000, 2000) as i16;
-                let gy_dps = ((i32::from(gy) * 1000) >> 15).clamp(-2000, 2000) as i16;
-                let gz_dps = ((i32::from(gz) * 1000) >> 15).clamp(-2000, 2000) as i16;
+        match slot {
+            // 1. BMI270 6-axis IMU @ 25 Hz (40 ms)
+            0 => {
+                let mut gesture = None;
+                let dt_ms = now.saturating_sub(self.last_imu_ms).clamp(1, 100) as i32;
+                self.last_imu_ms = now;
+                if let Some((ax, ay, az, gx, gy, gz)) = read_bmi270(&self.i2c) {
+                    // ±4g range -> 8192 LSB/g => mg = raw * 1000 / 8192
+                    let ax_mg = ((i32::from(ax) * 1000) >> 13).clamp(-16000, 16000) as i16;
+                    let ay_mg = ((i32::from(ay) * 1000) >> 13).clamp(-16000, 16000) as i16;
+                    let az_mg = ((i32::from(az) * 1000) >> 13).clamp(-16000, 16000) as i16;
+                    // ±1000 dps range -> 32.768 LSB/dps => dps = raw * 1000 / 32768
+                    let gx_dps = ((i32::from(gx) * 1000) >> 15).clamp(-2000, 2000) as i16;
+                    let gy_dps = ((i32::from(gy) * 1000) >> 15).clamp(-2000, 2000) as i16;
+                    let gz_dps = ((i32::from(gz) * 1000) >> 15).clamp(-2000, 2000) as i16;
 
-                // Complementary filter: 94% integrated gyro + 6% accelerometer tilt.
-                let acc_roll = atan2_deg(i32::from(ay_mg), i32::from(az_mg));
-                let horiz = isqrt_u32(
-                    (i32::from(ay_mg) * i32::from(ay_mg) + i32::from(az_mg) * i32::from(az_mg))
-                        as u32,
-                ) as i32;
-                let acc_pitch = atan2_deg(-i32::from(ax_mg), horiz.max(1));
+                    // Complementary filter: 94% integrated gyro + 6% accelerometer tilt.
+                    let acc_roll = atan2_deg(i32::from(ay_mg), i32::from(az_mg));
+                    let horiz = isqrt_u32(
+                        (i32::from(ay_mg) * i32::from(ay_mg) + i32::from(az_mg) * i32::from(az_mg))
+                            as u32,
+                    ) as i32;
+                    let acc_pitch = atan2_deg(-i32::from(ax_mg), horiz.max(1));
 
-                let d_roll = Fixed::from_ratio(i32::from(gx_dps) * dt_ms, 1000);
-                let d_pitch = Fixed::from_ratio(i32::from(gy_dps) * dt_ms, 1000);
-                let pred_roll =
-                    (self.roll_deg + d_roll).clamp(Fixed::from_int(-180), Fixed::from_int(180));
-                let pred_pitch =
-                    (self.pitch_deg + d_pitch).clamp(Fixed::from_int(-90), Fixed::from_int(90));
-                self.roll_deg = pred_roll + ((acc_roll - pred_roll) * Fixed::from_ratio(6, 100));
-                self.pitch_deg =
-                    pred_pitch + ((acc_pitch - pred_pitch) * Fixed::from_ratio(6, 100));
+                    let d_roll = Fixed::from_ratio(i32::from(gx_dps) * dt_ms, 1000);
+                    let d_pitch = Fixed::from_ratio(i32::from(gy_dps) * dt_ms, 1000);
+                    let pred_roll =
+                        (self.roll_deg + d_roll).clamp(Fixed::from_int(-180), Fixed::from_int(180));
+                    let pred_pitch =
+                        (self.pitch_deg + d_pitch).clamp(Fixed::from_int(-90), Fixed::from_int(90));
+                    self.roll_deg =
+                        pred_roll + ((acc_roll - pred_roll) * Fixed::from_ratio(6, 100));
+                    self.pitch_deg =
+                        pred_pitch + ((acc_pitch - pred_pitch) * Fixed::from_ratio(6, 100));
 
-                // High-pass jerk detector for Knock & Shake.
-                let dx = i32::from(ax_mg).abs_diff(i32::from(self.prev_ax_mg));
-                let dy = i32::from(ay_mg).abs_diff(i32::from(self.prev_ay_mg));
-                let dz = i32::from(az_mg).abs_diff(i32::from(self.prev_az_mg));
-                self.prev_ax_mg = ax_mg;
-                self.prev_ay_mg = ay_mg;
-                self.prev_az_mg = az_mg;
-                let jerk_max = dx.max(dy).max(dz);
-                let jerk_sum = dx + dy + dz;
+                    // High-pass jerk detector for Knock & Shake.
+                    let dx = i32::from(ax_mg).abs_diff(i32::from(self.prev_ax_mg));
+                    let dy = i32::from(ay_mg).abs_diff(i32::from(self.prev_ay_mg));
+                    let dz = i32::from(az_mg).abs_diff(i32::from(self.prev_az_mg));
+                    self.prev_ax_mg = ax_mg;
+                    self.prev_ay_mg = ay_mg;
+                    self.prev_az_mg = az_mg;
+                    let jerk_max = dx.max(dy).max(dz);
+                    let jerk_sum = dx + dy + dz;
 
-                self.shake_energy = (self.shake_energy * 3 / 4).saturating_add(jerk_sum);
-                if jerk_max >= 2100 && now.saturating_sub(self.last_knock_ms) >= 280 {
-                    self.last_knock_ms = now;
-                    let axis = if dx >= dy && dx >= dz {
-                        0
-                    } else if dy >= dz {
-                        1
-                    } else {
-                        2
-                    };
-                    gesture = Some(ImuGesture::Knock {
-                        axis,
-                        intensity: jerk_max.min(u32::from(u16::MAX)) as u16,
-                    });
-                } else if self.shake_energy >= 5200 && now.saturating_sub(self.last_shake_ms) >= 650
+                    self.shake_energy = (self.shake_energy * 3 / 4).saturating_add(jerk_sum);
+                    if jerk_max >= 2100 && now.saturating_sub(self.last_knock_ms) >= 280 {
+                        self.last_knock_ms = now;
+                        let axis = if dx >= dy && dx >= dz {
+                            0
+                        } else if dy >= dz {
+                            1
+                        } else {
+                            2
+                        };
+                        gesture = Some(ImuGesture::Knock {
+                            axis,
+                            intensity: jerk_max.min(u32::from(u16::MAX)) as u16,
+                        });
+                    } else if self.shake_energy >= 5200
+                        && now.saturating_sub(self.last_shake_ms) >= 650
+                    {
+                        self.last_shake_ms = now;
+                        let intensity = self.shake_energy.min(u32::from(u16::MAX)) as u16;
+                        self.shake_energy = 0;
+                        gesture = Some(ImuGesture::Shake { intensity });
+                    }
+
+                    out.imu_ready = true;
+                    out.roll_deg = self.roll_deg;
+                    out.pitch_deg = self.pitch_deg;
+                    out.accel_x_mg = ax_mg;
+                    out.accel_y_mg = ay_mg;
+                    out.accel_z_mg = az_mg;
+                    out.gyro_x_dps = gx_dps;
+                    out.gyro_y_dps = gy_dps;
+                    out.gyro_z_dps = gz_dps;
+                }
+                gesture
+            }
+            // 2. Dual BMM150 magnetometers @ ~15 Hz each (alternating L/R every 33 ms so max 1 I2C read/frame)
+            1 => {
+                self.last_compass_ms = now;
+                let read_right = if self.bmm_left_ready && self.bmm_right_ready {
+                    let r = self.next_bmm_right;
+                    self.next_bmm_right = !r;
+                    r
+                } else {
+                    self.bmm_right_ready
+                };
+                if !read_right
+                    && self.bmm_left_ready
+                    && let Some((mx, my, mz)) = read_bmm150(&self.i2c, BMM150_LEFT_ADDR)
                 {
-                    self.last_shake_ms = now;
-                    let intensity = self.shake_energy.min(u32::from(u16::MAX)) as u16;
-                    self.shake_energy = 0;
-                    gesture = Some(ImuGesture::Shake { intensity });
+                    let mag = field_mag_ut(mx, my, mz);
+                    out.left_field_ut = mag;
+                    self.left_magnet = update_magnet_hysteresis(self.left_magnet, mag);
+                    out.left_magnet = self.left_magnet;
+                    self.last_bmm_left_xy = Some((mx, my));
+                } else if read_right
+                    && self.bmm_right_ready
+                    && let Some((mx, my, mz)) = read_bmm150(&self.i2c, BMM150_RIGHT_ADDR)
+                {
+                    let mag = field_mag_ut(mx, my, mz);
+                    out.right_field_ut = mag;
+                    self.right_magnet = update_magnet_hysteresis(self.right_magnet, mag);
+                    out.right_magnet = self.right_magnet;
+                    self.last_bmm_right_xy = Some((mx, my));
                 }
-
-                out.imu_ready = true;
-                out.roll_deg = self.roll_deg;
-                out.pitch_deg = self.pitch_deg;
-                out.accel_x_mg = ax_mg;
-                out.accel_y_mg = ay_mg;
-                out.accel_z_mg = az_mg;
-                out.gyro_x_dps = gx_dps;
-                out.gyro_y_dps = gy_dps;
-                out.gyro_z_dps = gz_dps;
-            }
-            return gesture;
-        }
-
-        // 2. Dual BMM150 magnetometers @ ~15 Hz each (alternating L/R every 33 ms so max 1 I2C read/frame)
-        if (self.bmm_left_ready || self.bmm_right_ready)
-            && now.saturating_sub(self.last_compass_ms) >= 33
-        {
-            self.last_compass_ms = now;
-            let read_right = if self.bmm_left_ready && self.bmm_right_ready {
-                let r = self.next_bmm_right;
-                self.next_bmm_right = !r;
-                r
-            } else {
-                self.bmm_right_ready
-            };
-            if !read_right
-                && self.bmm_left_ready
-                && let Some((mx, my, mz)) = read_bmm150(&self.i2c, BMM150_LEFT_ADDR)
-            {
-                let mag = field_mag_ut(mx, my, mz);
-                out.left_field_ut = mag;
-                self.left_magnet = update_magnet_hysteresis(self.left_magnet, mag);
-                out.left_magnet = self.left_magnet;
-                self.last_bmm_left_xy = Some((mx, my));
-            } else if read_right
-                && self.bmm_right_ready
-                && let Some((mx, my, mz)) = read_bmm150(&self.i2c, BMM150_RIGHT_ADDR)
-            {
-                let mag = field_mag_ut(mx, my, mz);
-                out.right_field_ut = mag;
-                self.right_magnet = update_magnet_hysteresis(self.right_magnet, mag);
-                out.right_magnet = self.right_magnet;
-                self.last_bmm_right_xy = Some((mx, my));
-            }
-            let (mut sum_x, mut sum_y, mut active) = (0i32, 0i32, 0i32);
-            if let Some((x, y)) = self.last_bmm_left_xy {
-                sum_x += x;
-                sum_y += y;
-                active += 1;
-            }
-            if let Some((x, y)) = self.last_bmm_right_xy {
-                sum_x += x;
-                sum_y += y;
-                active += 1;
-            }
-            if active > 0 {
-                out.compass_ready = true;
-                let mut deg = atan2_deg(sum_y, sum_x);
-                if deg < Fixed::ZERO {
-                    deg += Fixed::from_int(360);
+                let (mut sum_x, mut sum_y, mut active) = (0i32, 0i32, 0i32);
+                if let Some((x, y)) = self.last_bmm_left_xy {
+                    sum_x += x;
+                    sum_y += y;
+                    active += 1;
                 }
-                out.heading_deg = deg;
+                if let Some((x, y)) = self.last_bmm_right_xy {
+                    sum_x += x;
+                    sum_y += y;
+                    active += 1;
+                }
+                if active > 0 {
+                    out.compass_ready = true;
+                    let mut deg = atan2_deg(sum_y, sum_x);
+                    if deg < Fixed::ZERO {
+                        deg += Fixed::from_int(360);
+                    }
+                    out.heading_deg = deg;
+                }
+                None
             }
-            return None;
-        }
-
-        // 3. BQ27220 battery fuel gauge @ 1 Hz (1000 ms)
-        if self.bq_ready && now.saturating_sub(self.last_battery_ms) >= 1000 {
-            self.last_battery_ms = now;
-            if let Some((pct, mv, ma, temp_c10)) = read_bq27220(&self.i2c) {
-                out.battery_valid = true;
-                out.battery_percent = pct;
-                out.battery_voltage_mv = mv;
-                out.battery_current_ma = ma;
-                out.battery_charging = ma > 20;
-                out.battery_temp_c10 = temp_c10;
+            // 3. BQ27220 battery fuel gauge @ 1 Hz (1000 ms)
+            _ => {
+                self.last_battery_ms = now;
+                if let Some((pct, mv, ma, temp_c10)) = read_bq27220(&self.i2c) {
+                    out.battery_valid = true;
+                    out.battery_percent = pct;
+                    out.battery_voltage_mv = mv;
+                    out.battery_current_ma = ma;
+                    out.battery_charging = ma > 20;
+                    out.battery_temp_c10 = temp_c10;
+                }
+                None
             }
         }
-
-        None
     }
 }
 

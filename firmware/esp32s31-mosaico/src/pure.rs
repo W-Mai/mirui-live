@@ -973,12 +973,8 @@ pub fn merge_panel_y_bands(
             continue;
         };
         let y0 = panel_area.y() & !1;
-        let y1 = (panel_area
-            .y()
-            .saturating_add(panel_area.height())
-            .saturating_add(1)
-            & !1)
-            .min(panel_h);
+        let y1_raw = u32::from(panel_area.y()) + u32::from(panel_area.height());
+        let y1 = (((y1_raw + 1) & !1).min(u32::from(panel_h))) as u16;
         if y0 >= y1 {
             continue;
         }
@@ -1012,4 +1008,26 @@ pub fn merge_panel_y_bands(
     let mut out = [PanelYBand::EMPTY; MAX_FLUSH_Y_BANDS];
     out[..len].copy_from_slice(&buf[..len]);
     (out, len)
+}
+
+/// Fair round-robin selector for bounded single-transaction I2C sensor polling.
+///
+/// Starting from `cursor`, returns `Some((chosen_slot, next_cursor))` for the first due
+/// slot in `due`, preventing a faster sensor (e.g. 25 Hz IMU) from starving slower sensors
+/// (e.g. BMM150 compass or BQ27220 battery gauge) when polled at a capped cadence.
+#[inline]
+pub const fn pick_due_sensor_slot<const N: usize>(cursor: u8, due: [bool; N]) -> Option<(u8, u8)> {
+    if N == 0 {
+        return None;
+    }
+    let start = (cursor as usize) % N;
+    let mut step = 0usize;
+    while step < N {
+        let idx = (start + step) % N;
+        if due[idx] {
+            return Some((idx as u8, ((idx + 1) % N) as u8));
+        }
+        step += 1;
+    }
+    None
 }
