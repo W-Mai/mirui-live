@@ -3,8 +3,8 @@
 //!
 //! Designed for pure `mircc live upload` / `mircc live watch` over direct USB-HS
 //! serial or Studio Bridge multiplexing. Demonstrates fixed-point `Canvas` radar
-//! rendering, `ConcentricRadius`, `Slider`, reactive `Button`s, `animated!`
-//! transitions, and pure OLED `#000000` surface aesthetics.
+//! rendering, `Slider`, reactive `Button`s, `animated!` transitions, and pure OLED
+//! `#000000` surface aesthetics respecting device `safe_insets`.
 
 use mirui::info;
 use mirui::prelude::*;
@@ -132,7 +132,7 @@ fn paint_orbital(
         let max_r = (w.min(h) / 2 - Fixed::from_int(7)).max(Fixed::from_int(14));
 
         canvas.clear();
-        canvas.fill_rounded_rect(0, 0, w, h, 12, SCOPE_BG);
+        canvas.fill_rounded_rect(0, 0, w, h, 13, SCOPE_BG);
 
         // Concentric range rings & fine axes.
         canvas.stroke_circle(cx, cy, max_r, 1, GRID_AXIS);
