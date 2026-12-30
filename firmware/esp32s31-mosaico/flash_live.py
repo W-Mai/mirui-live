@@ -108,7 +108,8 @@ def build_image():
     elf = os.path.join(
         PROJECT_DIR, "target/riscv32imafc-unknown-none-elf/release/mirui-live-esp32s31-mosaico"
     )
-    # Hard safety gate: never flash an ELF with < 24 KiB HP SRAM `.stack` headroom!
+    # Hard safety gate: never flash an ELF with < 40 KiB HP SRAM `.stack` headroom!
+    # (`LivePreview::rebuild` -> `build_preview` -> `MosaicoPlugin::build` peaks ~28.5 KiB + IRQ margin.)
     import struct
     raw = open(elf, "rb").read()
     e_shoff, = struct.unpack_from("<I", raw, 32)
@@ -122,9 +123,9 @@ def build_image():
         if name == ".stack":
             stack_size = sh_size
             break
-    if stack_size is None or stack_size < 24 * 1024:
+    if stack_size is None or stack_size < 40 * 1024:
         raise RuntimeError(
-            f"Refusing to flash: HP SRAM .stack is only {stack_size} B (need >= 24 KiB) — trim rwtext_hook.x!"
+            f"Refusing to flash: HP SRAM .stack is only {stack_size} B (need >= 40 KiB) — trim rwtext_hook.x!"
         )
     print(f"HP SRAM .stack headroom OK: {stack_size / 1024:.1f} KiB")
     subprocess.check_call(
