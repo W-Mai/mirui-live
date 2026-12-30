@@ -28,6 +28,8 @@
 *(.text.*5mirui6render8backends2sw5label3sdf*blit_cached_565_fastKb0_*)
 *(.text.*5mirui6render8backends2sw9blit_fast*blit_dda*)
 *(.text.*5mirui6render8backends2sw9blit_fast*blit_rounded_source_over*)
+*(.text.*5mirui6render8backends2sw9blit_rgba*dda_rgba_to_565Kb0_*)
+*(.text.*5mirui6render8backends2sw9blit_rgba*dda_565_sameKb0_*)
 *(.text.*5mirui6render4font4mirx*RasterStrike*bind*)
 *(.text.*5mirui6render4font4mirx*RasterStrike*raster*)
 *(.text.*5mirui6render4font4mirx*visit_rasters*)

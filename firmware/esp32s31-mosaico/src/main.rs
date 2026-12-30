@@ -2,12 +2,12 @@
 //!
 //! Full hardware performance stack:
 //! - Dual-Core 320 MHz RISC-V (`riscv32imafc`):
-//!   * Core 0: `mirui` + `mirvm` (`-O3` + `.rwtext` IRAM), CST9220 capacitive touch,
+//!   * Core 0: `mirui` + `mirvm` (`-Os` + `.rwtext` IRAM), CST9220 capacitive touch,
 //!     and preemptive High-Speed 480 Mbps USB-OTG CDC-ACM Live-Link (`PID 0x3032`)
 //!   * Core 1: Dedicated zero-copy `FramebufSurface::ping_pong` (`PixelTransport`)
 //!     80 MHz QSPI ping-pong AXI-GDMA display flush + on-the-fly 2D X-Ray compositor
 //! - 16 MB Octal/Hex PSRAM @ 250 MHz (`MPLL 500 MHz`) with zero-copy ping-pong 480x480 buffers
-//! - Full `mirvm::NativeProfile::default()` (all 3,616+ Mirui widgets & APIs in 16 MB Flash)
+//! - Full `mirvm::NativeProfile::default()` (all 3,832 Mirui widgets & APIs in 16 MB Flash)
 //! - Declarative `[HapticFeedback]` + 1.5s AI button or `\x00MIRUI_BOOT\x00` zero-button DFU
 
 #![no_std]
@@ -113,6 +113,8 @@ struct AsyncFlushQueue {
     last_wait_us: AtomicU32,
     last_c1_flush_us: AtomicU32,
     last_dirty_px: AtomicU32,
+    boot_lcd_ready_ms: AtomicU32,
+    boot_first_flush_ms: AtomicU32,
 }
 
 unsafe impl Sync for AsyncFlushQueue {}
@@ -133,6 +135,8 @@ static FLUSH_Q: AsyncFlushQueue = AsyncFlushQueue {
     last_wait_us: AtomicU32::new(0),
     last_c1_flush_us: AtomicU32::new(0),
     last_dirty_px: AtomicU32::new(0),
+    boot_lcd_ready_ms: AtomicU32::new(0),
+    boot_first_flush_ms: AtomicU32::new(0),
 };
 
 #[derive(Clone)]
@@ -142,7 +146,8 @@ struct EspMosaicoBackend {
     haptic: Rc<RefCell<HapticMotor>>,
     status_led: Rc<RefCell<Option<Output<'static>>>>,
     pwr_sw: Rc<RefCell<Output<'static>>>,
-    subboards: Rc<RefCell<SubboardManager>>,
+    subboards: Rc<RefCell<Option<SubboardManager>>>,
+    pending_slot_ctl: Rc<RefCell<Option<SlotControl>>>,
 }
 
 impl MosaicoBackend for EspMosaicoBackend {
@@ -181,7 +186,11 @@ impl MosaicoBackend for EspMosaicoBackend {
         self.speaker.sync_mic(control);
     }
     fn sync_slots(&mut self, control: SlotControl) {
-        self.subboards.borrow_mut().sync_control(control);
+        if let Some(sb) = self.subboards.borrow_mut().as_mut() {
+            sb.sync_control(control);
+        } else {
+            *self.pending_slot_ctl.borrow_mut() = Some(control);
+        }
     }
 }
 
@@ -365,6 +374,7 @@ fn studio_palette(dark: bool) -> Theme {
 #[esp_hal::main]
 fn main() -> ! {
     clear_download_boot_flag();
+    let boot_t0_ms = now_ms();
 
     // 320 MHz dual-core RISC-V + 500 MHz MPLL (enables 250 MHz Octal PSRAM!).
     let mut clk = ClockConfig::from(CpuClock::_320MHz);
@@ -444,6 +454,7 @@ fn main() -> ! {
     )));
     let mut vcc_en = Output::new(peripherals.GPIO60, Level::High, OutputConfig::default());
     enable_vcc_3v3_soft_start(&mut vcc_en);
+    let boot_vcc_ms = now_ms().saturating_sub(boot_t0_ms) as u32;
 
     let variant = BoardVariant::detect();
     let (lcd_scl, lcd_rst) = if variant.is_v1_0() {
@@ -453,6 +464,8 @@ fn main() -> ! {
     };
 
     // Launch Core 1 (320 MHz APP CPU) as our dedicated zero-copy 80 MHz QSPI DMA display engine!
+    // Core 0 immediately runs NAND + audio + App mount + Frame 0 render in parallel with Core 1's
+    // ~290 ms CO5300 init so Frame 0 flushes onto the AMOLED the instant CO5300 comes ready.
     let spi3 = peripherals.SPI3;
     let dma_ch = peripherals.DMA_AXI_CH0;
     let d0 = peripherals.GPIO36.degrade();
@@ -468,7 +481,13 @@ fn main() -> ! {
                 spi3, dma_ch, lcd_scl, d0, d1, d2, d3, cs_pin, lcd_rst, te_pin,
             );
             let mut applied_power = PowerLevel::Active;
-            let mut applied_brightness = DEFAULT_BRIGHTNESS;
+            let mut applied_brightness = FLUSH_Q.desired_brightness.load(Ordering::Acquire);
+            let ready_now = now_ms();
+            lcd.mark_ready(applied_brightness, ready_now);
+            FLUSH_Q.boot_lcd_ready_ms.store(
+                ready_now.saturating_sub(boot_t0_ms) as u32,
+                Ordering::Release,
+            );
             FLUSH_Q.lcd_ready.store(true, Ordering::Release);
             loop {
                 let desired = PowerLevel::from_u8(FLUSH_Q.desired_power.load(Ordering::Acquire))
@@ -506,6 +525,13 @@ fn main() -> ! {
                         FLUSH_Q
                             .last_c1_flush_us
                             .store(now_us().saturating_sub(t0) as u32, Ordering::Relaxed);
+                        lcd.reveal_after_first_frame();
+                        let _ = FLUSH_Q.boot_first_flush_ms.compare_exchange(
+                            0,
+                            now_ms().saturating_sub(boot_t0_ms) as u32,
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                        );
                     }
                     FLUSH_Q.busy.store(false, Ordering::Release);
                 } else {
@@ -573,18 +599,32 @@ fn main() -> ! {
             .expect("480x480 2x HiDPI zero-copy ping-pong FramebufSurface");
 
     // Decode Studio proportional Geist + CJK fallback fonts once (zero-copy borrowed
-    // from 250 MHz PSRAM `.rodata`, cloned cheaply across `LivePreview::rebuild`).
+    // from 250 MHz PSRAM `.rodata`, cloned cheaply across `LivePreview::rebuild`),
+    // then immediately bring up SPI2 NAND + I2C0/ES8311 + App Frame 0 IN PARALLEL with
+    // Core 1's CO5300 init (~290 ms) instead of spinning idle on `lcd_ready`.
     let font_limits = &mirx::reader::PayloadLimits::HOST;
     let studio_font = Font::from_mirx_with("Geist Studio", 12, UI_FONT_MIRX, font_limits).ok();
     let fallback_cjk =
         Font::from_mirx_with("MiSans Studio", 12, FALLBACK_CJK_MIRX, font_limits).ok();
 
-    // Wait for Core 1's CO5300 init (~960 ms after VCC_3V3 ramp) before probing I2C/SPI2
-    // so ES8311, CST9220, BMI270, BQ27220, BMM150, and SPI NAND are all out of POR!
-    while !FLUSH_Q.lcd_ready.load(Ordering::Acquire) {
-        haptic.borrow_mut().tick();
-        core::hint::spin_loop();
+    // W25N01GV / GD5F1GQ5 SPI NAND POR (`tPUW <= 10 ms`) is already satisfied after
+    // `enable_vcc_3v3_soft_start`'s 20 ms post-ramp settle + font decode.
+    let nand = Rc::new(RefCell::new(Spi2Nand::new(
+        peripherals.SPI2,
+        peripherals.GPIO20,
+        peripherals.GPIO21,
+        peripherals.GPIO22,
+        peripherals.GPIO23,
+        peripherals.GPIO24,
+        peripherals.GPIO25,
+    )));
+    let nand_id = nand.borrow().jedec_id();
+    let nand_ready = nand.borrow().is_ready();
+    let nand_kv = NandKvStorage::open(Rc::clone(&nand));
+    if nand_ready {
+        live = live.with_pin_store(NandPinStore(Rc::clone(&nand)));
     }
+    let boot_nand_ms = now_ms().saturating_sub(boot_t0_ms) as u32;
 
     let (i2c, i2c0_rec, slot_bus, status_led_pin, _codec_pwr) = if variant.is_v1_0() {
         // v1.0 gates ES8311 CODEC_3V3 via GPIO56 (active-high), status LED on GPIO3 (active-low),
@@ -629,56 +669,12 @@ fn main() -> ! {
         peripherals.GPIO40,
         peripherals.GPIO45,
     );
-    let mut touch = init_touch_on_i2c(Rc::clone(&i2c), peripherals.GPIO6.degrade());
-    let mut sensors = BoardSensors::new(Rc::clone(&i2c));
-    let subboards = Rc::new(RefCell::new(SubboardManager::new(
-        slot_bus,
-        SubboardPins {
-            left_addr: peripherals.GPIO14.degrade(),
-            right_addr: peripherals.GPIO39.degrade(),
-            rmt: peripherals.RMT,
-            rmt_tx_ch: peripherals.RMT_CH0,
-            left_ws2812: peripherals.GPIO15.degrade(),
-            right_ws2812: peripherals.GPIO38.degrade(),
-            left_key_l: peripherals.GPIO13.degrade(),
-            left_key_r: peripherals.GPIO12.degrade(),
-            left_pir: peripherals.GPIO4.degrade(),
-            right_key_l: peripherals.GPIO11.degrade(),
-            right_key_r: peripherals.GPIO10.degrade(),
-            right_pir: peripherals.GPIO5.degrade(),
-            right_ir: peripherals.GPIO47.degrade(),
-            adc2: peripherals.ADC2,
-            left_ldr: peripherals.GPIO53,
-            adc1: peripherals.ADC1,
-            right_ldr: peripherals.GPIO46,
-            cam_flash: peripherals.GPIO34.degrade(),
-            left_ir_or_pwdn: peripherals.GPIO48.degrade(),
-            cam_d0: peripherals.GPIO16.degrade(),
-            cam_d2: peripherals.GPIO33.degrade(),
-            cam_d6: peripherals.GPIO18.degrade(),
-            cam_pclk: peripherals.GPIO17.degrade(),
-            cam_vsync: peripherals.GPIO55.degrade(),
-            cam_de: peripherals.GPIO19.degrade(),
-            lcd_cam: peripherals.LCD_CAM,
-            dma_cam: peripherals.DMA_AXI_CH1,
-            cam_dma_buf,
-        },
-    )));
-    let nand = Rc::new(RefCell::new(Spi2Nand::new(
-        peripherals.SPI2,
-        peripherals.GPIO20,
-        peripherals.GPIO21,
-        peripherals.GPIO22,
-        peripherals.GPIO23,
-        peripherals.GPIO24,
-        peripherals.GPIO25,
-    )));
-    let nand_id = nand.borrow().jedec_id();
-    let nand_ready = nand.borrow().is_ready();
-    let nand_kv = NandKvStorage::open(Rc::clone(&nand));
-    if nand_ready {
-        live = live.with_pin_store(NandPinStore(Rc::clone(&nand)));
-    }
+
+    // Defer slow non-frame-0 peripherals (BMI270 8 KiB config upload, CST9220 touch,
+    // dual BMM150, and expansion slots) until right after Frame 0 is queued into PSRAM
+    // so Core 1 lights up the AMOLED the instant CO5300 finishes SLPOUT.
+    let subboards: Rc<RefCell<Option<SubboardManager>>> = Rc::new(RefCell::new(None));
+    let pending_slot_ctl: Rc<RefCell<Option<SlotControl>>> = Rc::new(RefCell::new(None));
 
     let mosaico_backend = EspMosaicoBackend {
         revision: variant.label(),
@@ -687,6 +683,7 @@ fn main() -> ! {
         status_led: Rc::clone(&status_led),
         pwr_sw: Rc::clone(&pwr_sw),
         subboards: Rc::clone(&subboards),
+        pending_slot_ctl: Rc::clone(&pending_slot_ctl),
     };
     let speaker_for_preview = speaker.clone();
     let build_preview = move |host: &mut LiveHost<_>, surface| {
@@ -758,14 +755,66 @@ fn main() -> ! {
         splash::mount(&mut app, variant.label());
     }
     let _ = app.prepare_text_layout();
+    // Render Frame 0 into PSRAM and publish `FLUSH_Q.busy = true` immediately; Core 1
+    // starts QSPI flushing and unblanks CO5300 the microsecond `init_co5300` completes.
     let _ = app.try_step();
+    let boot_frame0_ms = now_ms().saturating_sub(boot_t0_ms) as u32;
+
+    // Now finish onboard sensors, touch, and expansion-slot probes while Core 1 is
+    // completing CO5300 init / flushing Frame 0 to the AMOLED in parallel.
+    let mut sensors = BoardSensors::new(Rc::clone(&i2c));
+    let mut touch = init_touch_on_i2c(Rc::clone(&i2c), peripherals.GPIO6.degrade());
+    let mut sb_mgr = SubboardManager::new(
+        slot_bus,
+        SubboardPins {
+            left_addr: peripherals.GPIO14.degrade(),
+            right_addr: peripherals.GPIO39.degrade(),
+            rmt: peripherals.RMT,
+            rmt_tx_ch: peripherals.RMT_CH0,
+            left_ws2812: peripherals.GPIO15.degrade(),
+            right_ws2812: peripherals.GPIO38.degrade(),
+            left_key_l: peripherals.GPIO13.degrade(),
+            left_key_r: peripherals.GPIO12.degrade(),
+            left_pir: peripherals.GPIO4.degrade(),
+            right_key_l: peripherals.GPIO11.degrade(),
+            right_key_r: peripherals.GPIO10.degrade(),
+            right_pir: peripherals.GPIO5.degrade(),
+            right_ir: peripherals.GPIO47.degrade(),
+            adc2: peripherals.ADC2,
+            left_ldr: peripherals.GPIO53,
+            adc1: peripherals.ADC1,
+            right_ldr: peripherals.GPIO46,
+            cam_flash: peripherals.GPIO34.degrade(),
+            left_ir_or_pwdn: peripherals.GPIO48.degrade(),
+            cam_d0: peripherals.GPIO16.degrade(),
+            cam_d2: peripherals.GPIO33.degrade(),
+            cam_d6: peripherals.GPIO18.degrade(),
+            cam_pclk: peripherals.GPIO17.degrade(),
+            cam_vsync: peripherals.GPIO55.degrade(),
+            cam_de: peripherals.GPIO19.degrade(),
+            lcd_cam: peripherals.LCD_CAM,
+            dma_cam: peripherals.DMA_AXI_CH1,
+            cam_dma_buf,
+        },
+    );
+    if let Some(ctl) = pending_slot_ctl.borrow_mut().take() {
+        sb_mgr.sync_control(ctl);
+    }
+    let subboard_diag = sb_mgr.boot_diagnostic();
+    let (slot_l, slot_lid, slot_r, slot_rid) = sb_mgr.summary();
+    *subboards.borrow_mut() = Some(sb_mgr);
+    while !FLUSH_Q.lcd_ready.load(Ordering::Acquire) {
+        haptic.borrow_mut().tick();
+        core::hint::spin_loop();
+    }
+    let boot_periph_ms = now_ms().saturating_sub(boot_t0_ms) as u32;
+    let boot_lcd_ms = FLUSH_Q.boot_lcd_ready_ms.load(Ordering::Acquire);
+    let boot_flush0_ms = FLUSH_Q.boot_first_flush_ms.load(Ordering::Acquire);
 
     let (imu_id, imu_ok, bq_ok, bmm_l, bmm_r) = sensors.summary();
-    let subboard_diag = subboards.borrow_mut().boot_diagnostic();
-    let (slot_l, slot_lid, slot_r, slot_rid) = subboards.borrow().summary();
     let mut preview = LivePreview::new(app, build_preview);
     let boot_log = alloc::format!(
-        "{DEVICE_NAME} {} ready (i2c0={}/{}/{}, ES8311=0x{:04x}/{}, CST=0x{:04x}/{}, IMU=0x{:02x}/{}, BQ={}, BMM={}/{}, NAND=0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, ppa_rgba={:?}/{:?}, pin={}, free={}K)",
+        "{DEVICE_NAME} {} ready (boot_ms=vcc:{boot_vcc_ms}/nand:{boot_nand_ms}/f0:{boot_frame0_ms}/lcd:{boot_lcd_ms}/flush0:{boot_flush0_ms}/periph:{boot_periph_ms}, i2c0={}/{}/{}, ES8311=0x{:04x}/{}, CST=0x{:04x}/{}, IMU=0x{:02x}/{}, BQ={}, BMM={}/{}, NAND=0x{:06x}/{}, slots={:?}#0x{:02x}/{:?}#0x{:02x}, ppa_rgba={:?}/{:?}, pin={}, free={}K)",
         variant.label(),
         i2c0_rec.0 as u8,
         i2c0_rec.1 as u8,
@@ -831,8 +880,10 @@ fn main() -> ! {
         } else if !prev_usb_online {
             live.send_log(0, &boot_log);
             live.send_log(0, &boot_subboard_log);
-            let live_slots = subboards.borrow_mut().slot_diagnostic();
-            live.send_log(0, &alloc::format!("[SUBBOARD live] {live_slots}"));
+            if let Some(sb) = subboards.borrow_mut().as_mut() {
+                let live_slots = sb.slot_diagnostic();
+                live.send_log(0, &alloc::format!("[SUBBOARD live] {live_slots}"));
+            }
         }
         prev_usb_online = usb_now;
 
@@ -871,7 +922,9 @@ fn main() -> ! {
         let is_suspended = preview.app_mut().is_suspended();
         if is_suspended != prev_suspended {
             prev_suspended = is_suspended;
-            subboards.borrow_mut().set_suspended(is_suspended);
+            if let Some(sb) = subboards.borrow_mut().as_mut() {
+                sb.set_suspended(is_suspended);
+            }
         }
         if !is_suspended {
             let now_t = now_ms();
@@ -907,11 +960,15 @@ fn main() -> ! {
             telemetry.mic_recorded_ms = mic_snap.recorded_ms;
 
             let mut slot_inputs: [Option<MosaicoSlotInput>; 8] = core::array::from_fn(|_| None);
-            let (slot_count, slot_changed) = subboards
-                .borrow_mut()
-                .poll(&mut telemetry, &mut slot_inputs);
-            if slot_changed {
-                let msg = format_slot_change(subboards.borrow().summary());
+            let (slot_count, slot_changed, slot_summary) =
+                if let Some(sb) = subboards.borrow_mut().as_mut() {
+                    let (count, changed) = sb.poll(&mut telemetry, &mut slot_inputs);
+                    (count, changed, changed.then(|| sb.summary()))
+                } else {
+                    (0, false, None)
+                };
+            if slot_changed && let Some(summary) = slot_summary {
+                let msg = format_slot_change(summary);
                 live.send_log(0, &msg);
             }
             for input in slot_inputs[..slot_count]
@@ -1030,10 +1087,20 @@ fn main() -> ! {
             let te_us = TE_WAIT_US.load(Ordering::Relaxed);
             let te_ok = TE_LOCKS.load(Ordering::Relaxed);
             let te_miss = TE_TIMEOUTS.load(Ordering::Relaxed);
-            let (sl, slid, sr, srid) = subboards.borrow().summary();
-            let ldr_raw = subboards.borrow().last_ldr_raw();
-            let (t_mask, t_sl, t_bl, t_sr, t_br) = subboards.borrow().touch_diag();
-            let cam = subboards.borrow().camera_diag();
+            let (sl, slid, sr, srid, ldr_raw, (t_mask, t_sl, t_bl, t_sr, t_br), cam) = {
+                let guard = subboards.borrow();
+                let sb = guard.as_ref().expect("subboards initialized before loop");
+                let (sl, slid, sr, srid) = sb.summary();
+                (
+                    sl,
+                    slid,
+                    sr,
+                    srid,
+                    sb.last_ldr_raw(),
+                    sb.touch_diag(),
+                    sb.camera_diag(),
+                )
+            };
             live.send_log(
                 0,
                 &alloc::format!(

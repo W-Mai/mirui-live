@@ -131,6 +131,8 @@ pub struct Co5300 {
     power_level: PowerLevel,
     pending_sleep: Option<PowerLevel>,
     sleeping: bool,
+    awaiting_first_frame: bool,
+    ready_since_ms: u64,
 }
 
 impl Co5300 {
@@ -161,6 +163,8 @@ impl Co5300 {
             power_level: PowerLevel::Active,
             pending_sleep: None,
             sleeping: false,
+            awaiting_first_frame: false,
+            ready_since_ms: 0,
         }
     }
 
@@ -235,18 +239,21 @@ impl Co5300 {
         Self::write_cmd_on(spi, &mut self.cs, cmd, params);
     }
 
-    /// Initialize CO5300 using the exact verified `esp-mosaico-bsp` sequence.
+    /// Initialize CO5300 using the verified `esp-mosaico-bsp` command sequence with
+    /// spec-compliant POR/SLPOUT timing (`tREST = 120 ms`, `SLPOUT = 150 ms`) and
+    /// black-screen `WRDISBV = 0` until Frame 0 lands in GRAM so boot never flashes
+    /// uninitialized RAM noise and avoids the 600 ms + 200 ms demo waits.
     pub fn init(&mut self) {
         let delay = Delay::new();
 
-        // Hardware reset pulse (active-low 10 ms -> wait 150 ms)
+        // Hardware reset pulse (active-low 10 ms -> wait 120 ms per CO5300 tREST).
         self.rst.set_low();
         delay.delay_millis(10);
         self.rst.set_high();
-        delay.delay_millis(150);
+        delay.delay_millis(120);
 
-        self.write_cmd(0x11, &[]); // SLPOUT
-        delay.delay_millis(600);
+        self.write_cmd(0x11, &[]); // SLPOUT (MIPI DCS spec 120 ms; +30 ms cold-POR margin)
+        delay.delay_millis(150);
 
         // Vendor power/gamma init from esp-mosaico-bsp `s_vendor_init`
         self.write_cmd(0xFE, &[0x20]);
@@ -258,13 +265,42 @@ impl Co5300 {
         self.write_cmd(0x36, &[0x00]); // MADCTL: RGB, upright
         self.write_cmd(0x35, &[0x00]); // TEON (V-blank)
         self.write_cmd(0x53, &[0x20]); // CTRL display dim/brightness enable
-        self.applied_brightness_reg = co5300_brightness_reg(self.brightness);
-        self.write_cmd(0x51, &[self.applied_brightness_reg]); // CIE 1931 WRDISBV
+        // Hold brightness at 0 until Frame 0 is flushed into GRAM to avoid snow flash.
+        self.applied_brightness_reg = 0;
+        self.awaiting_first_frame = true;
+        self.write_cmd(0x51, &[0x00]);
         self.write_cmd(0x63, &[0xFF]); // HBM brightness
         self.write_cmd(0x2A, &[0x00, 0x00, 0x01, 0xDF]); // CASET 0..479
         self.write_cmd(0x2B, &[0x00, 0x00, 0x01, 0xDF]); // RASET 0..479
         self.write_cmd(0x29, &[]); // DISPON
-        delay.delay_millis(200);
+        delay.delay_millis(10);
+    }
+
+    /// Record the timestamp when CO5300 finished init and snap the initial
+    /// brightness target before Frame 0 reveal so the panel unblanks directly
+    /// to the active brightness without a ramp from 100%.
+    pub fn mark_ready(&mut self, initial_brightness: u8, now_ms: u64) {
+        let clamped = initial_brightness.max(1);
+        self.brightness = clamped;
+        let target_l = co5300_power_perceptual(clamped, self.power_level).unwrap_or(clamped);
+        self.brightness_ramp.snap(target_l);
+        self.ready_since_ms = now_ms;
+    }
+
+    /// Unblank the AMOLED immediately after Frame 0 has been written to CO5300 GRAM.
+    pub fn reveal_after_first_frame(&mut self) {
+        if self.awaiting_first_frame {
+            self.awaiting_first_frame = false;
+            if !self.sleeping {
+                let target = self.brightness_ramp.current();
+                let reg = if target == 0 {
+                    0
+                } else {
+                    co5300_brightness_reg(target)
+                };
+                self.write_brightness_reg(reg);
+            }
+        }
     }
 
     /// Switch SPI3 bus frequency (e.g. 40 MHz init -> 80 MHz QSPI pixel streaming).
@@ -299,7 +335,8 @@ impl Co5300 {
                 && let Some(target_l) = co5300_power_perceptual(clamped, self.power_level)
             {
                 self.brightness_ramp.set_target(target_l, now);
-                if !self.brightness_ramp.is_active() && !self.sleeping {
+                if !self.brightness_ramp.is_active() && !self.sleeping && !self.awaiting_first_frame
+                {
                     self.write_brightness_reg(co5300_brightness_reg(
                         self.brightness_ramp.current(),
                     ));
@@ -311,6 +348,12 @@ impl Co5300 {
     /// Advance any in-flight perceptual brightness glide (or sleep fade-out) at ~120 Hz.
     pub fn tick_brightness(&mut self, now: u64) {
         if self.sleeping {
+            return;
+        }
+        if self.awaiting_first_frame {
+            if now.saturating_sub(self.ready_since_ms) >= 150 {
+                self.reveal_after_first_frame();
+            }
             return;
         }
         if self.brightness_ramp.is_active()

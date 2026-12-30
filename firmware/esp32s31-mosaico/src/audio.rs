@@ -846,8 +846,20 @@ fn init_es8311_24k(i2c: &mut I2c<'static, Blocking>) -> (u16, bool) {
     let delay = Delay::new();
     let mut id_hi = [0u8; 1];
     let mut id_lo = [0u8; 1];
-    let probed = i2c.write_read(ES8311_ADDR, &[0xFD], &mut id_hi).is_ok()
-        && i2c.write_read(ES8311_ADDR, &[0xFE], &mut id_lo).is_ok();
+    let mut probed = false;
+    // Allow a brief retry window when called early in parallel boot right after
+    // `VCC_3V3` / `CODEC_3V3` ramps up; succeeds on attempt 0 with zero delay once ready.
+    for attempt in 0..4 {
+        if i2c.write_read(ES8311_ADDR, &[0xFD], &mut id_hi).is_ok()
+            && i2c.write_read(ES8311_ADDR, &[0xFE], &mut id_lo).is_ok()
+        {
+            probed = true;
+            break;
+        }
+        if attempt < 3 {
+            delay.delay_millis(5);
+        }
+    }
     if !probed {
         return (0, false);
     }

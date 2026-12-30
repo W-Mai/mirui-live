@@ -36,34 +36,24 @@ static_cell = "2.1"
 critical-section = "1.2"
 
 [profile.release]
-# Keep glue/bindings compact at `opt-level = "s"`, while compiling the hot `mirui`
-# rasterizer, `mirui-sprite-stack`, & `mirvm` bytecode interpreter at full `opt-level = 3`!
+# `opt-level = "s"` + fat LTO preserves full scalar rasterizer, layout, glyph, and VM
+# throughput on RV32IMAFC (matching `-O3` on non-SIMD paths while improving 32 KiB L1
+# I-cache hit rates) and cuts Flash/PSRAM code bloat & `code_in_psram` boot copy time
+# dramatically. Keep `mirx` / `mirui-live` / `mirui-mosaico` / `esp-hal` compact too.
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = false
 
-[profile.release.package.esp-hal]
-opt-level = 3
-
-[profile.release.package.mirui]
-opt-level = 3
-
-[profile.release.package.mirui-sprite-stack]
-opt-level = 3
-
-[profile.release.package.mirvm]
-opt-level = 3
+[profile.release.package.mirx]
+opt-level = "z"
 
 [profile.release.package.mirui-live]
-opt-level = 3
+opt-level = "z"
 
 [profile.release.package.mirui-mosaico]
-opt-level = 3
-
-[profile.release.package.mirui-live-esp32s31-mosaico]
-opt-level = 3
+opt-level = "z"
 
 [profile.dev]
 opt-level = "s"

@@ -301,12 +301,15 @@ fn init_bmi270(i2c: &SharedI2c) -> (u8, bool) {
         }
         delay.delay_micros(500);
 
+        // Upload 8 KiB Bosch config in 128-byte bursts (even length per BMI270 datasheet;
+        // ~2.9 ms @ 400 kHz, well below I2C0's 5 ms transaction timeout), cutting I2C
+        // transactions 4x compared to 32-byte chunks.
         let cfg = &bmi2::config::BMI270_CONFIG_FILE;
-        let mut tx = [0u8; 33];
+        let mut tx = [0u8; 129];
         tx[0] = 0x5E; // INIT_DATA
         let mut offset = 0usize;
         while offset < cfg.len() {
-            let chunk = (cfg.len() - offset).min(32);
+            let chunk = (cfg.len() - offset).min(128);
             let word_addr = (offset / 2) as u16;
             let addr_lo = (word_addr & 0x0F) as u8;
             let addr_hi = ((word_addr >> 4) & 0xFF) as u8;
