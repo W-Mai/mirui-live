@@ -50,7 +50,7 @@ use mirui::render::texture::ColorFormat;
 use mirui::render::{RenderError, SwQuality, SwRendererFactory};
 use mirui::surface::framebuf::FramebufSurface;
 use mirui::surface::transport::{PixelTransport, TransferFrame};
-use mirui::surface::{DisplayRotation, InputEvent, SafeAreaInsets};
+use mirui::surface::{DisplayRotation, InputEvent};
 use mirui::text::TextEngine;
 use mirui_live::device::{LiveHost, LiveLimits, LivePreview, ModelSyncMode};
 use mirui_live::wire::{
@@ -528,14 +528,11 @@ fn main() -> ! {
         xray: live.xray_shared(),
     };
     /// Physical corner radius of ESP-Mosaico's curved AMOLED cover glass (logical px).
+    /// Safe-area insets are derived automatically by `FramebufSurface` from `DisplayContour`.
     const MOSAICO_SCREEN_RADIUS: Fixed = Fixed::from_int(28);
-    /// Logical safe-area clearance for ESP-Mosaico's 28px rounded AMOLED corners
-    /// (`12 + 16 = 28` concentric geometry; keeps corners >= 5.4 logical px inside glass curve).
-    const MOSAICO_SAFE_INSETS: SafeAreaInsets = SafeAreaInsets::uniform(Fixed::from_int(12));
     let surface =
         FramebufSurface::ping_pong(fb_a, fb_b, LCD_W, LCD_H, ColorFormat::RGB565, transport)
             .scale(Fixed::from_int(HIDPI_SCALE))
-            .safe_area_insets(MOSAICO_SAFE_INSETS)
             .screen_radius(MOSAICO_SCREEN_RADIUS)
             .input(|| pending_input.borrow_mut().take())
             .build()
