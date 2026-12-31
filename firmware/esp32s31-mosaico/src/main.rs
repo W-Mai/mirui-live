@@ -54,7 +54,8 @@ use mirui::surface::{DisplayRotation, InputEvent, SafeAreaInsets};
 use mirui::text::TextEngine;
 use mirui_live::device::{LiveHost, LiveLimits, LivePreview, ModelSyncMode};
 use mirui_live::wire::{
-    CobsLink, DEFAULT_MAX_ENCODED_FRAME, DeviceShell, ShellFittings, ShellKind, XrayState,
+    CobsLink, DEFAULT_MAX_ENCODED_FRAME, DeviceShell, FirmwareMeta, ShellFittings, ShellKind,
+    XrayState,
 };
 use mirui_mosaico::{
     DEFAULT_BRIGHTNESS, MicControl, MosaicoApi, MosaicoBackend, MosaicoPlugin, MosaicoSlotInput,
@@ -574,6 +575,11 @@ fn main() -> ! {
     let link = CobsLink::<_, DEFAULT_MAX_ENCODED_FRAME>::new(usb_stream);
     let mut live = LiveHost::new(link)
         .with_device_name(DEVICE_NAME)
+        .with_firmware_meta(FirmwareMeta {
+            version: env!("CARGO_PKG_VERSION"),
+            build: "release",
+        })
+        .with_screenshot_enabled(true)
         .with_free_heap_fn(|| esp_alloc::HEAP.free())
         .with_theme_resolver(studio_palette)
         .with_shell(mosaico_shell)
@@ -1006,7 +1012,7 @@ fn main() -> ! {
         };
         paced_ns = paced_ns.saturating_add(sim_dt_ns);
 
-        let report = preview.tick(&mut live, paced_ns);
+        let report = preview.tick_with_framebuffer(&mut live, paced_ns);
         if !host_boot_log_sent && report.frames_handled > 0 {
             host_boot_log_sent = true;
             live.send_log(0, &boot_log);

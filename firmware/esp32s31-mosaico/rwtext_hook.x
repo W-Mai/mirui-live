@@ -40,7 +40,7 @@
 *(.text.*enter_node_content*)
 *(.text.*5mirui2ui7widgets4text11text_render6render*)
 *(.text.*5mirui2ui7widgets6button13button_render6render*)
-*(.text.*5mirui2ui6layout13snapshot_flex24layout_snapshot_children*LayoutStyleReader*)
+*(.text.*5mirui2ui6layout6solver4flex24layout_snapshot_children*LayoutStyleReader*)
 *(.text.*5mirui2ui13render_system15layout_snapshot25reconcile_layout_snapshot*)
 *(.text.*5mirui2ui13render_system15layout_snapshot23compute_layout_snapshot*)
 *(.text.*5mirui2ui13render_system15layout_snapshot*refresh_layout_values*)
@@ -64,7 +64,6 @@
 *(.text.*__fn_sin_deg*)
 *(.text.*__fn_cos_deg*)
 *(.text.*__fn_line*)
-*(.text.*5mirui2ui6layout4flex*compute_node*)
 
 /* Hot mirui-sprite-stack 3D FPU W-buffer RGB565 scanline loops in 320 MHz 0-wait-state HP SRAM (~2.5 KiB). */
 *(.text.*solid_tri_f32_wbuf_565_inner*)

@@ -31,7 +31,7 @@ mirui-live = { path = "../../vendor/mirui/extensions/live", default-features = f
 
 [target.'cfg(target_arch = "riscv32")'.dependencies]
 esp32c3 = { version = "0.35.0", default-features = false }
-mirui-live = { path = "../../vendor/mirui/extensions/live", default-features = false, features = ["device"] }
+mirui-live = { path = "../../vendor/mirui/extensions/live", default-features = false, features = ["device", "vm"] }
 mirvm = { path = "../../vendor/mirui/mirvm", default-features = false, features = ["builtins"] }
 mirx = { path = "../../vendor/mirui/mirx" }
 

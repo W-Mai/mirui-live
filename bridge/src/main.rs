@@ -331,6 +331,9 @@ fn forward_host_event(clients: &BroadcastList, session: u32, event: HostEvent) {
             "free_heap": info.free_heap,
             "active_mirx_len": info.active_mirx_len,
             "active_mirx_crc32": info.active_mirx_crc32,
+            "runtime_mode": info.runtime_mode as u8,
+            "fw_version": info.fw_version,
+            "fw_build": info.fw_build,
         }),
         HostEvent::Pong {
             timestamp_ms,

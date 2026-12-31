@@ -204,15 +204,24 @@ async fn pump_stream<'d>(
     class: &mut CdcAcmClass<'d, Driver<'d>>,
 ) -> Result<(), embassy_usb::driver::EndpointError> {
     let mut rx_buf = [0u8; 512];
-    // 511 < 512 (USB-HS bulk MPS): always a short packet, never needs ZLP, 8x fewer USB transfers!
     let mut tx_buf = [0u8; 511];
     let mut magic_idx = 0usize;
 
     loop {
         // First drain any already-queued TX bytes before awaiting.
+        // Strictly below the negotiated bulk MPS (511 B at HS, 63 B at FS) so every
+        // transfer is a short packet (never needs a ZLP and never hits BufferOverflow
+        // when connected through a Full-Speed link or hub).
+        let max_tx = usize::from(class.max_packet_size())
+            .saturating_sub(1)
+            .clamp(1, tx_buf.len());
         loop {
-            let n =
-                critical_section::with(|cs| TX_RING.borrow(cs).borrow_mut().pop_slice(&mut tx_buf));
+            let n = critical_section::with(|cs| {
+                TX_RING
+                    .borrow(cs)
+                    .borrow_mut()
+                    .pop_slice(&mut tx_buf[..max_tx])
+            });
             if n == 0 {
                 break;
             }
