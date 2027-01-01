@@ -54,7 +54,6 @@ const ACTION: StylePreset = style! {
 pub fn lab(state: model!(LogLab)) -> Entity {
     ui! {
         Column (
-            container: true,
             frame: Dimension::FULL,
             align: AlignItems::Center,
             justify: JustifyContent::Center,
@@ -62,14 +61,14 @@ pub fn lab(state: model!(LogLab)) -> Entity {
         ) {
             Column (
                 frame: Dimension::FULL,
-                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
-                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
-                padding: @(width, height) { panel_padding(width.min(height)) },
-                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
-                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
+                max_width: @parent.height { (parent.height * 2).clamp(160.into(), 480.into()) },
+                max_height: @parent.width { (parent.width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(parent.width, parent.height) { panel_padding(parent.width.min(parent.height)) },
+                font_size: @(parent.width, parent.height) { (5 + parent.width.min(parent.height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @parent.height { (parent.height / 24).clamp(2.into(), 10.into()) }
             ) {
                 Row (
-                    visible: @height { height >= 88 },
+                    visible: @parent.height { parent.height >= 88 },
                     width: Dimension::FULL,
                     justify: JustifyContent::SpaceBetween,
                     align: AlignItems::Center
@@ -80,14 +79,14 @@ pub fn lab(state: model!(LogLab)) -> Entity {
                     )
                     Text (
                         "LIVE",
-                        visible: @width { width >= 88 },
+                        visible: @parent.width { parent.width >= 88 },
                         text_color: Color::rgb(102, 233, 186)
                     )
                 }
                 Text (
                     "{}",
                     id: "total",
-                    font_size: @(width, height) { (width.min(height).to_int() / 6).clamp(10, 48) as u16 },
+                    font_size: @(parent.width, parent.height) { (parent.width.min(parent.height).to_int() / 6).clamp(10, 48) as u16 },
                     text_color: Color::rgb(248, 251, 255),
                     capacity: 12,
                     ${ state.value() }

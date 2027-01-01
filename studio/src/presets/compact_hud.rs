@@ -47,7 +47,6 @@ const ACTION: StylePreset = style! {
 pub fn hud_card(state: model!(HudState)) -> Entity {
     ui! {
         Column (
-            container: true,
             frame: Dimension::FULL,
             align: AlignItems::Center,
             justify: JustifyContent::Center,
@@ -56,11 +55,11 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
             Column (
                 id: "hud_root",
                 frame: Dimension::FULL,
-                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
-                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
-                padding: @(width, height) { panel_padding(width.min(height)) },
-                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
-                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
+                max_width: @parent.height { (parent.height * 2).clamp(160.into(), 480.into()) },
+                max_height: @parent.width { (parent.width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(parent.width, parent.height) { panel_padding(parent.width.min(parent.height)) },
+                font_size: @(parent.width, parent.height) { (5 + parent.width.min(parent.height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @parent.height { (parent.height / 24).clamp(2.into(), 10.into()) }
             ) {
                 Row (
                     id: "hud_header",
@@ -71,7 +70,7 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                     Text (
                         "MIRUI HUD",
                         id: "title",
-                        visible: @width { width >= 96 },
+                        visible: @parent.width { parent.width >= 96 },
                         text_color: ColorToken::OnSurfaceVariant
                     )
                     View (
@@ -93,7 +92,6 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                     id: "readout_box",
                     width: Dimension::FULL,
                     grow: 1,
-                    container: true,
                     justify: JustifyContent::Center,
                     gap: 2
                 ) {
@@ -101,7 +99,7 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                         Text (
                             "{}",
                             id: "rpm_val",
-                            font_size: @(width, height) { (height / 2).min(width / 4).to_int().clamp(10, 56) as u16 },
+                            font_size: @(id(readout_box).width, id(readout_box).height) { (readout_box.height / 2).min(readout_box.width / 4).to_int().clamp(10, 56) as u16 },
                             capacity: 8,
                             text_color: ${ if state.rpm() >= 6400 { ColorToken::Error } else { ColorToken::OnSurface } },
                             ${ state.rpm() }
@@ -109,14 +107,14 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                         Text (
                             "RPM",
                             id: "rpm_unit",
-                            visible: @width { width >= 78 },
+                            visible: @id(readout_box).width { readout_box.width >= 78 },
                             text_color: ColorToken::OnSurfaceVariant
                         )
                     }
                     Row (
                         id: "rpm_bar",
                         width: Dimension::FULL,
-                        height: @height { (height / 6).clamp(4.into(), 18.into()) },
+                        height: @parent.height { (parent.height / 6).clamp(4.into(), 18.into()) },
                         gap: 2
                     ) {
                         View (
@@ -159,7 +157,7 @@ pub fn hud_card(state: model!(HudState)) -> Entity {
                 Row (
                     id: "controls",
                     width: Dimension::FULL,
-                    height: @(width, height) { (width.min(height) / 5).clamp(16.into(), 42.into()) },
+                    height: @(parent.width, parent.height) { (parent.width.min(parent.height) / 5).clamp(16.into(), 42.into()) },
                     gap: 4
                 ) {
                     Button (id: "btn_dec", style: ACTION, "-") on Tap { state.rev_down(); }

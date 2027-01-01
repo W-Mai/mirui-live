@@ -71,11 +71,11 @@ impl RangeLab {
 #[compose]
 fn range_slider(m: model!(RangeLab)) -> Entity {
     ui! {
-        Column (container: true, grow: 1, justify: JustifyContent::Center, gap: 3) {
+        Column (grow: 1, justify: JustifyContent::Center, gap: 3) {
             Text (
                 "{} to {}",
                 text_color: PAPER,
-                visible: @height { height >= 28 },
+                visible: @parent.height { parent.height >= 28 },
                 capacity: 12,
                 ${ m.lower() },
                 ${ m.upper() }
@@ -98,11 +98,11 @@ fn range_slider(m: model!(RangeLab)) -> Entity {
 #[compose]
 fn tab_picker(m: model!(RangeLab)) -> Entity {
     ui! {
-        Column (container: true, grow: 1, justify: JustifyContent::Center, gap: 3) {
+        Column (grow: 1, justify: JustifyContent::Center, gap: 3) {
             Text (
                 "{} tabs",
                 text_color: PAPER,
-                visible: @height { height >= 28 },
+                visible: @parent.height { parent.height >= 28 },
                 capacity: 10,
                 ${ m.tab_count() }
             )
@@ -145,7 +145,6 @@ fn panel_padding(edge: Fixed) -> Padding {
 pub fn panel(m: model!(RangeLab)) -> Entity {
     ui! {
         Column (
-            container: true,
             frame: Dimension::FULL,
             align: AlignItems::Center,
             justify: JustifyContent::Center,
@@ -154,19 +153,19 @@ pub fn panel(m: model!(RangeLab)) -> Entity {
             Column (
                 frame: Dimension::FULL,
                 max_width: 520,
-                max_height: @width { (width * 3 / 2).clamp(128.into(), 288.into()) },
-                padding: @(width, height) { panel_padding(width.min(height)) },
-                font_size: @(width, height) { (3 + width.min(height).to_int() / 15).clamp(8, 18) as u16 },
-                row_gap: @height { (height / 22).min(12.into()) }
+                max_height: @parent.width { (parent.width * 3 / 2).clamp(128.into(), 288.into()) },
+                padding: @(parent.width, parent.height) { panel_padding(parent.width.min(parent.height)) },
+                font_size: @(parent.width, parent.height) { (3 + parent.width.min(parent.height).to_int() / 15).clamp(8, 18) as u16 },
+                row_gap: @parent.height { (parent.height / 22).min(12.into()) }
             ) {
                 View (
                     width: Dimension::FULL,
                     grow: 1,
                     align: AlignItems::Stretch,
-                    column_gap: @width { column_gap(width) },
+                    column_gap: @parent.width { column_gap(parent.width) },
                     row_gap: 6,
-                    direction: @(width, height) {
-                        if width >= 176 && (height < 96 || width >= height * 2) {
+                    direction: @(parent.width, parent.height) {
+                        if parent.width >= 176 && (parent.height < 96 || parent.width >= parent.height * 2) {
                             FlexDirection::Row
                         } else {
                             FlexDirection::Column
@@ -178,8 +177,8 @@ pub fn panel(m: model!(RangeLab)) -> Entity {
                 }
                 Row (
                     width: Dimension::FULL,
-                    column_gap: @width { column_gap(width) },
-                    height: @(width, height) { (width.min(height) / 5).clamp(16.into(), 40.into()) }
+                    column_gap: @parent.width { column_gap(parent.width) },
+                    height: @(parent.width, parent.height) { (parent.width.min(parent.height) / 5).clamp(16.into(), 40.into()) }
                 ) {
                     Button (
                         "Swap",

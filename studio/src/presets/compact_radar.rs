@@ -108,7 +108,6 @@ const ACTION: StylePreset = style! {
 pub fn radar_view(state: model!(RadarState)) -> Entity {
     ui! {
         Column (
-            container: true,
             frame: Dimension::FULL,
             align: AlignItems::Center,
             justify: JustifyContent::Center,
@@ -117,11 +116,11 @@ pub fn radar_view(state: model!(RadarState)) -> Entity {
             Column (
                 id: "radar_root",
                 frame: Dimension::FULL,
-                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
-                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
-                padding: @(width, height) { panel_padding(width.min(height)) },
-                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
-                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
+                max_width: @parent.height { (parent.height * 2).clamp(160.into(), 480.into()) },
+                max_height: @parent.width { (parent.width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(parent.width, parent.height) { panel_padding(parent.width.min(parent.height)) },
+                font_size: @(parent.width, parent.height) { (5 + parent.width.min(parent.height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @parent.height { (parent.height / 24).clamp(2.into(), 10.into()) }
             ) {
                 Row (
                     id: "radar_top",
@@ -148,7 +147,7 @@ pub fn radar_view(state: model!(RadarState)) -> Entity {
                 Row (
                     id: "radar_bar",
                     width: Dimension::FULL,
-                    height: @(width, height) { (width.min(height) / 5).clamp(16.into(), 42.into()) },
+                    height: @(parent.width, parent.height) { (parent.width.min(parent.height) / 5).clamp(16.into(), 42.into()) },
                     gap: 4
                 ) {
                     Button (id: "btn_run", style: ACTION, "Run") on Tap { state.toggle(); }

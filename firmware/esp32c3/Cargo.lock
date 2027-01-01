@@ -1394,7 +1394,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "miril"
-version = "0.65.0"
+version = "0.66.0"
 dependencies = [
  "mirui-schema",
  "proc-macro2",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "mirui"
-version = "0.65.0"
+version = "0.66.0"
 dependencies = [
  "critical-section",
  "hashbrown",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "mirui-live"
-version = "0.65.0"
+version = "0.66.0"
 dependencies = [
  "critical-section",
  "mirui",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "mirui-macros"
-version = "0.65.0"
+version = "0.66.0"
 dependencies = [
  "miril",
  "mirui-schema",
@@ -1464,11 +1464,11 @@ dependencies = [
 
 [[package]]
 name = "mirui-schema"
-version = "0.65.0"
+version = "0.66.0"
 
 [[package]]
 name = "mirvm"
-version = "0.65.0"
+version = "0.66.0"
 dependencies = [
  "critical-section",
  "libm",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "mirx"
-version = "0.65.0"
+version = "0.66.0"
 dependencies = [
  "ttf-parser",
  "wide",

@@ -48,7 +48,6 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
     let smooth_t = animated!(SMOOTH, state.temp());
     ui! {
         Column (
-            container: true,
             frame: Dimension::FULL,
             align: AlignItems::Center,
             justify: JustifyContent::Center,
@@ -57,11 +56,11 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
             Column (
                 id: "dial_root",
                 frame: Dimension::FULL,
-                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
-                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
-                padding: @(width, height) { panel_padding(width.min(height)) },
-                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
-                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
+                max_width: @parent.height { (parent.height * 2).clamp(160.into(), 480.into()) },
+                max_height: @parent.width { (parent.width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(parent.width, parent.height) { panel_padding(parent.width.min(parent.height)) },
+                font_size: @(parent.width, parent.height) { (5 + parent.width.min(parent.height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @parent.height { (parent.height / 24).clamp(2.into(), 10.into()) }
             ) {
                 Row (
                     id: "dial_top",
@@ -72,7 +71,7 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
                     Text (
                         "CLIMATE",
                         id: "dial_title",
-                        visible: @width { width >= 88 },
+                        visible: @parent.width { parent.width >= 88 },
                         text_color: ColorToken::OnSurfaceVariant
                     )
                     View (
@@ -95,7 +94,6 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
                     id: "temp_stage",
                     width: Dimension::FULL,
                     grow: 1,
-                    container: true,
                     justify: JustifyContent::Center,
                     border_radius: 10,
                     align: AlignItems::Center,
@@ -104,7 +102,7 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
                     Text (
                         "{}C",
                         id: "temp_val",
-                        font_size: @(width, height) { (width.min(height).to_int() / 2).clamp(12, 64) as u16 },
+                        font_size: @(parent.width, parent.height) { (parent.width.min(parent.height).to_int() / 2).clamp(12, 64) as u16 },
                         capacity: 8,
                         text_color: ColorToken::OnSurface,
                         smooth_t.get()
@@ -112,14 +110,14 @@ pub fn dial_card(state: model!(DialState)) -> Entity {
                     Text (
                         "Target",
                         id: "temp_sub",
-                        visible: @height { height >= 48 },
+                        visible: @parent.height { parent.height >= 48 },
                         text_color: ColorToken::OnSurfaceVariant
                     )
                 }
                 Row (
                     id: "dial_btns",
                     width: Dimension::FULL,
-                    height: @(width, height) { (width.min(height) / 5).clamp(16.into(), 42.into()) },
+                    height: @(parent.width, parent.height) { (parent.width.min(parent.height) / 5).clamp(16.into(), 42.into()) },
                     gap: 4
                 ) {
                     Button (id: "btn_cold", style: ACTION, "-") on Tap { state.cooler(); }

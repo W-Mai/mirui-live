@@ -38,7 +38,7 @@ fn swatch(state: model!(Lab), name: &'static str, color: Color) -> Entity {
         Button (
             name,
             width: Dimension::FULL,
-            height: @height { ((height - Fixed::from_int(10)) / 3).clamp(18.into(), 64.into()) },
+            height: @parent.height { ((parent.height - Fixed::from_int(10)) / 3).clamp(18.into(), 64.into()) },
             padding: 0,
             shrink: 0.0,
             border_radius: 6,
@@ -60,7 +60,6 @@ pub fn palette(state: model!(Lab)) -> Entity {
     let label = y.clone();
     ui! {
         Column (
-            container: true,
             frame: Dimension::FULL,
             align: AlignItems::Center,
             justify: JustifyContent::Center,
@@ -68,11 +67,11 @@ pub fn palette(state: model!(Lab)) -> Entity {
         ) {
             Column (
                 frame: Dimension::FULL,
-                max_width: @height { (height * 2).clamp(160.into(), 480.into()) },
-                max_height: @width { (width * 3 / 2).clamp(112.into(), 352.into()) },
-                padding: @(width, height) { panel_padding(width.min(height)) },
-                font_size: @(width, height) { (5 + width.min(height).to_int() / 24).clamp(8, 16) as u16 },
-                row_gap: @height { (height / 24).clamp(2.into(), 10.into()) }
+                max_width: @parent.height { (parent.height * 2).clamp(160.into(), 480.into()) },
+                max_height: @parent.width { (parent.width * 3 / 2).clamp(112.into(), 352.into()) },
+                padding: @(parent.width, parent.height) { panel_padding(parent.width.min(parent.height)) },
+                font_size: @(parent.width, parent.height) { (5 + parent.width.min(parent.height).to_int() / 24).clamp(8, 16) as u16 },
+                row_gap: @parent.height { (parent.height / 24).clamp(2.into(), 10.into()) }
             ) {
                 Row (
                     width: Dimension::FULL,
@@ -81,7 +80,7 @@ pub fn palette(state: model!(Lab)) -> Entity {
                 ) {
                     Text (
                         "DRAG + TAP",
-                        visible: @width { width >= 96 },
+                        visible: @parent.width { parent.width >= 96 },
                         text_color: ${ state.ink() }
                     )
                     Text (
@@ -92,7 +91,7 @@ pub fn palette(state: model!(Lab)) -> Entity {
                         ${ label.get() }
                     )
                 }
-                Column (id: "palette", container: true, width: Dimension::FULL, grow: 1, gap: 5) [
+                Column (id: "palette", width: Dimension::FULL, grow: 1, gap: 5) [
                     Palette,
                 ] {
                     swatch (state, "Mint", MINT)

@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use dual::DualLink;
 use mirui_live::wire::{
-    ByteStream, Caps, Hello, LiveLink, PROTOCOL_VERSION, Ping, Welcome, WireColorFormat,
-    WireMessage, decode_message, encode_cobs_crc16, encode_message,
+    ByteStream, Caps, Hello, LiveLink, PROTOCOL_VERSION, Ping, RuntimeMode, Welcome,
+    WireColorFormat, WireMessage, decode_message, encode_cobs_crc16, encode_message,
 };
 
 #[derive(Default, Clone)]
@@ -57,7 +57,7 @@ fn hello() -> Vec<u8> {
 }
 
 fn welcome() -> Vec<u8> {
-    let mut frame = [0; 96];
+    let mut frame = [0; 128];
     let n = encode_message(
         1,
         &Welcome {
@@ -81,6 +81,9 @@ fn welcome() -> Vec<u8> {
             shell: None,
             active_mirx_len: 0,
             active_mirx_crc32: 0,
+            runtime_mode: RuntimeMode::Mrvm,
+            fw_version: "0.66.0",
+            fw_build: "test",
         },
         &mut frame,
     )
